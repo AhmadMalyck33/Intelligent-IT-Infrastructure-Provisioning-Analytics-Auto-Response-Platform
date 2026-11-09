@@ -1,0 +1,52 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Python build artifacts
+build/
+dist/
+*.egg-info/
+
+# Flask instance files
+instance/
+
+# Logs
+*.log
+logs/
+
+# VirtualBox and Vagrant generated files
+.vagrant/
+*.vdi
+*.vbox
+*.vbox-prev
+*.vbox-tmp
+*.sav
+
+# SSH private keys
+*.pem
+id_rsa
+id_ed25519
+fyp_ansible
+
+# Ansible generated files
+*.retry
+
+# IDE and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Node.js dependencies
+node_modules/
+
+# Frontend build artifacts
+frontend/dist/

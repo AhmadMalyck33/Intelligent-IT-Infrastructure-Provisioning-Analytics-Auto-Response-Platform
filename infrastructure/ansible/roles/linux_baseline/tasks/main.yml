@@ -1,0 +1,30 @@
+﻿---
+- name: Update Ubuntu package cache
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Install basic infrastructure utilities
+  ansible.builtin.apt:
+    name:
+      - curl
+      - git
+      - jq
+      - net-tools
+      - htop
+      - rsyslog
+    state: present
+
+- name: Ensure SSH service is enabled and running
+  ansible.builtin.service:
+    name: ssh
+    state: started
+    enabled: true
+
+- name: Display Ubuntu provisioning information
+  ansible.builtin.debug:
+    msg:
+      - "Ubuntu target preparation completed."
+      - "Hostname: {{ ansible_facts['hostname'] }}"
+      - "Operating System: {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}"
+      - "Architecture: {{ ansible_facts['architecture'] }}"

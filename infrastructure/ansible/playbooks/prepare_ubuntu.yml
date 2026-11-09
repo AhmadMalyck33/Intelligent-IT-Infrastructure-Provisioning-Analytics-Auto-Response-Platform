@@ -1,0 +1,8 @@
+﻿---
+- name: Prepare Ubuntu FYP Target
+  hosts: linux_targets
+  become: true
+  gather_facts: true
+
+  roles:
+    - linux_baseline

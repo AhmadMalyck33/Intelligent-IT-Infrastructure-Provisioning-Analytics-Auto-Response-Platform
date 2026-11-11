@@ -3,7 +3,7 @@ from flask import Flask, jsonify
 from sqlalchemy import text
 
 from app.core.config import Config
-from app.extensions import db
+from app.extensions import db, migrate
 
 # API blueprint imports
 from app.api.system_routes import system_bp
@@ -14,6 +14,7 @@ from app.api.evaluation_routes import evaluation_bp
 from app.api.baseline_comparison_routes import baseline_comparison_bp
 from app.api.auto_response_routes import auto_response_bp
 from app.api.recovery_routes import recovery_bp
+from app.api.splunk_routes import splunk_bp
 
 
 def create_app(test_config=None):
@@ -29,6 +30,9 @@ def create_app(test_config=None):
     # Initialize database with the selected configuration
     db.init_app(app)
 
+    # Initialize database migration support
+    migrate.init_app(app, db)
+
     # Register API blueprints
     app.register_blueprint(system_bp)
     app.register_blueprint(attack_run_bp)
@@ -38,6 +42,7 @@ def create_app(test_config=None):
     app.register_blueprint(baseline_comparison_bp)
     app.register_blueprint(auto_response_bp)
     app.register_blueprint(recovery_bp)
+    app.register_blueprint(splunk_bp)
 
     @app.route("/")
     def home():

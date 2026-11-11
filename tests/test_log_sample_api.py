@@ -168,3 +168,62 @@ def test_get_logs_for_nonexistent_attack_run(client):
 
     assert response.status_code == 404
     assert response.get_json()["error"] == "Attack run not found"
+
+
+# Timestamp tests
+
+def test_create_log_sample_with_valid_timestamp(client):
+    system_id = create_test_system(client)
+    attack_run_id = create_test_attack_run(client, system_id)
+
+    event_timestamp = "2026-11-09T09:50:51.494511+00:00"
+
+    response = client.post("/api/log-samples/", json={
+        "attack_run_id": attack_run_id,
+        "source": "Ubuntu-auth.log",
+        "event_type": "Authentication Event",
+        "raw_log": "SSH session opened for user vagrant.",
+        "timestamp": event_timestamp
+    })
+
+    assert response.status_code == 201
+
+    data = response.get_json()["log_sample"]
+
+    assert data["timestamp"] is not None
+    assert data["timestamp"].startswith("2026-11-09T09:50:51")
+    assert data["created_at"] is not None
+
+
+def test_create_log_sample_with_invalid_timestamp(client):
+    system_id = create_test_system(client)
+    attack_run_id = create_test_attack_run(client, system_id)
+
+    response = client.post("/api/log-samples/", json={
+        "attack_run_id": attack_run_id,
+        "source": "Ubuntu-auth.log",
+        "raw_log": "Test log entry.",
+        "timestamp": "not-a-valid-timestamp"
+    })
+
+    assert response.status_code == 400
+    assert response.get_json()["error"] == (
+        "timestamp must be a valid ISO 8601 datetime"
+    )
+
+
+def test_create_log_sample_with_timestamp_without_timezone(client):
+    system_id = create_test_system(client)
+    attack_run_id = create_test_attack_run(client, system_id)
+
+    response = client.post("/api/log-samples/", json={
+        "attack_run_id": attack_run_id,
+        "source": "Ubuntu-auth.log",
+        "raw_log": "Test log entry.",
+        "timestamp": "2026-11-09T09:50:51"
+    })
+
+    assert response.status_code == 400
+    assert response.get_json()["error"] == (
+        "timestamp must include a timezone"
+    )

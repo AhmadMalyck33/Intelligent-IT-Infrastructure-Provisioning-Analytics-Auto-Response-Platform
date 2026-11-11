@@ -1,4 +1,6 @@
 
+from datetime import datetime
+
 from flask import Blueprint, request, jsonify
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -85,6 +87,31 @@ def create_log_sample():
                 "error": "parsed_data must be a JSON object"
             }), 400
 
+    # Validate optional original event timestamp
+    event_timestamp = None
+
+    if "timestamp" in data and data["timestamp"] is not None:
+        if not isinstance(data["timestamp"], str):
+            return jsonify({
+                "error": "timestamp must be an ISO 8601 string"
+            }), 400
+
+        try:
+            event_timestamp = datetime.fromisoformat(
+                data["timestamp"].replace("Z", "+00:00")
+            )
+
+            if event_timestamp.tzinfo is None:
+                return jsonify({
+                    "error": "timestamp must include a timezone"
+                }), 400
+
+        except ValueError:
+            return jsonify({
+                "error": "timestamp must be a valid ISO 8601 datetime"
+            }), 400
+
+    # Verify the related attack run exists
     attack_run = db.session.get(
         AttackRun,
         data["attack_run_id"]
@@ -95,13 +122,19 @@ def create_log_sample():
             "error": "Attack run not found"
         }), 404
 
+    # Create log sample
     log_sample = LogSample(
         attack_run_id=data["attack_run_id"],
         source=data["source"].strip(),
         event_type=data.get("event_type"),
         log_level=data.get("log_level"),
         raw_log=data["raw_log"].strip(),
-        parsed_data=data.get("parsed_data")
+        parsed_data=data.get("parsed_data"),
+        **(
+            {"timestamp": event_timestamp}
+            if event_timestamp is not None
+            else {}
+        )
     )
 
     try:

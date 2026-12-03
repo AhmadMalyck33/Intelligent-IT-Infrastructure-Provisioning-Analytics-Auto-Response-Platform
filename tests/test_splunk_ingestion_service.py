@@ -6,6 +6,7 @@ from sqlalchemy import text
 from sqlalchemy.dialects import postgresql
 
 from app.extensions import db
+from app.models import LogSample
 from app.services.splunk_service import SplunkService
 from app.services.splunk_ingestion_service import (
     SplunkIngestionService
@@ -50,7 +51,8 @@ def create_test_attack_run(client):
 def create_splunk_event(
     event_id="event-001",
     test_only=False,
-    timestamp="2026-11-11T06:30:00+00:00"
+    timestamp="2026-11-11T06:30:00+00:00",
+    event_payload=None,
 ):
     """Create a synthetic Splunk event for testing."""
 
@@ -63,12 +65,16 @@ def create_splunk_event(
     if test_only:
         payload["test_only"] = True
 
+    if event_payload:
+        payload.update(event_payload)
+
     return {
         "_raw": json.dumps(payload),
         "_time": timestamp,
         "source": "Ubuntu-auth.log",
         "sourcetype": "linux_secure",
         "host": "fyp-linux-target",
+        "index": "fyp_security",
         "_bkt": "test-bucket",
         "_cd": event_id
     }
@@ -332,3 +338,87 @@ def test_nonexistent_attack_run_is_rejected(
                 sid="test-search-006",
                 attack_run_id=999999
             )
+
+
+def test_existing_target_journal_log_is_not_imported_twice(
+    app,
+    client,
+    monkeypatch,
+):
+    attack_run_id = create_test_attack_run(client)
+    journal_event = {
+        "MESSAGE": "InfraSecure controlled lab event",
+        "SYSLOG_IDENTIFIER": "infrasecure-test",
+        "__REALTIME_TIMESTAMP": "1796250000000000",
+        "_HOSTNAME": "fyp-linux-target",
+    }
+    db.session.add(LogSample(
+        attack_run_id=attack_run_id,
+        source="journald:fyp-linux-target",
+        event_type="controlled_simulation",
+        raw_log=json.dumps(journal_event, sort_keys=True),
+        parsed_data={
+            "event_origin": "controlled_lab_simulation",
+            "journal_event": journal_event,
+        },
+    ))
+    db.session.commit()
+
+    mock_completed_search(monkeypatch, [
+        create_splunk_event(
+            event_payload={
+                "attack_run_id": attack_run_id,
+                "journal_event": journal_event,
+                "_infrasecure_event_id": "a" * 64,
+            },
+        )
+    ])
+
+    result = SplunkIngestionService.ingest_search_results(
+        sid="test-search-local-duplicate",
+        attack_run_id=attack_run_id,
+    )
+
+    assert result["total_events_received"] == 1
+    assert result["imported"] == 0
+    assert result["skipped_duplicates"] == 1
+    assert result["skipped_unrelated_events"] == 0
+    assert LogSample.query.filter_by(
+        attack_run_id=attack_run_id
+    ).count() == 1
+
+
+def test_splunk_ingestion_route_processes_completed_search(
+    client,
+    monkeypatch,
+):
+    attack_run_id = create_test_attack_run(client)
+    calls = []
+
+    def fake_ingest(sid, attack_run_id, count):
+        calls.append((sid, attack_run_id, count))
+        return {
+            "attack_run_id": attack_run_id,
+            "search_id": sid,
+            "total_events_received": 1,
+            "imported": 1,
+            "skipped_duplicates": 0,
+            "skipped_test_events": 0,
+            "skipped_unrelated_events": 0,
+            "log_sample_ids": [123],
+        }
+
+    monkeypatch.setattr(
+        SplunkIngestionService,
+        "ingest_search_results",
+        fake_ingest,
+    )
+
+    response = client.post(
+        "/api/splunk/search/jobs/test-sid/ingest",
+        json={"attack_run_id": attack_run_id, "count": 25},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["ingestion"]["imported"] == 1
+    assert calls == [("test-sid", attack_run_id, 25)]

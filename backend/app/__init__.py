@@ -1,5 +1,6 @@
 
 from flask import Flask, jsonify
+from flask_cors import CORS
 from sqlalchemy import text
 
 from app.core.config import Config
@@ -15,6 +16,8 @@ from app.api.baseline_comparison_routes import baseline_comparison_bp
 from app.api.auto_response_routes import auto_response_bp
 from app.api.recovery_routes import recovery_bp
 from app.api.splunk_routes import splunk_bp
+from app.api.results_routes import results_bp
+from app.api.provisioning_log_routes import provisioning_log_bp
 
 
 def create_app(test_config=None):
@@ -22,6 +25,23 @@ def create_app(test_config=None):
 
     # Load normal application configuration
     app.config.from_object(Config)
+
+    # Allow the local dashboard to communicate with the Flask API
+    dashboard_origins = [
+        "http://127.0.0.1:5500",
+        "http://127.0.0.1:5501",
+    ]
+    CORS(
+        app,
+        resources={
+            r"/api/*": {
+                "origins": dashboard_origins
+            },
+            r"/health": {
+                "origins": dashboard_origins
+            }
+        }
+    )
 
     # Override configuration when running automated tests
     if test_config is not None:
@@ -43,6 +63,8 @@ def create_app(test_config=None):
     app.register_blueprint(auto_response_bp)
     app.register_blueprint(recovery_bp)
     app.register_blueprint(splunk_bp)
+    app.register_blueprint(results_bp)
+    app.register_blueprint(provisioning_log_bp)
 
     @app.route("/")
     def home():

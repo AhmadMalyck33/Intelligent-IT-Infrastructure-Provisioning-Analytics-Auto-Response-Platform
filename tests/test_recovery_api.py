@@ -1,6 +1,8 @@
 
 from datetime import datetime
 
+import pytest
+
 from app.extensions import db
 from app.models import System, AttackRun
 
@@ -324,7 +326,6 @@ def test_update_recovery(client):
     response = client.put(
         f"/api/recovery/{recovery_id}",
         json={
-            "recovery_status": "running",
             "reason": "Recovery started during API testing",
         },
     )
@@ -333,9 +334,9 @@ def test_update_recovery(client):
 
     data = response.get_json()["recovery"]
 
-    assert data["recovery_status"] == "running"
+    assert data["recovery_status"] == "pending"
     assert data["reason"] == "Recovery started during API testing"
-    assert data["started_at"] is not None
+    assert data["started_at"] is None
 
 
 def test_update_recovery_to_completed_sets_timestamp(client):
@@ -347,12 +348,27 @@ def test_update_recovery_to_completed_sets_timestamp(client):
         json={"recovery_status": "completed"},
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 400
+    assert "verified recovery executor" in response.get_json()["error"]
 
-    data = response.get_json()["recovery"]
+    unchanged = client.get(f"/api/recovery/{recovery_id}")
+    assert unchanged.get_json()["recovery_status"] == "pending"
 
-    assert data["recovery_status"] == "completed"
-    assert data["completed_at"] is not None
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        {"recovery_status": "running"},
+        {"recovery_status": "completed"},
+        {"completed_at": "2026-12-03T00:00:00Z"},
+        {"recovery_details": {"restoration_executed": True}},
+    ],
+)
+def test_generic_api_cannot_claim_a_snapshot_was_restored(client, claim):
+    response, _ = create_test_recovery(client, claim)
+
+    assert response.status_code == 400
+    assert "verified recovery executor" in response.get_json()["error"]
 
 
 def test_update_recovery_with_mismatched_system(client):

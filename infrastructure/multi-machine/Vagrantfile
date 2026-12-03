@@ -1,0 +1,66 @@
+Vagrant.configure("2") do |config|
+  config.vm.box = "bento/ubuntu-24.04"
+  config.vm.box_version = "202510.26.0"
+
+  begin
+    additional_targets = Integer(ENV.fetch("INFRASURE_ADDITIONAL_TARGETS", "1"), 10)
+  rescue ArgumentError
+    raise "INFRASURE_ADDITIONAL_TARGETS must be an integer from 1 to 69."
+  end
+
+  unless (1..69).cover?(additional_targets)
+    raise "INFRASURE_ADDITIONAL_TARGETS must be an integer from 1 to 69."
+  end
+
+  ansible_public_key_path = ENV["INFRASURE_ANSIBLE_PUBLIC_KEY_PATH"]
+  unless ansible_public_key_path.nil? || ansible_public_key_path.strip.empty?
+    ansible_public_key_path = File.expand_path(ansible_public_key_path)
+    unless File.file?(ansible_public_key_path)
+      raise "INFRASURE_ANSIBLE_PUBLIC_KEY_PATH must point to an existing public key file."
+    end
+
+    public_key_lines = File.readlines(ansible_public_key_path).map(&:strip).reject(&:empty?)
+    unless public_key_lines.length == 1 &&
+        public_key_lines.first.match(/\A(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256)\s+\S+/)
+      raise "The Ansible public key file must contain one supported SSH public key."
+    end
+  end
+
+  additional_targets.times do |index|
+    machine_number = index + 2
+    machine_name = "target#{format('%02d', machine_number)}"
+    ip_address = "192.168.56.#{31 + index}"
+
+    config.vm.define machine_name do |target|
+      target.vm.hostname = "infrasecure-#{machine_name}"
+      target.vm.network "private_network", ip: ip_address
+      target.vm.synced_folder "../..", "/workspace/IT-Infrastructure-Platform",
+        SharedFoldersEnableSymlinksCreate: false
+
+      target.vm.provider "virtualbox" do |vb|
+        vb.name = "InfraSecure-#{machine_name}"
+        vb.memory = 1024
+        vb.cpus = 1
+        vb.gui = false
+      end
+
+      unless ansible_public_key_path.nil? || ansible_public_key_path.strip.empty?
+        target.vm.provision "file",
+          source: ansible_public_key_path,
+          destination: "/tmp/infrasecure-ansible.pub"
+        target.vm.provision "shell", inline: <<-SHELL
+          set -eu
+          key="$(cat /tmp/infrasecure-ansible.pub)"
+          install -d -o vagrant -g vagrant -m 0700 /home/vagrant/.ssh
+          touch /home/vagrant/.ssh/authorized_keys
+          chmod 0600 /home/vagrant/.ssh/authorized_keys
+          if ! grep -Fqx -- "$key" /home/vagrant/.ssh/authorized_keys; then
+            printf '%s\n' "$key" >> /home/vagrant/.ssh/authorized_keys
+          fi
+          chown vagrant:vagrant /home/vagrant/.ssh/authorized_keys
+          rm /tmp/infrasecure-ansible.pub
+        SHELL
+      end
+    end
+  end
+end

@@ -1,0 +1,165 @@
+
+/*
+ * InfraSecure - API Communication Layer
+ *
+ * Centralizes HTTP requests to the Flask REST API.
+ * Uses the configuration defined in config.js.
+ */
+
+window.API = (() => {
+    const BASE_URL = window.APP_CONFIG.API_BASE_URL;
+    const TIMEOUT = window.APP_CONFIG.API_TIMEOUT;
+
+    /**
+     * Sends an HTTP request to the Flask backend.
+     *
+     * @param {string} endpoint - API endpoint
+     * @param {object} options - Fetch options
+     * @param {number} timeout - Request timeout in milliseconds
+     * @returns {Promise<object>} Parsed API response
+     */
+    async function request(endpoint, options = {}, timeout = TIMEOUT) {
+        const controller = new AbortController();
+
+        const timeoutId = setTimeout(() => {
+            controller.abort();
+        }, timeout);
+
+        try {
+            const response = await fetch(`${BASE_URL}${endpoint}`, {
+                ...options,
+                signal: controller.signal,
+                headers: {
+                    "Content-Type": "application/json",
+                    ...options.headers
+                }
+            });
+
+            if (response.status === 204) {
+                return {};
+            }
+
+            const contentType = response.headers.get("content-type") || "";
+
+            let data = {};
+
+            if (contentType.includes("application/json")) {
+                data = await response.json();
+            } else {
+                data = await response.text();
+            }
+
+            if (!response.ok) {
+                const message =
+                    typeof data === "object" && data !== null
+                        ? data.message || data.error || `HTTP Error ${response.status}`
+                        : data || `HTTP Error ${response.status}`;
+
+                throw new Error(message);
+            }
+
+            return data;
+
+        } catch (error) {
+            if (error.name === "AbortError") {
+                throw new Error(
+                    "Request timed out. Check whether the Flask backend is running."
+                );
+            }
+
+            if (error instanceof TypeError) {
+                throw new Error(
+                    "Unable to connect to the backend. Check Flask status and API URL."
+                );
+            }
+
+            throw error;
+
+        } finally {
+            clearTimeout(timeoutId);
+        }
+    }
+
+    /**
+     * API methods for existing backend modules.
+     */
+    return Object.freeze({
+
+        // Infrastructure systems
+        getSystems() {
+            return request("/api/systems/");
+        },
+
+        monitorSystems() {
+            return request("/api/systems/monitor", {
+                method: "POST"
+            });
+        },
+
+        createSystems(systems) {
+            return request("/api/systems/bulk", {
+                method: "POST",
+                body: JSON.stringify(systems)
+            });
+        },
+
+        // Attack simulations
+        getAttackRuns() {
+            return request("/api/attack-runs/");
+        },
+
+        runControlledSimulation(systemId, scenario) {
+            return request(
+                "/api/attack-runs/simulate",
+                {
+                    method: "POST",
+                    body: JSON.stringify({
+                        system_id: systemId,
+                        scenario
+                    })
+                },
+                60000
+            );
+        },
+
+        // Collected security logs
+        getLogSamples() {
+            return request("/api/log-samples/");
+        },
+
+        // AI-generated detection rules
+        getAIRules() {
+            return request("/api/ai-rules/");
+        },
+
+        // AI detection evaluations
+        getEvaluations() {
+            return request("/api/evaluations/");
+        },
+
+        // Baseline comparisons
+        getBaselineComparisons() {
+            return request("/api/baseline-comparisons/");
+        },
+
+        // Automated response records
+        getAutoResponses() {
+            return request("/api/auto-responses/");
+        },
+
+        // Recovery records
+        getRecoveries() {
+            return request("/api/recovery/");
+        },
+
+        // Splunk connectivity status
+        getSplunkConnection() {
+            return request("/api/splunk/connection");
+        },
+
+        // Backend health check
+        getHealth() {
+            return request("/health");
+        }
+    });
+})();

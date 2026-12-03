@@ -7,8 +7,9 @@ Vagrant.configure("2") do |config|
   # Host-only lab network
   config.vm.network "private_network", ip: "192.168.56.30"
 
-  # Disable the default shared project folder
-  config.vm.synced_folder ".", "/vagrant", disabled: true
+  # Share the project root (one level above this Vagrantfile) with the guest.
+  config.vm.synced_folder "..", "/workspace/IT-Infrastructure-Platform",
+    SharedFoldersEnableSymlinksCreate: false
 
   # VirtualBox configuration
   config.vm.provider "virtualbox" do |vb|

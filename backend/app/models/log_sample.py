@@ -1,9 +1,21 @@
 
 from app.extensions import db
+from sqlalchemy import Index, text
 
 
 class LogSample(db.Model):
     __tablename__ = "log_samples"
+    __table_args__ = (
+        Index(
+            "uq_log_samples_splunk_event",
+            "attack_run_id",
+            text("(parsed_data ->> '_splunk_event_id')"),
+            unique=True,
+            postgresql_where=text(
+                "parsed_data ->> '_splunk_event_id' IS NOT NULL"
+            ),
+        ),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
 

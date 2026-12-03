@@ -1,9 +1,15 @@
 
-from flask import Blueprint, request, jsonify
+import ipaddress
+
+from flask import Blueprint, current_app, request, jsonify
 from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
 from app.models import AttackRun, System
+from app.services.attack_simulation_service import (
+    AttackSimulationError,
+    AttackSimulationService,
+)
 
 
 attack_run_bp = Blueprint(
@@ -74,6 +80,14 @@ def create_attack_run():
                 "error": f"{field} must be a non-empty string"
             }), 400
 
+    if data.get("execution_status", "pending") != "pending":
+        return jsonify({
+            "error": (
+                "Only verified simulation execution can change "
+                "execution_status."
+            )
+        }), 400
+
     system = db.session.get(System, data["system_id"])
 
     if system is None:
@@ -86,7 +100,7 @@ def create_attack_run():
         technique_id=data["technique_id"].strip(),
         technique_name=data["technique_name"].strip(),
         attack_name=data.get("attack_name"),
-        execution_status=data.get("execution_status", "pending"),
+        execution_status="pending",
         source_ip=data.get("source_ip"),
         description=data.get("description")
     )
@@ -105,6 +119,88 @@ def create_attack_run():
         return jsonify({
             "error": "Unable to create attack run record"
         }), 400
+
+
+@attack_run_bp.route("/simulate", methods=["POST"])
+def run_controlled_simulation():
+    try:
+        requester = ipaddress.ip_address(request.remote_addr or "")
+    except ValueError:
+        return jsonify({
+            "error": "Simulation execution is available only locally"
+        }), 403
+
+    if not requester.is_loopback:
+        return jsonify({
+            "error": "Simulation execution is available only locally"
+        }), 403
+
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({
+            "error": "A valid JSON object is required"
+        }), 400
+
+    system_id = data.get("system_id")
+
+    if (
+        isinstance(system_id, bool)
+        or not isinstance(system_id, int)
+    ):
+        return jsonify({
+            "error": "system_id must be an integer"
+        }), 400
+
+    scenario = data.get("scenario")
+
+    if not isinstance(scenario, str) or scenario not in {
+        "safe_shell_telemetry",
+        "single_ssh_auth_failure",
+    }:
+        return jsonify({
+            "error": "The requested controlled simulation is not supported"
+        }), 400
+
+    system = db.session.get(System, system_id)
+
+    if system is None:
+        return jsonify({
+            "error": "Target system not found"
+        }), 404
+
+    if (
+        system.environment.lower() != "lab"
+        or system.ip_address != AttackSimulationService.TARGET_IP
+    ):
+        return jsonify({
+            "error": (
+                "These first simulations are limited to the registered "
+                "Ubuntu lab target at 192.168.56.30."
+            )
+        }), 403
+
+    try:
+        if scenario == "safe_shell_telemetry":
+            result = AttackSimulationService.run_safe_shell_telemetry(system)
+        else:
+            result = AttackSimulationService.run_single_ssh_auth_failure(system)
+    except AttackSimulationError as error:
+        current_app.logger.exception(
+            "Controlled simulation failed for attack run %s",
+            error.attack_run.id,
+        )
+        return jsonify({
+            "error": str(error),
+            "attack_run": attack_run_to_dict(error.attack_run),
+        }), 502
+
+    return jsonify({
+        "message": "Controlled simulation completed and verified",
+        "attack_run": attack_run_to_dict(result["attack_run"]),
+        "logs_collected": len(result["log_samples"]),
+        "splunk_delivery": result["splunk_delivery"],
+    }), 201
 
 
 # Retrieve all attack runs
@@ -161,11 +257,18 @@ def update_attack_run(attack_run_id):
             "error": "A valid JSON object is required"
         }), 400
 
+    if "execution_status" in data:
+        return jsonify({
+            "error": (
+                "Only verified simulation execution can change "
+                "execution_status."
+            )
+        }), 400
+
     allowed_fields = [
         "technique_id",
         "technique_name",
         "attack_name",
-        "execution_status",
         "source_ip",
         "description"
     ]

@@ -1,9 +1,17 @@
 
 from app.extensions import db
+from sqlalchemy import Index
 
 
 class AutoResponseLog(db.Model):
     __tablename__ = "auto_response_log"
+    __table_args__ = (
+        Index(
+            "uq_auto_response_log_splunk_event_id",
+            "splunk_event_id",
+            unique=True,
+        ),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
 
@@ -11,7 +19,12 @@ class AutoResponseLog(db.Model):
     attack_run_id = db.Column(
         db.Integer,
         db.ForeignKey("attack_runs.id"),
-        nullable=False
+        nullable=True
+    )
+
+    splunk_event_id = db.Column(
+        db.String(64),
+        nullable=True
     )
 
     # Related evaluation (optional)

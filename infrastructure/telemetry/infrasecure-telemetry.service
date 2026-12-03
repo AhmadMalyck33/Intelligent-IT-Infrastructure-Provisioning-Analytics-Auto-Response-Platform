@@ -1,0 +1,23 @@
+[Unit]
+Description=InfraSecure native SSH journal forwarding
+After=network-online.target systemd-journald.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=infrasecure-telemetry
+Group=infrasecure-telemetry
+SupplementaryGroups=systemd-journal
+EnvironmentFile=/etc/infrasecure/telemetry.env
+ExecStart=/usr/bin/python3 -u /usr/local/lib/infrasecure/journal_forwarder.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/infrasecure-telemetry
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

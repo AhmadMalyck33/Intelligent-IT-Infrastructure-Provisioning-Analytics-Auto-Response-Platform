@@ -3,6 +3,7 @@ import hashlib
 import json
 from datetime import datetime
 
+from flask import current_app
 from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert
 
@@ -23,13 +24,27 @@ class SplunkIngestionService:
     """
 
     @staticmethod
-    def _get_event_id(event, raw_log, source, timestamp):
+    def _get_event_id(
+        event,
+        raw_log,
+        source,
+        timestamp,
+        event_payload=None,
+    ):
         """
         Generate a stable identifier for a Splunk event.
 
-        Prefer Splunk's bucket and event identifiers.
-        Use a content-based fallback when unavailable.
+        Prefer InfraSecure's event identifier, then Splunk's bucket and event
+        identifiers. Use a content-based fallback when neither is available.
         """
+
+        infrasecure_id = (
+            event_payload.get("_infrasecure_event_id")
+            if isinstance(event_payload, dict)
+            else None
+        )
+        if isinstance(infrasecure_id, str) and infrasecure_id.strip():
+            return infrasecure_id.strip()
 
         bucket = event.get("_bkt")
         event_cd = event.get("_cd")
@@ -141,6 +156,18 @@ class SplunkIngestionService:
 
         rows_to_insert = []
         skipped_test_events = 0
+        skipped_duplicates = 0
+        skipped_unrelated_events = 0
+        expected_index = current_app.config.get(
+            "SPLUNK_INDEX",
+            "fyp_security",
+        )
+        existing_raw_logs = {
+            row[0]
+            for row in db.session.query(LogSample.raw_log)
+            .filter_by(attack_run_id=attack_run_id)
+            .all()
+        }
 
         for event in events:
 
@@ -165,6 +192,28 @@ class SplunkIngestionService:
                 skipped_test_events += 1
                 continue
 
+            if event.get("index") != expected_index:
+                skipped_unrelated_events += 1
+                continue
+
+            event_attack_run_id = event_payload.get("attack_run_id")
+            if (
+                event_attack_run_id is not None
+                and str(event_attack_run_id) != str(attack_run_id)
+            ):
+                skipped_unrelated_events += 1
+                continue
+
+            journal_event = event_payload.get("journal_event")
+            if isinstance(journal_event, dict):
+                journal_raw_log = json.dumps(
+                    journal_event,
+                    sort_keys=True,
+                )
+                if journal_raw_log in existing_raw_logs:
+                    skipped_duplicates += 1
+                    continue
+
             source = (
                 event.get("source")
                 or event.get("sourcetype")
@@ -183,7 +232,8 @@ class SplunkIngestionService:
                 event,
                 raw_log,
                 source,
-                timestamp_value
+                timestamp_value,
+                event_payload,
             )
 
             # Preserve original event fields and Splunk metadata.
@@ -261,7 +311,9 @@ class SplunkIngestionService:
         imported_count = len(inserted_ids)
 
         skipped_duplicates = (
-            len(rows_to_insert) - imported_count
+            skipped_duplicates
+            + len(rows_to_insert)
+            - imported_count
         )
 
         return {
@@ -271,5 +323,6 @@ class SplunkIngestionService:
             "imported": imported_count,
             "skipped_duplicates": skipped_duplicates,
             "skipped_test_events": skipped_test_events,
+            "skipped_unrelated_events": skipped_unrelated_events,
             "log_sample_ids": inserted_ids
         }

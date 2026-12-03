@@ -1,7 +1,14 @@
 
+import ipaddress
 import requests
 from flask import Blueprint, current_app, jsonify, request
+from sqlalchemy.exc import SQLAlchemyError
 
+from app.services.splunk_response_service import (
+    InvalidSplunkAlert,
+    SplunkSshResponseService,
+)
+from app.services.splunk_ingestion_service import SplunkIngestionService
 from app.services.splunk_service import SplunkService
 
 
@@ -121,3 +128,103 @@ def get_splunk_search_results(sid):
 
     except (requests.RequestException, RuntimeError) as error:
         return handle_splunk_error(error)
+
+
+@splunk_bp.route(
+    "/search/jobs/<string:sid>/ingest",
+    methods=["POST"]
+)
+def ingest_splunk_search_results(sid):
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({
+            "error": "A valid JSON object is required"
+        }), 400
+
+    attack_run_id = data.get("attack_run_id")
+    if (
+        isinstance(attack_run_id, bool)
+        or not isinstance(attack_run_id, int)
+        or attack_run_id <= 0
+    ):
+        return jsonify({
+            "error": "attack_run_id must be a positive integer"
+        }), 400
+
+    count = data.get("count", 100)
+    if (
+        isinstance(count, bool)
+        or not isinstance(count, int)
+        or not 1 <= count <= 1000
+    ):
+        return jsonify({
+            "error": "count must be an integer between 1 and 1000"
+        }), 400
+
+    try:
+        result = SplunkIngestionService.ingest_search_results(
+            sid=sid,
+            attack_run_id=attack_run_id,
+            count=count,
+        )
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+    except LookupError as error:
+        return jsonify({"error": str(error)}), 404
+    except (requests.RequestException, RuntimeError) as error:
+        return handle_splunk_error(error)
+
+    return jsonify({
+        "message": "Splunk search results processed",
+        "ingestion": result,
+    }), 200
+
+
+@splunk_bp.route(
+    "/alerts/ssh-invalid-user",
+    methods=["POST"]
+)
+def handle_ssh_invalid_user_alert():
+    remote_addr = request.remote_addr
+    try:
+        is_loopback = (
+            remote_addr is not None
+            and ipaddress.ip_address(remote_addr).is_loopback
+        )
+    except ValueError:
+        is_loopback = False
+
+    if not is_loopback:
+        return jsonify({
+            "error": "Alert callbacks are available only locally"
+        }), 403
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "A valid JSON object is required"}), 400
+
+    try:
+        response, outcome = SplunkSshResponseService.process_alert(payload)
+    except InvalidSplunkAlert as error:
+        return jsonify({"error": str(error)}), 400
+    except LookupError as error:
+        return jsonify({"error": str(error)}), 404
+    except SQLAlchemyError:
+        current_app.logger.exception(
+            "Unable to persist the Splunk SSH response record"
+        )
+        return jsonify({"error": "Unable to persist the response record"}), 500
+
+    status_code = 202 if outcome == "pending" else 200
+    if outcome == "failed":
+        status_code = 502
+
+    return jsonify({
+        "response_id": response.id,
+        "outcome": outcome,
+        "execution_status": response.execution_status,
+        "action_executed": bool(
+            (response.result_details or {}).get("action_executed")
+        ),
+    }), status_code

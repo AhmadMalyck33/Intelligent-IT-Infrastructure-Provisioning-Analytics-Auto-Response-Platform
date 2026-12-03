@@ -5,6 +5,10 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
 from app.models import Evaluation, AttackRun, AIRule
+from app.services.evaluation_service import (
+    EvaluationWorkflowService,
+    InvalidEvaluationDataset,
+)
 
 
 evaluation_bp = Blueprint(
@@ -35,6 +39,49 @@ def serialize_evaluation(evaluation):
             if evaluation.created_at else None
         )
     }
+
+
+@evaluation_bp.route("/run-labeled", methods=["POST"])
+def run_labeled_evaluation():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Request body must be a JSON object"}), 400
+
+    rule_id = data.get("ai_rule_id")
+    labeled_events = data.get("labeled_events")
+    try:
+        evaluation, comparison = (
+            EvaluationWorkflowService.evaluate_labeled_rule(
+                rule_id,
+                labeled_events,
+            )
+        )
+    except LookupError as error:
+        return jsonify({"error": str(error)}), 404
+    except InvalidEvaluationDataset as error:
+        return jsonify({"error": str(error)}), 400
+    except SQLAlchemyError:
+        db.session.rollback()
+        return jsonify({"error": "Unable to store evaluation results"}), 500
+
+    return jsonify({
+        "message": "Labeled rule evaluation completed",
+        "evaluation": serialize_evaluation(evaluation),
+        "baseline_comparison": {
+            "id": comparison.id,
+            "evaluation_id": comparison.evaluation_id,
+            "baseline_rule_name": comparison.baseline_rule_name,
+            "detection_rate_difference": comparison.detection_rate_difference,
+            "false_positive_rate_difference": (
+                comparison.false_positive_rate_difference
+            ),
+            "comparison_details": comparison.comparison_details,
+            "compared_at": (
+                comparison.compared_at.isoformat()
+                if comparison.compared_at else None
+            ),
+        },
+    }), 201
 
 
 def validate_evaluation_data(data, creating=False):

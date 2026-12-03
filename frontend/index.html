@@ -1,0 +1,944 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>IT Infrastructure Security Platform</title>
+
+    <link rel="stylesheet" href="css/style.css">
+
+    <!-- Chart.js for dashboard visualizations -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+
+<body>
+
+    <div class="dashboard-container">
+
+        <!-- SIDEBAR -->
+        <aside class="sidebar">
+
+            <div class="brand">
+                <div class="brand-icon">IT</div>
+
+                <div class="brand-text">
+                    <h2>InfraSecure</h2>
+                    <span>Security Platform</span>
+                </div>
+            </div>
+
+            <div class="sidebar-section">
+                <span class="sidebar-heading">MAIN MENU</span>
+
+                <nav class="navigation">
+
+                    <button class="nav-item active" data-view="overview">
+                        <span class="nav-icon">▦</span>
+                        <span>Overview</span>
+                    </button>
+
+                    <button class="nav-item" data-view="infrastructure">
+                        <span class="nav-icon">▣</span>
+                        <span>Infrastructure</span>
+                    </button>
+
+                    <button class="nav-item" data-view="mitre">
+                        <span class="nav-icon">⌘</span>
+                        <span>MITRE ATT&CK Coverage</span>
+                    </button>
+
+                    <button class="nav-item" data-view="ai-rules">
+                        <span class="nav-icon">◈</span>
+                        <span>AI Detection Rules</span>
+                    </button>
+
+                    <button class="nav-item" data-view="evaluation">
+                        <span class="nav-icon">▤</span>
+                        <span>Evaluation & Comparison</span>
+                    </button>
+
+                    <button class="nav-item" data-view="response">
+                        <span class="nav-icon">⚡</span>
+                        <span>Auto-Response & Recovery</span>
+                    </button>
+
+                    <button class="nav-item" data-view="logs">
+                        <span class="nav-icon">≡</span>
+                        <span>Security Logs</span>
+                    </button>
+
+                </nav>
+            </div>
+
+            <div class="sidebar-bottom">
+                <div class="platform-status">
+                    <span class="status-indicator"></span>
+
+                    <div>
+                        <strong>Platform</strong>
+                        <span id="platform-status">Checking connection...</span>
+                    </div>
+                </div>
+
+                <div class="sidebar-footer">
+                    FYP Project | 2026
+                </div>
+            </div>
+
+        </aside>
+
+
+        <!-- MAIN CONTENT -->
+        <main class="main-content">
+
+            <!-- TOP HEADER -->
+            <header class="topbar">
+
+                <div class="page-heading">
+                    <h1 id="page-title">Dashboard Overview</h1>
+                    <p id="page-description">
+                        Monitor your IT infrastructure and security operations.
+                    </p>
+                </div>
+
+                <div class="topbar-actions">
+
+                    <div class="system-badge">
+                        <span class="status-indicator"></span>
+                        <span>Security Monitoring</span>
+                    </div>
+
+                    <button class="refresh-button" id="refresh-btn">
+                        ↻ Refresh Data
+                    </button>
+
+                </div>
+
+            </header>
+
+
+            <!-- DASHBOARD VIEWS -->
+            <div class="content-area">
+
+
+                <!-- ================================= -->
+                <!-- 1. OVERVIEW -->
+                <!-- ================================= -->
+
+                <section class="dashboard-view active" id="view-overview">
+
+                    <div class="section-heading">
+                        <div>
+                            <h2>Infrastructure Overview</h2>
+                            <p>Current project data and security monitoring summary.</p>
+                        </div>
+                    </div>
+
+
+                    <!-- STATISTIC CARDS -->
+                    <div class="stats-grid">
+
+                        <div class="stat-card">
+                            <div class="stat-top">
+                                <span>Registered Systems</span>
+                                <span class="stat-icon blue">▣</span>
+                            </div>
+
+                            <h2 id="total-systems">--</h2>
+                            <p>Systems registered in platform</p>
+                        </div>
+
+
+                        <div class="stat-card">
+                            <div class="stat-top">
+                                <span>Attack Simulations</span>
+                                <span class="stat-icon purple">⚔</span>
+                            </div>
+
+                            <h2 id="total-attacks">--</h2>
+                            <p>Recorded attack runs</p>
+                        </div>
+
+
+                        <div class="stat-card">
+                            <div class="stat-top">
+                                <span>Security Log Samples</span>
+                                <span class="stat-icon cyan">≡</span>
+                            </div>
+
+                            <h2 id="total-logs">--</h2>
+                            <p>Collected log records</p>
+                        </div>
+
+
+                        <div class="stat-card">
+                            <div class="stat-top">
+                                <span>AI Detection Rules</span>
+                                <span class="stat-icon green">◈</span>
+                            </div>
+
+                            <h2 id="total-rules">--</h2>
+                            <p>Generated detection rules</p>
+                        </div>
+
+                    </div>
+
+
+                    <!-- SECONDARY STATISTICS -->
+                    <div class="stats-grid secondary-stats">
+
+                        <div class="stat-card compact-card">
+                            <span>Evaluations</span>
+                            <h2 id="total-evaluations">--</h2>
+                        </div>
+
+                        <div class="stat-card compact-card">
+                            <span>Baseline Comparisons</span>
+                            <h2 id="total-comparisons">--</h2>
+                        </div>
+
+                        <div class="stat-card compact-card">
+                            <span>Auto-Response Records</span>
+                            <h2 id="total-responses">--</h2>
+                        </div>
+
+                        <div class="stat-card compact-card">
+                            <span>Recovery Records</span>
+                            <h2 id="total-recoveries">--</h2>
+                        </div>
+
+                    </div>
+
+
+                    <!-- CHARTS -->
+                    <div class="charts-grid">
+
+                        <div class="panel chart-panel">
+                            <div class="panel-header">
+                                <div>
+                                    <h3>Attack Execution Status</h3>
+                                    <p>Distribution of recorded attack runs</p>
+                                </div>
+                            </div>
+
+                            <div class="chart-container">
+                                <canvas id="attack-status-chart"></canvas>
+                            </div>
+                        </div>
+
+
+                        <div class="panel chart-panel">
+                            <div class="panel-header">
+                                <div>
+                                    <h3>AI Evaluation Metrics</h3>
+                                    <p>Completed labeled-event metrics; results are smoke tests, not generalization claims.</p>
+                                </div>
+                            </div>
+
+                            <div class="chart-container">
+                                <canvas id="evaluation-chart"></canvas>
+                            </div>
+                        </div>
+
+                    </div>
+
+
+                    <!-- RECENT ACTIVITY -->
+                    <div class="panel activity-panel">
+
+                        <div class="panel-header">
+                            <div>
+                                <h3>Recent Attack Activity</h3>
+                                <p>Latest recorded attack simulation activity</p>
+                            </div>
+
+                            <button class="text-button" data-view="infrastructure">
+                                View Infrastructure
+                            </button>
+                        </div>
+
+                        <div class="table-wrapper">
+
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Attack ID</th>
+                                        <th>Technique</th>
+                                        <th>Attack Name</th>
+                                        <th>Status</th>
+                                        <th>Started At</th>
+                                    </tr>
+                                </thead>
+
+                                <tbody id="recent-attacks-table">
+                                    <tr>
+                                        <td colspan="5" class="empty-state">
+                                            Loading attack activity...
+                                        </td>
+                                    </tr>
+                                </tbody>
+
+                            </table>
+
+                        </div>
+
+                    </div>
+
+                </section>
+
+
+                <!-- ================================= -->
+                <!-- 2. INFRASTRUCTURE -->
+                <!-- ================================= -->
+
+                <section class="dashboard-view" id="view-infrastructure">
+
+                    <div class="section-heading">
+                        <div>
+                            <h2>Infrastructure Management</h2>
+                            <p>Registered target systems and their current configurations.</p>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+
+                        <div class="panel-header">
+                            <div>
+                                <h3>Register Systems</h3>
+                                <p>Add multiple existing systems in one request.</p>
+                            </div>
+                        </div>
+
+                        <p class="system-registration-note">
+                            Registration stores system records only. It does not create or provision virtual machines.
+                        </p>
+
+                        <form id="system-registration-form">
+                            <div id="system-registration-rows"></div>
+
+                            <template id="system-registration-row-template">
+                                <fieldset class="system-registration-row">
+                                    <legend></legend>
+
+                                    <div class="system-registration-fields">
+                                        <label>
+                                            System name *
+                                            <input name="name" type="text" maxlength="120" required>
+                                        </label>
+
+                                        <label>
+                                            Hostname
+                                            <input name="hostname" type="text" maxlength="120">
+                                        </label>
+
+                                        <label>
+                                            IP address
+                                            <input name="ip_address" type="text" maxlength="45">
+                                        </label>
+
+                                        <label>
+                                            Operating system
+                                            <input name="os_type" type="text" maxlength="100">
+                                        </label>
+
+                                        <label>
+                                            Environment
+                                            <input name="environment" type="text" maxlength="50" value="lab">
+                                        </label>
+                                    </div>
+
+                                    <button class="text-button remove-system-row" type="button">
+                                        Remove system
+                                    </button>
+                                </fieldset>
+                            </template>
+
+                            <div class="system-registration-actions">
+                                <button class="text-button" id="add-system-row" type="button">
+                                    Add another system
+                                </button>
+                                <button class="text-button" id="submit-system-registration" type="submit">
+                                    Register systems
+                                </button>
+                            </div>
+
+                            <p
+                                class="dashboard-message"
+                                id="system-registration-message"
+                                role="status"
+                                aria-live="polite"
+                            ></p>
+                        </form>
+
+                    </div>
+
+                    <div class="panel">
+
+                        <div class="panel-header">
+                            <div>
+                                <h3>Registered Systems</h3>
+                                <p>Registered inventory and last observed connectivity</p>
+                                <p>Reachability is an ICMP response; running state and health are not inferred.</p>
+                            </div>
+                            <button class="text-button" id="check-systems-btn" type="button">
+                                Check connectivity
+                            </button>
+                        </div>
+
+                        <p
+                            class="dashboard-message"
+                            id="system-monitoring-message"
+                            role="status"
+                            aria-live="polite"
+                        ></p>
+
+                        <div class="table-wrapper">
+
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>ID</th>
+                                        <th>System Name</th>
+                                        <th>Hostname</th>
+                                        <th>IP Address</th>
+                                        <th>Operating System</th>
+                                        <th>Environment</th>
+                                        <th>Connectivity</th>
+                                        <th>Last checked</th>
+                                        <th>Last successful check</th>
+                                    </tr>
+                                </thead>
+
+                                <tbody id="systems-table">
+                                    <tr>
+                                        <td colspan="9" class="empty-state">
+                                            Loading infrastructure...
+                                        </td>
+                                    </tr>
+                                </tbody>
+
+                            </table>
+
+                        </div>
+
+                    </div>
+
+                </section>
+
+
+                <!-- ================================= -->
+                <!-- 3. MITRE ATT&CK -->
+                <!-- ================================= -->
+
+                <section class="dashboard-view" id="view-mitre">
+
+                    <div class="section-heading">
+                        <div>
+                            <h2>MITRE ATT&CK Technique Coverage</h2>
+                            <p>View techniques associated with recorded attack simulations.</p>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <div>
+                                <h3>Controlled Lab Simulation</h3>
+                                <p>
+                                    Runs a fixed, bounded scenario on the supported Ubuntu lab target.
+                                    No passwords are guessed and no system configuration is changed.
+                                </p>
+                            </div>
+                        </div>
+
+                        <form id="controlled-simulation-form">
+                            <label for="controlled-simulation-scenario">
+                                Scenario
+                            </label>
+                            <select
+                                id="controlled-simulation-scenario"
+                                name="scenario"
+                                required
+                            >
+                                <option value="safe_shell_telemetry">
+                                    Safe shell command telemetry
+                                </option>
+                                <option value="single_ssh_auth_failure">
+                                    Single failed SSH authentication (no password)
+                                </option>
+                            </select>
+
+                            <label for="controlled-simulation-target">
+                                Target system
+                            </label>
+                            <select
+                                id="controlled-simulation-target"
+                                name="system_id"
+                                required
+                            >
+                                <option value="">Loading supported lab targets...</option>
+                            </select>
+                            <button
+                                class="text-button"
+                                id="run-controlled-simulation"
+                                type="submit"
+                                disabled
+                            >
+                                Run safe shell telemetry
+                            </button>
+                            <p
+                                class="dashboard-message"
+                                id="controlled-simulation-message"
+                                role="status"
+                                aria-live="polite"
+                            ></p>
+                        </form>
+                    </div>
+
+                    <div class="stats-grid">
+
+                        <div class="stat-card">
+                            <span>Recorded Techniques</span>
+                            <h2 id="mitre-technique-count">--</h2>
+                            <p>Distinct technique IDs in attack records</p>
+                        </div>
+
+                        <div class="stat-card">
+                            <span>Attack Runs</span>
+                            <h2 id="mitre-attack-count">--</h2>
+                            <p>Total recorded simulations</p>
+                        </div>
+
+                    </div>
+
+                    <div class="panel">
+
+                        <div class="panel-header">
+                            <div>
+                                <h3>Technique Records</h3>
+                                <p>Coverage derived from actual attack run data</p>
+                            </div>
+                        </div>
+
+                        <div class="table-wrapper">
+
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Technique ID</th>
+                                        <th>Technique Name</th>
+                                        <th>Associated Attack Runs</th>
+                                    </tr>
+                                </thead>
+
+                                <tbody id="mitre-table">
+                                    <tr>
+                                        <td colspan="3" class="empty-state">
+                                            Loading MITRE technique records...
+                                        </td>
+                                    </tr>
+                                </tbody>
+
+                            </table>
+
+                        </div>
+
+                    </div>
+
+                </section>
+
+
+                <!-- ================================= -->
+                <!-- 4. AI DETECTION RULES -->
+                <!-- ================================= -->
+
+                <section class="dashboard-view" id="view-ai-rules">
+
+                    <div class="section-heading">
+                        <div>
+                            <h2>AI Detection Rules</h2>
+                            <p>Inspect detection rules generated and stored by the platform.</p>
+                        </div>
+                    </div>
+
+                    <div class="stats-grid">
+
+                        <div class="stat-card">
+                            <span>Total AI Rules</span>
+                            <h2 id="rules-total">--</h2>
+                        </div>
+
+                        <div class="stat-card">
+                            <span>Candidate Rules</span>
+                            <h2 id="rules-candidate">--</h2>
+                        </div>
+
+                    </div>
+
+                    <div class="panel">
+
+                        <div class="panel-header">
+                            <div>
+                                <h3>Detection Rule Repository</h3>
+                                <p>Rule information retrieved from the backend</p>
+                            </div>
+                        </div>
+
+                        <div class="table-wrapper">
+
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>ID</th>
+                                        <th>Rule Name</th>
+                                        <th>Rule Type</th>
+                                        <th>Generated By</th>
+                                        <th>Model</th>
+                                        <th>Status</th>
+                                        <th>Created At</th>
+                                    </tr>
+                                </thead>
+
+                                <tbody id="ai-rules-table">
+                                    <tr>
+                                        <td colspan="7" class="empty-state">
+                                            Loading AI detection rules...
+                                        </td>
+                                    </tr>
+                                </tbody>
+
+                            </table>
+
+                        </div>
+
+                    </div>
+
+                    <div class="panel detail-panel" id="rule-detail-panel">
+
+                        <div class="panel-header">
+                            <div>
+                                <h3>Detection Rule Details</h3>
+                                <p>Select a rule to inspect its query and explanation.</p>
+                            </div>
+                        </div>
+
+                        <div id="rule-detail-content" class="detail-content">
+                            No detection rule selected.
+                        </div>
+
+                    </div>
+
+                </section>
+
+
+                <!-- ================================= -->
+                <!-- 5. EVALUATION & COMPARISON -->
+                <!-- ================================= -->
+
+                <section class="dashboard-view" id="view-evaluation">
+
+                    <div class="section-heading">
+                        <div>
+                            <h2>Evaluation & Baseline Comparison</h2>
+                            <p>Analyze AI detection performance using recorded evaluation results.</p>
+                        </div>
+                    </div>
+
+                    <div class="stats-grid">
+
+                        <div class="stat-card">
+                            <span>Total Evaluations</span>
+                            <h2 id="evaluation-total">--</h2>
+                        </div>
+
+                        <div class="stat-card">
+                            <span>Completed Evaluations</span>
+                            <h2 id="evaluation-completed">--</h2>
+                        </div>
+
+                        <div class="stat-card">
+                            <span>Baseline Comparisons</span>
+                            <h2 id="comparison-total">--</h2>
+                        </div>
+
+                    </div>
+
+                    <div class="panel">
+
+                        <div class="panel-header">
+                            <div>
+                                <h3>Evaluation Results</h3>
+                                <p>Computed labeled-event metrics; smoke tests do not establish generalization.</p>
+                            </div>
+                        </div>
+
+                        <div class="table-wrapper">
+
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>ID</th>
+                                        <th>Attack Run</th>
+                                        <th>AI Rule</th>
+                                        <th>Detection Rate</th>
+                                        <th>False Positive Rate</th>
+                                        <th>Precision</th>
+                                        <th>Recall</th>
+                                        <th>F1 Score</th>
+                                        <th>Accuracy</th>
+                                        <th>Evaluation Scope</th>
+                                        <th>Confusion Matrix</th>
+                                        <th>Confidence</th>
+                                        <th>Detection Time</th>
+                                        <th>Status</th>
+                                    </tr>
+                                </thead>
+
+                                <tbody id="evaluations-table">
+                                    <tr>
+                                        <td colspan="14" class="empty-state">
+                                            Loading evaluation results...
+                                        </td>
+                                    </tr>
+                                </tbody>
+
+                            </table>
+
+                        </div>
+
+                    </div>
+
+
+                    <div class="panel">
+
+                        <div class="panel-header">
+                            <div>
+                                <h3>Baseline Comparison Results</h3>
+                                <p>AI evaluation metrics compared with baseline rules</p>
+                            </div>
+                        </div>
+
+                        <div class="table-wrapper">
+
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Baseline Rule</th>
+                                        <th>Detection Difference</th>
+                                        <th>False Positive Difference</th>
+                                        <th>Detection Time Difference</th>
+                                        <th>Compared At</th>
+                                    </tr>
+                                </thead>
+
+                                <tbody id="comparisons-table">
+                                    <tr>
+                                        <td colspan="5" class="empty-state">
+                                            Loading comparison results...
+                                        </td>
+                                    </tr>
+                                </tbody>
+
+                            </table>
+
+                        </div>
+
+                    </div>
+
+                </section>
+
+
+                <!-- ================================= -->
+                <!-- 6. AUTO-RESPONSE & RECOVERY -->
+                <!-- ================================= -->
+
+                <section class="dashboard-view" id="view-response">
+
+                    <div class="section-heading">
+                        <div>
+                            <h2>Auto-Response & Recovery</h2>
+                            <p>Monitor recorded response actions and recovery operations.</p>
+                        </div>
+                    </div>
+
+                    <div class="stats-grid">
+
+                        <div class="stat-card">
+                            <span>Response Records</span>
+                            <h2 id="response-total">--</h2>
+                        </div>
+
+                        <div class="stat-card">
+                            <span>Completed Responses</span>
+                            <h2 id="response-completed">--</h2>
+                        </div>
+
+                        <div class="stat-card">
+                            <span>Recovery Records</span>
+                            <h2 id="recovery-total">--</h2>
+                        </div>
+
+                    </div>
+
+                    <div class="panel">
+
+                        <div class="panel-header">
+                            <div>
+                                <h3>Auto-Response Activity</h3>
+                                <p>Recorded response execution details</p>
+                            </div>
+                        </div>
+
+                        <div class="table-wrapper">
+
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>ID</th>
+                                        <th>Response Type</th>
+                                        <th>Target</th>
+                                        <th>Action</th>
+                                        <th>Confidence</th>
+                                        <th>Status</th>
+                                        <th>Executed At</th>
+                                    </tr>
+                                </thead>
+
+                                <tbody id="responses-table">
+                                    <tr>
+                                        <td colspan="7" class="empty-state">
+                                            Loading response records...
+                                        </td>
+                                    </tr>
+                                </tbody>
+
+                            </table>
+
+                        </div>
+
+                    </div>
+
+
+                    <div class="panel">
+
+                        <div class="panel-header">
+                            <div>
+                                <h3>Recovery Operations</h3>
+                                <p>Recorded recovery and restoration activities</p>
+                            </div>
+                        </div>
+
+                        <div class="table-wrapper">
+
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>ID</th>
+                                        <th>System ID</th>
+                                        <th>Recovery Type</th>
+                                        <th>Recovery Method</th>
+                                        <th>Status</th>
+                                        <th>Started At</th>
+                                        <th>Completed At</th>
+                                    </tr>
+                                </thead>
+
+                                <tbody id="recoveries-table">
+                                    <tr>
+                                        <td colspan="7" class="empty-state">
+                                            Loading recovery records...
+                                        </td>
+                                    </tr>
+                                </tbody>
+
+                            </table>
+
+                        </div>
+
+                    </div>
+
+                </section>
+
+
+                <!-- ================================= -->
+                <!-- 7. SECURITY LOGS -->
+                <!-- ================================= -->
+
+                <section class="dashboard-view" id="view-logs">
+
+                    <div class="section-heading">
+                        <div>
+                            <h2>Security Log Monitoring</h2>
+                            <p>Inspect security log samples collected by the platform.</p>
+                        </div>
+                    </div>
+
+                    <div class="stats-grid">
+
+                        <div class="stat-card">
+                            <span>Total Log Samples</span>
+                            <h2 id="logs-total">--</h2>
+                        </div>
+
+                    </div>
+
+                    <div class="panel">
+
+                        <div class="panel-header">
+                            <div>
+                                <h3>Collected Security Logs</h3>
+                                <p>Test fixtures, controlled simulations, and unverified events are identified separately.</p>
+                            </div>
+                        </div>
+
+                        <div class="table-wrapper">
+
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>ID</th>
+                                        <th>Attack Run</th>
+                                        <th>Source</th>
+                                        <th>Event Type</th>
+                                        <th>Provenance</th>
+                                        <th>Log Level</th>
+                                        <th>Timestamp</th>
+                                    </tr>
+                                </thead>
+
+                                <tbody id="logs-table">
+                                    <tr>
+                                        <td colspan="7" class="empty-state">
+                                            Loading security logs...
+                                        </td>
+                                    </tr>
+                                </tbody>
+
+                            </table>
+
+                        </div>
+
+                    </div>
+
+                </section>
+
+
+                <!-- GLOBAL MESSAGE AREA -->
+                <div id="dashboard-message" class="dashboard-message"></div>
+
+            </div>
+
+        </main>
+
+    </div>
+
+
+    <!-- JAVASCRIPT FILES -->
+    <script src="js/config.js?v=2"></script>
+    <script src="js/api.js"></script>
+    <script src="js/charts.js"></script>
+    <script src="js/dashboard.js?v=2"></script>
+
+</body>
+</html>

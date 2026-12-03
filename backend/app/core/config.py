@@ -25,9 +25,15 @@ class Config:
 
     SQLALCHEMY_TRACK_MODIFICATIONS = False
 
+    SYSTEM_MONITOR_ALLOWED_NETWORKS = ("192.168.56.0/24",)
+    SYSTEM_MONITOR_TIMEOUT_SECONDS = 1
+    SYSTEM_MONITOR_MAX_WORKERS = 5
+
     # Splunk HTTP Event Collector configuration
+    SPLUNK_INDEX = os.getenv("SPLUNK_INDEX", "fyp_security")
     SPLUNK_HEC_URL = os.getenv("SPLUNK_HEC_URL")
     SPLUNK_HEC_TOKEN = os.getenv("SPLUNK_HEC_TOKEN")
+    SPLUNK_HEC_TIMEOUT = int(os.getenv("SPLUNK_HEC_TIMEOUT", "10"))
 
     # Splunk Management REST API configuration
     SPLUNK_REST_URL = os.getenv(
@@ -38,12 +44,30 @@ class Config:
     SPLUNK_REST_USERNAME = os.getenv("SPLUNK_REST_USERNAME")
     SPLUNK_REST_PASSWORD = os.getenv("SPLUNK_REST_PASSWORD")
 
-    # Temporary development setting for Splunk's self-signed certificate.
-    # Enable certificate verification when a trusted certificate is configured.
+    # Keep certificate verification enabled; use the local CA bundle when set.
+    SPLUNK_TLS_CA_BUNDLE = os.getenv("SPLUNK_TLS_CA_BUNDLE")
     SPLUNK_REST_VERIFY_SSL = (
-        os.getenv("SPLUNK_REST_VERIFY_SSL", "false").lower() == "true"
+        os.getenv("SPLUNK_REST_VERIFY_SSL", "true").lower() == "true"
     )
 
     SPLUNK_REST_TIMEOUT = int(
         os.getenv("SPLUNK_REST_TIMEOUT", "30")
+    )
+
+    # Local Ollama inference; remote model hosts are not supported.
+    OLLAMA_BASE_URL = os.getenv(
+        "OLLAMA_BASE_URL",
+        "http://127.0.0.1:11434"
+    )
+    OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
+    OLLAMA_TIMEOUT_SECONDS = int(
+        os.getenv("OLLAMA_TIMEOUT_SECONDS", "120")
+    )
+    AI_RULE_VALIDATION_TIMEOUT_SECONDS = int(
+        os.getenv("AI_RULE_VALIDATION_TIMEOUT_SECONDS", "60")
+    )
+
+    AUTO_RESPONSE_EXECUTION_ENABLED = (
+        os.getenv("AUTO_RESPONSE_EXECUTION_ENABLED", "false").lower()
+        == "true"
     )

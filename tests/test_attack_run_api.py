@@ -78,8 +78,7 @@ def test_update_attack_run(client):
     attack_run_id = create_response.get_json()["attack_run"]["id"]
 
     response = client.put(f"/api/attack-runs/{attack_run_id}", json={
-        "technique_name": "Updated Command Execution Test",
-        "execution_status": "completed"
+        "technique_name": "Updated Command Execution Test"
     })
 
     assert response.status_code == 200
@@ -87,7 +86,37 @@ def test_update_attack_run(client):
     data = response.get_json()["attack_run"]
 
     assert data["technique_name"] == "Updated Command Execution Test"
-    assert data["execution_status"] == "completed"
+    assert data["execution_status"] == "pending"
+
+
+def test_create_attack_run_cannot_claim_completed_execution(client):
+    system_id = create_test_system(client)
+
+    response = client.post("/api/attack-runs/", json={
+        "system_id": system_id,
+        "technique_id": "T1059",
+        "technique_name": "Command and Scripting Interpreter",
+        "execution_status": "completed"
+    })
+
+    assert response.status_code == 400
+    assert "verified simulation execution" in response.get_json()["error"]
+
+
+def test_update_attack_run_cannot_claim_completed_execution(client):
+    system_id = create_test_system(client)
+    attack_run_id = create_test_attack_run(
+        client,
+        system_id
+    ).get_json()["attack_run"]["id"]
+
+    response = client.put(
+        f"/api/attack-runs/{attack_run_id}",
+        json={"execution_status": "completed"}
+    )
+
+    assert response.status_code == 400
+    assert "verified simulation execution" in response.get_json()["error"]
 
 
 def test_delete_attack_run(client):

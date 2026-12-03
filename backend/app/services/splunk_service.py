@@ -9,8 +9,8 @@ class SplunkService:
     and the Splunk Management REST API.
     """
 
-    @staticmethod
-    def _get_session():
+    @classmethod
+    def _get_session(cls):
         """Create an authenticated Splunk REST API session."""
 
         username = current_app.config.get("SPLUNK_REST_USERNAME")
@@ -23,11 +23,19 @@ class SplunkService:
 
         session = requests.Session()
         session.auth = (username, password)
-        session.verify = current_app.config.get(
-            "SPLUNK_REST_VERIFY_SSL", False
-        )
+        session.verify = cls._get_tls_verify_setting()
 
         return session
+
+    @staticmethod
+    def _get_tls_verify_setting():
+        """Return the configured CA bundle or the secure verification flag."""
+
+        ca_bundle = current_app.config.get("SPLUNK_TLS_CA_BUNDLE")
+        if ca_bundle:
+            return ca_bundle
+
+        return current_app.config.get("SPLUNK_REST_VERIFY_SSL", True)
 
     @staticmethod
     def _get_base_url():

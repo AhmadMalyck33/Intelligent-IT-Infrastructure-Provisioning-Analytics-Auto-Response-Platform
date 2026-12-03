@@ -415,13 +415,27 @@ def test_update_auto_response(client):
         },
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 400
+    assert "verified response executor" in response.get_json()["error"]
 
-    data = response.get_json()["response"]
+    unchanged = client.get(f"/api/auto-responses/{response_id}")
+    assert unchanged.get_json()["execution_status"] == "pending"
 
-    assert data["execution_status"] == "completed"
-    assert data["action_description"] == "Updated test-only response record"
-    assert data["completed_at"] is not None
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        {"execution_status": "completed"},
+        {"execution_status": "running"},
+        {"result_details": {"action_executed": True}},
+        {"executed_at": "2026-12-03T00:00:00Z"},
+    ],
+)
+def test_generic_api_cannot_claim_a_response_was_executed(client, claim):
+    response, _ = create_test_response(client, claim)
+
+    assert response.status_code == 400
+    assert "verified response executor" in response.get_json()["error"]
 
 
 def test_update_auto_response_with_mismatched_system(client):

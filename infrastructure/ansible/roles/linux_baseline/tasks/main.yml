@@ -21,6 +21,13 @@
     state: started
     enabled: true
 
+- name: Configure independent Splunk telemetry when credentials are supplied
+  ansible.builtin.include_tasks: telemetry.yml
+  when:
+    - splunk_hec_url is defined
+    - splunk_hec_token is defined
+    - splunk_hec_ca_source is defined
+
 - name: Display Ubuntu provisioning information
   ansible.builtin.debug:
     msg:

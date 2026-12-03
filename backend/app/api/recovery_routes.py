@@ -1,4 +1,5 @@
 
+import ipaddress
 from datetime import datetime, timezone
 
 from flask import Blueprint, jsonify, request
@@ -6,6 +7,12 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
 from app.models import RecoveryLog, AttackRun, System
+from app.services.snapshot_recovery_service import (
+    RecoveryApprovalRequired,
+    RecoveryExecutionError,
+    RecoveryRequestError,
+    SnapshotRecoveryService,
+)
 
 
 recovery_bp = Blueprint(
@@ -166,7 +173,29 @@ def validate_recovery_data(data, creating=True):
         if value is not None and not isinstance(value, dict):
             return None, "recovery_details must be an object or null"
 
+        if (
+            isinstance(value, dict)
+            and "restoration_executed" in value
+            and value["restoration_executed"] is not False
+        ):
+            return None, (
+                "Only the verified recovery executor can record a restoration"
+            )
+
         validated["recovery_details"] = value
+
+    if validated.get("recovery_status", "pending") != "pending":
+        return None, (
+            "Recovery status is controlled by the verified recovery executor"
+        )
+
+    if any(
+        validated.get(field) is not None
+        for field in ("started_at", "completed_at")
+    ):
+        return None, (
+            "Recovery timestamps are controlled by the verified recovery executor"
+        )
 
     return validated, None
 
@@ -189,6 +218,48 @@ def validate_relationships(data):
             return None, "Attack run does not belong to the specified system", 400
 
     return None, None, None
+
+
+@recovery_bp.route("/restore-approved", methods=["POST"])
+def restore_approved_snapshot():
+    try:
+        remote_address = ipaddress.ip_address(request.remote_addr)
+    except (TypeError, ValueError):
+        return jsonify({"error": "Recovery is available only to local clients"}), 403
+
+    if not remote_address.is_loopback:
+        return jsonify({"error": "Recovery is available only to local clients"}), 403
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Request body must be a JSON object"}), 400
+
+    try:
+        recovery = SnapshotRecoveryService.execute_approved_restore(
+            data.get("system_id"),
+            data.get("snapshot_identifier"),
+            data.get("approval_confirmation"),
+        )
+    except RecoveryApprovalRequired as error:
+        return jsonify({"error": str(error)}), 403
+    except RecoveryRequestError as error:
+        return jsonify({"error": str(error)}), 400
+    except LookupError as error:
+        return jsonify({"error": str(error)}), 404
+    except RecoveryExecutionError as error:
+        db.session.rollback()
+        return jsonify({
+            "error": str(error),
+            "recovery_id": error.recovery_id,
+        }), 500
+    except SQLAlchemyError:
+        db.session.rollback()
+        return jsonify({"error": "Unable to store recovery result"}), 500
+
+    return jsonify({
+        "message": "Snapshot restored and post-restore checks completed",
+        "recovery": serialize_recovery(recovery),
+    }), 201
 
 
 @recovery_bp.route("/", methods=["POST"])

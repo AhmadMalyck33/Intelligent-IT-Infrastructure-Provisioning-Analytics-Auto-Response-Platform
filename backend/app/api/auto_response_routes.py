@@ -29,6 +29,7 @@ def serialize_response(response):
     return {
         "id": response.id,
         "attack_run_id": response.attack_run_id,
+        "splunk_event_id": response.splunk_event_id,
         "evaluation_id": response.evaluation_id,
         "system_id": response.system_id,
         "response_type": response.response_type,
@@ -197,23 +198,50 @@ def validate_response_data(data, creating=True):
         if value is not None and not isinstance(value, dict):
             return None, "result_details must be an object or null"
 
+        if (
+            isinstance(value, dict)
+            and "action_executed" in value
+            and value["action_executed"] is not False
+        ):
+            return None, (
+                "Only the verified response executor can record an executed action"
+            )
+
         validated["result_details"] = value
+
+    if validated.get("execution_status", "pending") != "pending":
+        return None, (
+            "Execution status is controlled by the verified response executor"
+        )
+
+    if any(
+        validated.get(field) is not None
+        for field in ("executed_at", "completed_at")
+    ):
+        return None, (
+            "Execution timestamps are controlled by the verified response executor"
+        )
 
     return validated, None
 
 
 def validate_relationships(data):
-    attack_run = db.session.get(AttackRun, data["attack_run_id"])
+    attack_run_id = data.get("attack_run_id")
+    attack_run = None
 
-    if not attack_run:
-        return None, "Attack run not found", 404
+    if attack_run_id is not None:
+        attack_run = db.session.get(AttackRun, attack_run_id)
 
-    system = db.session.get(System, data["system_id"])
+        if not attack_run:
+            return None, "Attack run not found", 404
+
+    system_id = data.get("system_id")
+    system = db.session.get(System, system_id)
 
     if not system:
         return None, "System not found", 404
 
-    if attack_run.system_id != system.id:
+    if attack_run and attack_run.system_id != system.id:
         return None, "System does not belong to the specified attack run", 400
 
     evaluation_id = data.get("evaluation_id")
@@ -224,7 +252,7 @@ def validate_relationships(data):
         if not evaluation:
             return None, "Evaluation not found", 404
 
-        if evaluation.attack_run_id != attack_run.id:
+        if not attack_run or evaluation.attack_run_id != attack_run.id:
             return None, "Evaluation does not belong to the specified attack run", 400
 
     return attack_run, None, None

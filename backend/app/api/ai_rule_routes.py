@@ -4,6 +4,12 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
 from app.models import AIRule, AttackRun
+from app.services.ai_detection_service import (
+    AIAnalysisService,
+    InvalidAnalysisEvent,
+    SplunkRuleValidationError,
+)
+from app.services.ollama_service import OllamaError, OllamaService
 
 
 ai_rule_bp = Blueprint(
@@ -21,6 +27,9 @@ def ai_rule_to_dict(ai_rule):
         "rule_type": ai_rule.rule_type,
         "detection_query": ai_rule.detection_query,
         "explanation": ai_rule.explanation,
+        "remediation": ai_rule.remediation,
+        "source_log_sample_id": ai_rule.source_log_sample_id,
+        "analysis_result": ai_rule.analysis_result,
         "generated_by": ai_rule.generated_by,
         "model_name": ai_rule.model_name,
         "status": ai_rule.status,
@@ -29,6 +38,71 @@ def ai_rule_to_dict(ai_rule):
             if ai_rule.created_at else None
         )
     }
+
+
+@ai_rule_bp.route("/model-status", methods=["GET"])
+def get_ollama_model_status():
+    try:
+        return jsonify(OllamaService.get_status()), 200
+    except OllamaError:
+        return jsonify({
+            "status": "unavailable",
+            "error": "The configured local Ollama model could not be checked",
+        }), 503
+
+
+@ai_rule_bp.route("/analyze-event", methods=["POST"])
+def analyze_log_event():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "A valid JSON object is required"}), 400
+
+    sample_id = data.get("log_sample_id")
+    if (
+        isinstance(sample_id, bool)
+        or not isinstance(sample_id, int)
+        or sample_id <= 0
+    ):
+        return jsonify({
+            "error": "log_sample_id must be a positive integer",
+        }), 400
+
+    try:
+        analysis, created = AIAnalysisService.analyze_log_sample(sample_id)
+    except LookupError as error:
+        return jsonify({"error": str(error)}), 404
+    except InvalidAnalysisEvent as error:
+        return jsonify({"error": str(error)}), 422
+    except OllamaError:
+        return jsonify({
+            "error": "Local Ollama inference could not be completed",
+        }), 503
+    except SQLAlchemyError:
+        db.session.rollback()
+        return jsonify({"error": "Unable to store the AI analysis"}), 500
+
+    return jsonify({
+        "analysis": analysis,
+        "created": created,
+    }), 201 if created else 200
+
+
+@ai_rule_bp.route("/<int:rule_id>/validate", methods=["POST"])
+def validate_generated_rule(rule_id):
+    try:
+        result = AIAnalysisService.validate_saved_rule(rule_id)
+        return jsonify({"validation": result}), 200
+    except LookupError as error:
+        return jsonify({"error": str(error)}), 404
+    except InvalidAnalysisEvent as error:
+        return jsonify({"error": str(error)}), 422
+    except SplunkRuleValidationError:
+        return jsonify({
+            "error": "Splunk could not validate the generated rule",
+        }), 502
+    except SQLAlchemyError:
+        db.session.rollback()
+        return jsonify({"error": "Unable to store rule validation evidence"}), 500
 
 
 # Create a new AI detection rule

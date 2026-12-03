@@ -6,6 +6,7 @@ from app.models.evaluation import Evaluation
 from app.models.baseline_comparison import BaselineComparison
 from app.models.auto_response_log import AutoResponseLog
 from app.models.recovery_log import RecoveryLog
+from app.models.provisioning_log import ProvisioningLog
 
 
 __all__ = [
@@ -17,4 +18,5 @@ __all__ = [
     "BaselineComparison",
     "AutoResponseLog",
     "RecoveryLog",
+    "ProvisioningLog",
 ]

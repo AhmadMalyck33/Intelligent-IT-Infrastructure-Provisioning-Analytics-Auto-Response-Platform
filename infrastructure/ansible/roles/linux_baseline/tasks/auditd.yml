@@ -1,0 +1,52 @@
+---
+- name: Check for the target SSH directory
+  ansible.builtin.stat:
+    path: /home/vagrant/.ssh
+  register: infra_authorized_keys_directory
+
+- name: Check for the target authorized_keys file
+  ansible.builtin.stat:
+    path: /home/vagrant/.ssh/authorized_keys
+  register: infra_authorized_keys_file
+
+- name: Check for installed cron directories
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /etc/cron.d
+    - /etc/cron.daily
+    - /etc/cron.hourly
+    - /etc/cron.weekly
+    - /etc/cron.monthly
+    - /var/spool/cron/crontabs
+  register: infra_cron_watch_paths
+
+- name: Install InfraSecure audit rules
+  ansible.builtin.template:
+    src: infrasecure-audit.rules.j2
+    dest: /etc/audit/rules.d/infra-secure.rules
+    owner: root
+    group: root
+    mode: "0640"
+  notify: Load InfraSecure audit rules
+
+- name: Enable the audit syslog dispatcher plugin
+  ansible.builtin.copy:
+    dest: /etc/audit/plugins.d/syslog.conf
+    owner: root
+    group: root
+    mode: "0640"
+    content: |
+      active = yes
+      direction = out
+      path = /sbin/audisp-syslog
+      type = always
+      args = LOG_LOCAL6 LOG_INFO
+      format = string
+  notify: Restart auditd
+
+- name: Enable and start auditd
+  ansible.builtin.service:
+    name: auditd
+    state: started
+    enabled: true

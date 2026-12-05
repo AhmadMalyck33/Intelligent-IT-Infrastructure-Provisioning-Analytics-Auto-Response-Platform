@@ -5,10 +5,14 @@ from flask import Blueprint, current_app, request, jsonify
 from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
-from app.models import AttackRun, System
+from app.models import AttackRun, RecoveryLog, System
 from app.services.attack_simulation_service import (
     AttackSimulationError,
     AttackSimulationService,
+)
+from app.services.simulation_target_service import (
+    UnsupportedSimulationTarget,
+    resolve_simulation_target,
 )
 
 
@@ -26,6 +30,7 @@ def attack_run_to_dict(attack_run):
         "technique_id": attack_run.technique_id,
         "technique_name": attack_run.technique_name,
         "attack_name": attack_run.attack_name,
+        "test_name": attack_run.test_name,
         "execution_status": attack_run.execution_status,
         "started_at": (
             attack_run.started_at.isoformat()
@@ -38,6 +43,18 @@ def attack_run_to_dict(attack_run):
         "source_ip": attack_run.source_ip,
         "description": attack_run.description,
         "created_at": attack_run.created_at.isoformat()
+    }
+
+
+def recovery_to_dict(recovery):
+    if recovery is None:
+        return None
+
+    return {
+        "id": recovery.id,
+        "recovery_status": recovery.recovery_status,
+        "snapshot_identifier": recovery.snapshot_identifier,
+        "recovery_details": recovery.recovery_details,
     }
 
 
@@ -80,6 +97,15 @@ def create_attack_run():
                 "error": f"{field} must be a non-empty string"
             }), 400
 
+    if "test_name" in data and (
+        not isinstance(data["test_name"], str)
+        or not data["test_name"].strip()
+        or len(data["test_name"]) > 120
+    ):
+        return jsonify({
+            "error": "test_name must be a non-empty string of at most 120 characters"
+        }), 400
+
     if data.get("execution_status", "pending") != "pending":
         return jsonify({
             "error": (
@@ -100,6 +126,11 @@ def create_attack_run():
         technique_id=data["technique_id"].strip(),
         technique_name=data["technique_name"].strip(),
         attack_name=data.get("attack_name"),
+        test_name=(
+            data["test_name"].strip()
+            if "test_name" in data
+            else None
+        ),
         execution_status="pending",
         source_ip=data.get("source_ip"),
         description=data.get("description")
@@ -154,10 +185,13 @@ def run_controlled_simulation():
 
     scenario = data.get("scenario")
 
-    if not isinstance(scenario, str) or scenario not in {
-        "safe_shell_telemetry",
-        "single_ssh_auth_failure",
-    }:
+    if (
+        not isinstance(scenario, str)
+        or scenario not in (
+            AttackSimulationService.SUPPORTED_SCENARIOS
+            | {AttackSimulationService.SSH_AUTH_SCENARIO}
+        )
+    ):
         return jsonify({
             "error": "The requested controlled simulation is not supported"
         }), 400
@@ -169,22 +203,35 @@ def run_controlled_simulation():
             "error": "Target system not found"
         }), 404
 
-    if (
-        system.environment.lower() != "lab"
-        or system.ip_address != AttackSimulationService.TARGET_IP
-    ):
+    try:
+        resolve_simulation_target(system)
+    except UnsupportedSimulationTarget as error:
         return jsonify({
-            "error": (
-                "These first simulations are limited to the registered "
-                "Ubuntu lab target at 192.168.56.30."
-            )
+            "error": str(error)
         }), 403
 
+    active_recovery = RecoveryLog.query.filter_by(
+        system_id=system.id,
+        recovery_status="running",
+    ).order_by(RecoveryLog.started_at.desc()).first()
+    if active_recovery is not None:
+        return jsonify({
+            "error": (
+                "A previous simulation is still restoring this VM. "
+                "Wait for recovery to finish before starting another run."
+            ),
+            "recovery_id": active_recovery.id,
+            "recovery": recovery_to_dict(active_recovery),
+        }), 409
+
     try:
-        if scenario == "safe_shell_telemetry":
-            result = AttackSimulationService.run_safe_shell_telemetry(system)
-        else:
+        if scenario == AttackSimulationService.SSH_AUTH_SCENARIO:
             result = AttackSimulationService.run_single_ssh_auth_failure(system)
+        else:
+            result = AttackSimulationService.run_technique_scenario(
+                system,
+                scenario,
+            )
     except AttackSimulationError as error:
         current_app.logger.exception(
             "Controlled simulation failed for attack run %s",
@@ -193,13 +240,17 @@ def run_controlled_simulation():
         return jsonify({
             "error": str(error),
             "attack_run": attack_run_to_dict(error.attack_run),
+            "recovery_id": error.recovery_id,
+            "recovery": recovery_to_dict(error.recovery),
         }), 502
 
+    recovery = result["recovery"]
     return jsonify({
-        "message": "Controlled simulation completed and verified",
+        "message": "Controlled simulation completed and the VM was restored",
         "attack_run": attack_run_to_dict(result["attack_run"]),
         "logs_collected": len(result["log_samples"]),
         "splunk_delivery": result["splunk_delivery"],
+        "recovery": recovery_to_dict(recovery),
     }), 201
 
 
@@ -269,6 +320,7 @@ def update_attack_run(attack_run_id):
         "technique_id",
         "technique_name",
         "attack_name",
+        "test_name",
         "source_ip",
         "description"
     ]
@@ -284,6 +336,24 @@ def update_attack_run(attack_run_id):
                     }), 400
 
                 value = value.strip()
+            elif field == "test_name":
+                if (
+                    value is not None
+                    and (
+                        not isinstance(value, str)
+                        or not value.strip()
+                        or len(value) > 120
+                    )
+                ):
+                    return jsonify({
+                        "error": (
+                            "test_name must be null or a non-empty string "
+                            "of at most 120 characters"
+                        )
+                    }), 400
+
+                if isinstance(value, str):
+                    value = value.strip()
 
             setattr(attack_run, field, value)
 

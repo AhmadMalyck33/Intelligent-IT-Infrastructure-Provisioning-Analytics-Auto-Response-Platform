@@ -7,7 +7,10 @@ import pytest
 FORWARDER_PATH = (
     Path(__file__).parent.parent
     / "infrastructure"
-    / "telemetry"
+    / "ansible"
+    / "roles"
+    / "linux_baseline"
+    / "files"
     / "journal_forwarder.py"
 )
 SPEC = importlib.util.spec_from_file_location(
@@ -43,6 +46,26 @@ def test_build_hec_payload_preserves_native_event_provenance():
     assert len(payload["event"]["event_id"]) == 64
 
 
+def test_build_hec_payload_labels_audit_events_separately():
+    payload = FORWARDER.build_hec_payload(
+        {
+            "__CURSOR": "audit-cursor-456",
+            "__REALTIME_TIMESTAMP": "1796237884007379",
+            "_HOSTNAME": "fyp-linux-target",
+            "SYSLOG_FACILITY": "22",
+            "SYSLOG_IDENTIFIER": "audispd",
+            "MESSAGE": "type=SYSCALL msg=audit(1796237884.007:42):",
+            "PRIORITY": "6",
+        },
+        "fyp_security",
+    )
+
+    assert payload["source"] == "systemd:journal:auditd"
+    assert payload["event"]["event_origin"] == "native_auditd"
+    assert payload["event"]["systemd_unit"] == "auditd"
+    assert payload["event"]["syslog_facility"] == "22"
+
+
 def test_build_hec_payload_rejects_journal_entries_without_cursor():
     with pytest.raises(ValueError, match="missing required fields"):
         FORWARDER.build_hec_payload(
@@ -60,12 +83,36 @@ def test_new_forwarder_starts_without_replaying_old_journal_entries():
 
     assert "--lines=0" in command
     assert "--no-tail" not in command
+    assert "_SYSTEMD_UNIT=ssh.service" in command
+    assert "+" in command
+    assert "SYSLOG_FACILITY=22" in command
 
 
 def test_forwarder_resumes_after_last_acknowledged_cursor():
     command = FORWARDER.journalctl_command("cursor-123")
 
     assert command[-2:] == ["--after-cursor", "cursor-123"]
+
+
+def test_role_deploys_forwarder_without_requiring_hec_credentials():
+    role_tasks = (
+        Path(__file__).parent.parent
+        / "infrastructure"
+        / "ansible"
+        / "roles"
+        / "linux_baseline"
+        / "tasks"
+        / "main.yml"
+    ).read_text(encoding="utf-8-sig")
+    forwarder_task, telemetry_setup = role_tasks.split(
+        "- name: Configure independent Splunk telemetry when credentials are supplied",
+        maxsplit=1,
+    )
+
+    assert 'src: "{{ role_path }}/files/journal_forwarder.py"' in forwarder_task
+    assert "Update native journal forwarder independently of HEC credentials" in forwarder_task
+    assert "splunk_hec_token" not in forwarder_task
+    assert "splunk_hec_token is defined" in telemetry_setup
 
 
 def test_forwarder_configuration_restricts_hec_to_the_lab(monkeypatch, tmp_path):

@@ -50,7 +50,7 @@ def create_test_evaluation(client, attack_run_id, ai_rule_id):
         "false_positive_rate": 0.05,
         "time_to_detect": 2.5,
         "confidence_score": 0.85,
-        "evaluation_status": "completed",
+        "evaluation_status": "pending",
         "evaluation_details": {
             "test_only": True,
             "actual_attack_executed": False

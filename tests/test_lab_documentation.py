@@ -1,0 +1,134 @@
+from pathlib import Path
+
+from app.services.attack_simulation_service import TECHNIQUE_SCENARIOS
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TECHNIQUE_IDS = {
+    "T1059.004",
+    "T1053.003",
+    "T1070.002",
+    "T1136.001",
+    "T1087.001",
+    "T1082",
+    "T1016",
+    "T1057",
+    "T1098.004",
+    "T1548.003",
+}
+def technique_statuses(document: str) -> dict[str, str]:
+    statuses = {}
+    for line in document.splitlines():
+        if not line.startswith("| T") or line.startswith("| Technique"):
+            continue
+        columns = [column.strip() for column in line.strip("|").split("|")]
+        statuses[columns[0]] = columns[-1]
+    return statuses
+
+
+def test_readme_and_simulation_docs_agree_on_technique_status() -> None:
+    documents = (
+        (ROOT / "README.md").read_text(encoding="utf-8"),
+        (ROOT / "documentation" / "controlled-attack-simulations.md").read_text(
+            encoding="utf-8"
+        ),
+    )
+
+    for document in documents:
+        statuses = technique_statuses(document)
+        assert set(statuses) == TECHNIQUE_IDS
+        for technique_id in TECHNIQUE_IDS:
+            assert "implemented" in statuses[technique_id].lower()
+            assert "verification pending" in statuses[technique_id].lower()
+
+    audit = (
+        ROOT / "documentation" / "consolidated-requirements-audit.md"
+    ).read_text(encoding="utf-8")
+    fr3 = next(line for line in audit.splitlines() if "| FR-3:" in line)
+    assert all(technique_id in fr3 for technique_id in TECHNIQUE_IDS)
+    assert "unit-tested" in fr3
+    assert "not live-verified" in fr3
+
+
+def test_lab_documentation_states_network_and_telemetry_status() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8").lower()
+    simulations = (
+        ROOT / "documentation" / "controlled-attack-simulations.md"
+    ).read_text(encoding="utf-8").lower()
+    audit = (
+        ROOT / "documentation" / "consolidated-requirements-audit.md"
+    ).read_text(encoding="utf-8").lower()
+
+    for document in (readme, simulations, audit):
+        assert "192.168.56.0/24" in document
+        assert "host-only" in document
+        assert "nat" in document
+        assert "192.168.56.1" in document
+        assert "journald" in document
+        assert "auditd" in document
+    assert "live-lab verification pending" in simulations
+    assert "not live-verified" in audit
+
+
+def test_audit_records_kali_playbook_and_auditd_status_without_overclaiming() -> None:
+    audit = (
+        ROOT / "documentation" / "consolidated-requirements-audit.md"
+    ).read_text(encoding="utf-8")
+    evaluation = (
+        ROOT / "documentation" / "evaluation-workflow.md"
+    ).read_text(encoding="utf-8")
+
+    for document in (audit, evaluation):
+        normalized = " ".join(document.split())
+        assert "ok=16 changed=2 unreachable=0 failed=0 skipped=1" in normalized
+        assert "192.168.56.30" in normalized
+        assert "auditd" in normalized
+        assert "audisp-syslog" in normalized
+        assert "probe" in normalized.lower()
+        assert "INFRASECURE_AUDIT_PROBE_20261204T123955Z" in normalized
+        assert "SYSLOG_FACILITY=22" in normalized
+        assert "systemd:journal:auditd" in normalized
+
+    normalized_audit = " ".join(audit.split())
+    assert "No project database records were changed" in normalized_audit
+    assert "no plugins" in normalized_audit.lower()
+    assert "one active plugin" in normalized_audit.lower()
+    assert "initialization" in normalized_audit.lower()
+    assert "INFRASECURE_AUDIT_PROBE_20261204T115710Z" in normalized_audit
+    assert "SYSLOG_FACILITY=1" in normalized_audit
+    assert "initial Splunk searches returned zero" in normalized_audit
+
+
+def test_audit_reports_observed_local_lora_results_and_limits() -> None:
+    audit = (
+        ROOT / "documentation" / "consolidated-requirements-audit.md"
+    ).read_text(encoding="utf-8")
+
+    assert "HuggingFaceTB/SmolLM2-135M-Instruct" in audit
+    assert "75% detection accuracy" in audit
+    assert "30% category accuracy" in audit
+    assert "40% severity accuracy" in audit
+    assert "five false positives among five benign examples" in audit
+    assert "not integrated with Ollama or the backend" in audit
+
+
+def test_single_ssh_failure_is_not_mapped_to_brute_force() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    simulations = (
+        ROOT / "documentation" / "controlled-attack-simulations.md"
+    ).read_text(encoding="utf-8")
+
+    for document in (readme, simulations):
+        assert "`single_ssh_auth_failure`" in document
+        assert "`UNMAPPED`" in document
+        assert "T1110" in document
+
+
+def test_dashboard_exposes_only_the_fixed_supported_scenarios() -> None:
+    dashboard = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+
+    for scenario in TECHNIQUE_SCENARIOS:
+        assert f'value="{scenario}"' in dashboard
+
+    assert 'value="single_ssh_auth_failure"' in dashboard
+    assert "arbitrary_command" not in dashboard

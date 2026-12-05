@@ -1,5 +1,5 @@
 [Unit]
-Description=InfraSecure native SSH journal forwarding
+Description=InfraSecure native SSH and audit journal forwarding
 After=network-online.target systemd-journald.service
 Wants=network-online.target
 

@@ -1,5 +1,11 @@
 # System connectivity monitoring
 
+The lab is Linux-first: registered systems are Ubuntu targets on the private
+`192.168.56.0/24` host-only network. Vagrant's NAT interface is retained for
+VM management, while lab traffic uses the host-only addresses. This does not
+make the environment air-gapped. Monitoring is restricted to the configured
+private lab range, and the API remains loopback-only.
+
 InfraSecure distinguishes stored inventory from observed connectivity:
 
 - **Registered** means a system record exists in PostgreSQL.

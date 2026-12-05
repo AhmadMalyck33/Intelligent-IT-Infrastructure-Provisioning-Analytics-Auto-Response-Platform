@@ -55,7 +55,9 @@ window.API = (() => {
                         ? data.message || data.error || `HTTP Error ${response.status}`
                         : data || `HTTP Error ${response.status}`;
 
-                throw new Error(message);
+                const requestError = new Error(message);
+                requestError.responseData = data;
+                throw requestError;
             }
 
             return data;
@@ -103,6 +105,17 @@ window.API = (() => {
             });
         },
 
+        destroyManagedVM(systemId, confirmation) {
+            return request(`/api/systems/${systemId}/virtual-machine`, {
+                method: "DELETE",
+                body: JSON.stringify({ confirmation })
+            }, 300000);
+        },
+
+        getProvisioningLogs() {
+            return request("/api/provisioning-logs/");
+        },
+
         // Attack simulations
         getAttackRuns() {
             return request("/api/attack-runs/");
@@ -118,7 +131,7 @@ window.API = (() => {
                         scenario
                     })
                 },
-                60000
+                600000
             );
         },
 

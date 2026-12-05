@@ -23,6 +23,7 @@ window.Dashboard = (() => {
 
     const state = {
         systems: [],
+        provisioningLogs: [],
         attacks: [],
         logs: [],
         rules: [],
@@ -34,6 +35,7 @@ window.Dashboard = (() => {
         health: null,
         errors: []
     };
+    let controlledSimulationInProgress = false;
 
     const viewInformation = {
         overview: {
@@ -266,6 +268,11 @@ window.Dashboard = (() => {
 
         const requests = [
             loadResource("systems", "getSystems", "systems"),
+            loadResource(
+                "provisioningLogs",
+                "getProvisioningLogs",
+                "provisioning_logs"
+            ),
             loadResource("attacks", "getAttackRuns", "attack_runs"),
             loadResource("logs", "getLogSamples", "log_samples"),
             loadResource("rules", "getAIRules", "ai_rules"),
@@ -331,9 +338,84 @@ window.Dashboard = (() => {
                     key: "last_successful_check_at",
                     render: (item) =>
                         formatDate(item.last_successful_check_at)
+                },
+                {
+                    render: (item) => {
+                        const configuration = item.configuration_state || {};
+                        if (
+                            configuration.managed_by !==
+                            "infrasecure-provisioner"
+                        ) {
+                            return "Not managed by InfraSecure";
+                        }
+                        if (
+                            configuration.virtual_machine_state ===
+                            "destroyed"
+                        ) {
+                            return "Destroyed (inventory retained)";
+                        }
+
+                        const container = document.createElement("div");
+                        const details = document.createElement("div");
+                        details.textContent = [
+                            configuration.vagrant_machine,
+                            configuration.vm_state,
+                            configuration.memory_mb
+                                ? `${configuration.memory_mb} MB RAM`
+                                : null,
+                            configuration.cpu_count
+                                ? `${configuration.cpu_count} vCPU`
+                                : null,
+                            configuration.test_user
+                                ? `Test user ${configuration.test_user}`
+                                : null,
+                            configuration.vm_uuid
+                                ? `UUID ${configuration.vm_uuid}`
+                                : null
+                        ].filter(Boolean).join(" · ");
+                        container.appendChild(details);
+
+                        if (configuration.guest_verified !== true) {
+                            const verification = document.createElement("div");
+                            verification.textContent =
+                                "Guest boot/IP verification failed";
+                            container.appendChild(verification);
+                        }
+
+                        const button = document.createElement("button");
+                        button.type = "button";
+                        button.className = "text-button";
+                        button.dataset.destroyManagedVm = String(item.id);
+                        button.textContent = "Destroy VM";
+                        container.appendChild(button);
+                        return container;
+                    }
                 }
             ],
             "No registered infrastructure systems found."
+        );
+    }
+
+    function renderProvisioningLogs() {
+        renderTable(
+            "provisioning-logs-table",
+            [...state.provisioningLogs].reverse(),
+            [
+                { key: "machine_name" },
+                { key: "step_name" },
+                {
+                    render: (item) => createStatusElement(item.status)
+                },
+                {
+                    render: (item) =>
+                        `${item.message || "—"}${item.error_type ? ` (${item.error_type})` : ""}`
+                },
+                {
+                    key: "created_at",
+                    render: (item) => formatDate(item.created_at)
+                }
+            ],
+            "No provisioning activity has been recorded."
         );
     }
 
@@ -355,6 +437,61 @@ window.Dashboard = (() => {
         message.className = text
             ? `dashboard-message show ${status}`
             : "dashboard-message";
+    }
+
+    function setupManagedVMDestroy() {
+        const table = getElement("systems-table");
+        if (!table) return;
+
+        table.addEventListener("click", async (event) => {
+            const button = event.target.closest("[data-destroy-managed-vm]");
+            if (!button) return;
+
+            const system = state.systems.find(
+                (item) => String(item.id) === button.dataset.destroyManagedVm
+            );
+            const machineName =
+                system && system.configuration_state
+                    ? system.configuration_state.vagrant_machine
+                    : null;
+            if (!system || !machineName) return;
+
+            const expected = `DESTROY ${machineName}`;
+            const confirmation = window.prompt(
+                `This permanently deletes the VM and its virtual disk. ` +
+                `The inventory/history will remain. Type "${expected}" to continue:`
+            );
+            if (confirmation === null) return;
+            if (confirmation !== expected) {
+                setSystemMonitoringMessage(
+                    "VM destruction cancelled: confirmation did not match.",
+                    "error"
+                );
+                return;
+            }
+
+            button.disabled = true;
+            setSystemMonitoringMessage(
+                `Destroying managed VM ${machineName}...`,
+                ""
+            );
+            try {
+                const result = await window.API.destroyManagedVM(
+                    system.id,
+                    confirmation
+                );
+                await refreshDashboard();
+                setSystemMonitoringMessage(
+                    result.message || `Destroyed ${machineName}.`,
+                    "success"
+                );
+            } catch (error) {
+                console.error(`Failed to destroy ${machineName}:`, error);
+                setSystemMonitoringMessage(error.message, "error");
+            } finally {
+                button.disabled = false;
+            }
+        });
     }
 
     async function checkSystemConnectivity() {
@@ -550,19 +687,37 @@ window.Dashboard = (() => {
 
         if (!select || !runButton) return;
 
+        const previousSelection = select.value;
         select.replaceChildren();
 
-        const supportedTargets = state.systems.filter(
-            (system) =>
+        const supportedTargets = state.systems.filter((system) => {
+            const configuration = system.configuration_state || {};
+            const isLegacyTarget = (
                 system.environment === "lab"
                 && system.ip_address === "192.168.56.30"
-        );
+                && system.hostname === "fyp-linux-target"
+            );
+            const isManagedTarget = (
+                system.environment === "lab"
+                && system.status !== "inactive"
+                && configuration.managed_by === "infrasecure-provisioner"
+                && configuration.virtual_machine_state !== "destroyed"
+                && configuration.guest_verified === true
+                && /^target(?:0[2-9]|[1-6][0-9]|70)$/.test(
+                    configuration.vagrant_machine || ""
+                )
+                && configuration.guest_hostname === system.hostname
+                && configuration.guest_ip_address === system.ip_address
+            );
+
+            return isLegacyTarget || isManagedTarget;
+        });
 
         if (supportedTargets.length === 0) {
             const option = document.createElement("option");
             option.value = "";
             option.textContent =
-                "Register the supported lab target (192.168.56.30)";
+                "Register a supported lab VM or provision a verified InfraSecure target";
             select.appendChild(option);
             runButton.disabled = true;
             return;
@@ -575,7 +730,19 @@ window.Dashboard = (() => {
             select.appendChild(option);
         });
 
-        runButton.disabled = false;
+        const previousTarget = supportedTargets.find(
+            (system) => String(system.id) === previousSelection
+        );
+        const managedTarget = supportedTargets.find((system) => {
+            const configuration = system.configuration_state || {};
+            return (
+                configuration.managed_by === "infrasecure-provisioner"
+                && configuration.guest_verified === true
+            );
+        });
+        const defaultTarget = previousTarget || managedTarget || supportedTargets[0];
+        select.value = String(defaultTarget.id);
+        runButton.disabled = controlledSimulationInProgress;
     }
 
     function setupControlledSimulation() {
@@ -606,9 +773,89 @@ window.Dashboard = (() => {
             }
 
             runButton.disabled = true;
+            controlledSimulationInProgress = true;
             message.textContent =
-                "Running the controlled simulation and collecting target logs...";
-            message.className = "dashboard-message";
+                "Running the protected simulation, collecting logs, and "
+                + "restoring the VM to its original state...";
+            message.className = "dashboard-message show";
+
+            const previousRunIds = new Set(
+                state.attacks.map((run) => Number(run.id))
+            );
+            let progressRefreshInFlight = false;
+            const refreshSimulationProgress = async () => {
+                if (progressRefreshInFlight) return;
+
+                progressRefreshInFlight = true;
+                try {
+                    await loadAllData();
+                    renderDashboard();
+
+                    const currentRun = state.attacks
+                        .filter((run) =>
+                            Number(run.system_id) === systemId
+                            && !previousRunIds.has(Number(run.id))
+                        )
+                        .sort((left, right) =>
+                            Number(right.id) - Number(left.id)
+                        )[0];
+
+                    if (!currentRun) return;
+
+                    const logCount = state.logs.filter(
+                        (log) =>
+                            Number(log.attack_run_id)
+                            === Number(currentRun.id)
+                    ).length;
+                    const recovery = state.recoveries.find(
+                        (item) =>
+                            Number(item.attack_run_id)
+                            === Number(currentRun.id)
+                    );
+                    const restoreVerified = (
+                        recovery
+                        && recovery.recovery_details
+                        && recovery.recovery_details.post_restore_verified
+                        === true
+                    );
+
+                    if (
+                        currentRun.execution_status === "completed"
+                        && logCount > 0
+                    ) {
+                        message.textContent =
+                            `Run #${currentRun.id} completed; ${logCount} `
+                            + "log(s) are now available in Security Logs. "
+                            + (
+                                restoreVerified
+                                    ? "Snapshot restoration is verified."
+                                    : "Snapshot restoration is still in progress."
+                            );
+                    } else {
+                        message.textContent =
+                            `Run #${currentRun.id} is `
+                            + `${currentRun.execution_status}; `
+                            + "checking for collected logs and VM restoration.";
+                    }
+                } catch (error) {
+                    console.error(
+                        "Could not refresh simulation progress:",
+                        error
+                    );
+                    message.textContent =
+                        "The simulation is still running, but refreshing "
+                        + `dashboard logs failed: ${error.message}`;
+                    message.className = "dashboard-message show";
+                } finally {
+                    progressRefreshInFlight = false;
+                }
+            };
+            const progressRefreshTimer = window.setInterval(
+                () => {
+                    refreshSimulationProgress();
+                },
+                10000
+            );
 
             try {
                 const result = await window.API.runControlledSimulation(
@@ -618,21 +865,63 @@ window.Dashboard = (() => {
                 const splunkStatus = result.splunk_delivery
                     ? result.splunk_delivery.status
                     : "unknown";
+                const recovery = result.recovery || {};
+                const recoveryDetails = recovery.recovery_details || {};
+                const snapshotMessage = recoveryDetails.snapshot_retained === true
+                    ? "VM restored; its snapshot was retained for review."
+                    : recoveryDetails.snapshot_retained === false
+                        ? "VM restored; temporary snapshot cleaned up."
+                        : "VM restored; snapshot retention could not be verified.";
 
                 message.textContent =
                     `Run #${result.attack_run.id} completed; `
                     + `${result.logs_collected} target log(s) stored. `
-                    + `Splunk HEC: ${splunkStatus}.`;
-                message.className = splunkStatus === "failed"
-                    ? "dashboard-message error"
-                    : "dashboard-message success";
+                    + `Splunk HEC: ${splunkStatus}. `
+                    + snapshotMessage;
+                message.className = "dashboard-message show";
 
                 await refreshDashboard();
             } catch (error) {
+                const responseData = error.responseData || {};
+                const recovery = responseData.recovery || {};
+                const recoveryDetails = recovery.recovery_details || {};
+                if (recovery.recovery_status === "running") {
+                    message.textContent =
+                        "Another simulation is still restoring this VM. "
+                        + "This request was not run; wait for recovery to "
+                        + "finish, then try again.";
+                    message.className = "dashboard-message show";
+                    return;
+                }
+
+                const recoveryMessage = recovery.recovery_status
+                    ? ` VM restoration: ${recovery.recovery_status}.`
+                    : responseData.recovery_id
+                        ? ` Recovery record #${responseData.recovery_id}.`
+                        : "";
+                const snapshotMessage = recoveryDetails.snapshot_retained === true
+                    ? " Snapshot retained for review."
+                    : recoveryDetails.snapshot_creation_uncertain
+                        ? " Snapshot presence is unverified; do not retry until VM recovery is checked."
+                        : "";
+                let refreshMessage = "";
+
+                try {
+                    await refreshDashboard();
+                } catch (refreshError) {
+                    refreshMessage =
+                        ` Dashboard refresh failed: ${refreshError.message}`;
+                }
+
                 message.textContent =
-                    `Simulation did not complete: ${error.message}`;
-                message.className = "dashboard-message error";
+                    `Simulation did not complete: ${error.message}`
+                    + recoveryMessage
+                    + snapshotMessage
+                    + refreshMessage;
+                message.className = "dashboard-message show";
             } finally {
+                window.clearInterval(progressRefreshTimer);
+                controlledSimulationInProgress = false;
                 renderControlledSimulationTargets();
             }
         });
@@ -1076,14 +1365,49 @@ function renderResponses() {
             { key: "system_id" },
             { key: "recovery_type" },
             { key: "recovery_method" },
+            {
+                render: (item) =>
+                    item.snapshot_identifier || "—"
+            },
+            {
+                render: (item) => {
+                    const details = item.recovery_details || {};
+
+                    if (details.snapshot_retained === true) {
+                        return createStatusElement("Retained");
+                    }
+
+                    if (details.snapshot_retained === false) {
+                        return createStatusElement(
+                            details.restoration_executed === true
+                                ? "Removed after verified restore"
+                                : "Not present"
+                        );
+                    }
+
+                    if (details.snapshot_creation_uncertain === true) {
+                        return createStatusElement("Unverified");
+                    }
+
+                    return "—";
+                }
+            },
 
             {
                 render: (item) => {
                     const details = item.recovery_details || {};
 
                     if (details.restoration_executed === false) {
+                        if (details.cleanup_verified === true) {
+                            return createStatusElement(
+                                "VM state verified; no snapshot restore"
+                            );
+                        }
+
                         return createStatusElement(
-                            "Test record — not restored"
+                            details.snapshot_creation_uncertain === true
+                                ? "VM recovery unverified"
+                                : "Test record — not restored"
                         );
                     }
 
@@ -1278,6 +1602,7 @@ function renderResponses() {
         renderControlledSimulationTargets();
         renderRecentAttacks();
         renderInfrastructure();
+        renderProvisioningLogs();
         renderMitreCoverage();
         renderAIRules();
         renderEvaluations();
@@ -1400,6 +1725,7 @@ function renderResponses() {
         setupNavigation();
         setupRuleSelection();
         setupSystemRegistration();
+        setupManagedVMDestroy();
         setupControlledSimulation();
 
         const refreshButton = getElement("refresh-btn");

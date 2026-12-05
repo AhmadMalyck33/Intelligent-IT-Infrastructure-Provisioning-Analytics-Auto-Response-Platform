@@ -1,0 +1,19 @@
+# Record interactive-user process execution without collecting system daemons.
+-a always,exit -F arch=b64 -S execve -F auid>=1000 -F auid!=unset -k infrasecure_execve
+-a always,exit -F arch=b32 -S execve -F auid>=1000 -F auid!=unset -k infrasecure_execve
+
+# Watch cron configuration and the target's SSH key directory.
+{% for path_result in infra_cron_watch_paths.results %}
+{% if path_result.stat.exists %}
+-w {{ path_result.item }} -p wa -k infrasecure_cron
+{% endif %}
+{% endfor %}
+{% if infra_authorized_keys_directory.stat.exists %}
+-w /home/vagrant/.ssh -p wa -k infrasecure_ssh_keys
+{% endif %}
+{% if infra_authorized_keys_file.stat.exists %}
+-w /home/vagrant/.ssh/authorized_keys -p wa -k infrasecure_ssh_keys
+{% endif %}
+
+# A directory watch covers direct entries, not auditd's nested audit.log.
+-w /var/log -p wa -k infrasecure_var_log

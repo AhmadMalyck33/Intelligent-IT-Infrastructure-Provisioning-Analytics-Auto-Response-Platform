@@ -1,11 +1,15 @@
 
+import uuid
+import re
+from datetime import datetime, timezone
 import ipaddress
 
-from flask import Blueprint, request, jsonify
-from sqlalchemy.exc import IntegrityError
+from flask import Blueprint, current_app, request, jsonify
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.extensions import db
-from app.models import System
+from app.models import ProvisioningLog, System
+from app.services.managed_vm_service import ManagedVMError, destroy_managed_vm
 from app.services.system_monitor_service import refresh_registered_systems
 
 
@@ -324,3 +328,112 @@ def delete_system(system_id):
                 "or recovery records and cannot be deleted."
             )
         }), 409
+
+
+@system_bp.route("/<int:system_id>/virtual-machine", methods=["DELETE"])
+def destroy_registered_virtual_machine(system_id):
+    try:
+        requester = ipaddress.ip_address(request.remote_addr or "")
+    except ValueError:
+        return jsonify({"error": "VM destruction is available only locally"}), 403
+    if not requester.is_loopback:
+        return jsonify({"error": "VM destruction is available only locally"}), 403
+
+    system = db.session.get(System, system_id)
+    if system is None:
+        return jsonify({"error": "System not found"}), 404
+
+    configuration_state = system.configuration_state
+    if not isinstance(configuration_state, dict):
+        configuration_state = {}
+    machine_name = configuration_state.get("vagrant_machine")
+    if (
+        configuration_state.get("managed_by") != "infrasecure-provisioner"
+        or configuration_state.get("virtual_machine_state") == "destroyed"
+        or not isinstance(machine_name, str)
+        or re.fullmatch(r"target(?:0[2-9]|[1-6][0-9]|70)", machine_name) is None
+        or system.ip_address != (
+            f"192.168.56.{29 + int(machine_name.removeprefix('target'))}"
+        )
+    ):
+        return jsonify({
+            "error": "This system is not a registered, active InfraSecure-managed VM"
+        }), 409
+
+    confirmation = request.get_json(silent=True)
+    expected_confirmation = f"DESTROY {machine_name}"
+    if (
+        not isinstance(confirmation, dict)
+        or confirmation.get("confirmation") != expected_confirmation
+    ):
+        return jsonify({
+            "error": f"Confirmation must exactly match: {expected_confirmation}"
+        }), 400
+
+    execution_id = str(uuid.uuid4())
+    db.session.add(ProvisioningLog(
+        execution_id=execution_id,
+        system_id=system.id,
+        machine_name=machine_name,
+        step_name="vm-destroy",
+        status="started",
+        attempt=1,
+        message="Dashboard-confirmed VM destruction started",
+    ))
+    try:
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        return jsonify({"error": "Unable to record VM destruction request"}), 500
+
+    try:
+        destroy_managed_vm(machine_name)
+    except ManagedVMError as error:
+        db.session.add(ProvisioningLog(
+            execution_id=execution_id,
+            system_id=system.id,
+            machine_name=machine_name,
+            step_name="vm-destroy",
+            status="failed",
+            attempt=1,
+            message="Vagrant could not destroy the managed VM",
+            error_type="VMDestructionFailed",
+        ))
+        db.session.commit()
+        return jsonify({"error": str(error)}), 502
+
+    updated_configuration = dict(configuration_state)
+    updated_configuration["virtual_machine_state"] = "destroyed"
+    updated_configuration["destroyed_at"] = datetime.now(
+        timezone.utc
+    ).isoformat()
+    system.configuration_state = updated_configuration
+    system.status = "inactive"
+    db.session.add(ProvisioningLog(
+        execution_id=execution_id,
+        system_id=system.id,
+        machine_name=machine_name,
+        step_name="vm-destroy",
+        status="succeeded",
+        attempt=1,
+        message="Managed VM destroyed; system inventory and history retained",
+    ))
+    try:
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception(
+            "VM %s was destroyed but its inventory status could not be updated",
+            machine_name,
+        )
+        return jsonify({
+            "error": (
+                "The VM was destroyed, but its inventory record could not be "
+                "updated. Refresh and contact the administrator."
+            )
+        }), 500
+
+    return jsonify({
+        "message": f"Destroyed managed VM {machine_name}; inventory history was retained",
+        "system": system_to_dict(system),
+    }), 200

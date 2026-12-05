@@ -1,4 +1,8 @@
 
+from app.extensions import db
+from app.models import AttackRun, RecoveryLog
+
+
 def create_test_system(client):
     response = client.post("/api/systems/", json={
         "name": "Attack-Test-System",
@@ -38,6 +42,46 @@ def test_create_attack_run(client):
     assert data["technique_name"] == "Command and Scripting Interpreter"
 
 
+def test_attack_run_persists_and_updates_test_name(client):
+    system_id = create_test_system(client)
+    response = client.post("/api/attack-runs/", json={
+        "system_id": system_id,
+        "technique_id": "T1053.003",
+        "technique_name": "Cron",
+        "test_name": "test_cron_comment_file_cleanup",
+    })
+
+    assert response.status_code == 201
+    run_id = response.get_json()["attack_run"]["id"]
+    assert response.get_json()["attack_run"]["test_name"] == (
+        "test_cron_comment_file_cleanup"
+    )
+
+    update = client.put(
+        f"/api/attack-runs/{run_id}",
+        json={"test_name": "test_cron_canary_cleanup"},
+    )
+
+    assert update.status_code == 200
+    assert update.get_json()["attack_run"]["test_name"] == (
+        "test_cron_canary_cleanup"
+    )
+
+
+def test_create_attack_run_rejects_invalid_test_name(client):
+    system_id = create_test_system(client)
+
+    response = client.post("/api/attack-runs/", json={
+        "system_id": system_id,
+        "technique_id": "T1053.003",
+        "technique_name": "Cron",
+        "test_name": "x" * 121,
+    })
+
+    assert response.status_code == 400
+    assert "test_name" in response.get_json()["error"]
+
+
 def test_get_all_attack_runs(client):
     system_id = create_test_system(client)
 
@@ -51,6 +95,47 @@ def test_get_all_attack_runs(client):
 
     assert data["total"] == 1
     assert data["attack_runs"][0]["technique_id"] == "T1059"
+
+
+def test_simulation_is_rejected_without_counting_a_run_during_recovery(
+    app,
+    client,
+    monkeypatch,
+):
+    system_id = client.post("/api/systems/", json={
+        "name": "Ubuntu Lab Target",
+        "hostname": "fyp-linux-target",
+        "os_type": "Ubuntu Linux",
+        "ip_address": "192.168.56.30",
+        "environment": "lab",
+        "status": "active",
+    }).get_json()["system"]["id"]
+    monkeypatch.setattr(
+        "app.api.attack_run_routes.resolve_simulation_target",
+        lambda system: None,
+    )
+
+    with app.app_context():
+        db.session.add(RecoveryLog(
+            system_id=system_id,
+            recovery_type="ATTACK_SIMULATION_SNAPSHOT",
+            recovery_method="Per-run snapshot restore",
+            recovery_status="running",
+        ))
+        db.session.commit()
+
+    response = client.post("/api/attack-runs/simulate", json={
+        "system_id": system_id,
+        "scenario": "safe_shell_telemetry",
+    })
+
+    assert response.status_code == 409
+    data = response.get_json()
+    assert "still restoring" in data["error"]
+    assert data["recovery"]["recovery_status"] == "running"
+    assert data["recovery_id"] is not None
+    with app.app_context():
+        assert AttackRun.query.filter_by(system_id=system_id).count() == 0
 
 
 def test_get_attack_run_by_id(client):

@@ -1,0 +1,17 @@
+---
+- name: Restart auditd
+  ansible.builtin.service:
+    name: auditd
+    state: restarted
+
+- name: Load InfraSecure audit rules
+  ansible.builtin.command:
+    cmd: augenrules --load
+  changed_when: true
+
+- name: Restart native telemetry forwarder
+  ansible.builtin.systemd:
+    name: infrasecure-telemetry.service
+    state: restarted
+  when:
+    - ansible_facts.services.get('infrasecure-telemetry.service', {}).get('state', '') == 'running'

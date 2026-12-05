@@ -1,0 +1,616 @@
+import os
+import re
+import shlex
+import shutil
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+from flask import current_app
+
+from app.extensions import db
+from app.models import RecoveryLog
+
+
+class AttackSnapshotError(RuntimeError):
+    def __init__(self, message, recovery_id=None):
+        super().__init__(message)
+        self.recovery_id = recovery_id
+
+
+class AttackRunSnapshotService:
+    @classmethod
+    def begin_for_attack(cls, system, attack_run, target):
+        if RecoveryLog.query.filter_by(
+            system_id=system.id,
+            recovery_status="running",
+        ).first():
+            raise AttackSnapshotError(
+                "A snapshot or recovery operation is already running for this VM."
+            )
+
+        vm_state, vm_uuid = cls._inspect_vm(target)
+        if vm_state not in {"running", "poweroff"}:
+            raise AttackSnapshotError(
+                "The target VM must be running or powered off before a simulation."
+            )
+        if (
+            target.expected_vm_uuid
+            and vm_uuid.lower() != target.expected_vm_uuid.lower()
+        ):
+            raise AttackSnapshotError(
+                "The VirtualBox VM UUID does not match the managed system record."
+            )
+        vagrant_state = cls._vagrant_state(target)
+        if vagrant_state != vm_state:
+            raise AttackSnapshotError(
+                "Vagrant and VirtualBox report different target VM states."
+            )
+
+        snapshot_name = f"InfraSecure-Attack-Run-{attack_run.id}"
+        snapshot_includes_memory = False
+        marker_path = (
+            f"/home/vagrant/.infrasecure-restore-check-{attack_run.id}"
+        )
+        recovery = RecoveryLog(
+            system_id=system.id,
+            attack_run_id=attack_run.id,
+            recovery_type="ATTACK_SIMULATION_SNAPSHOT",
+            snapshot_identifier=snapshot_name,
+            recovery_method=(
+                "Per-run VirtualBox snapshot restore with Vagrant guest checks"
+            ),
+            recovery_status="running",
+            reason="Automatic rollback protection for a controlled lab simulation.",
+            started_at=datetime.now(timezone.utc),
+            recovery_details={
+                "test_only": True,
+                "vm_name": target.virtualbox_name,
+                "vagrant_machine": target.machine_name,
+                "original_vm_state": vm_state,
+                "snapshot_includes_memory": snapshot_includes_memory,
+                "snapshot_uuid": None,
+                "restoration_executed": False,
+                "post_restore_verified": False,
+                "snapshot_retained": False,
+                "splunk_delivery_status": "pending",
+            },
+        )
+        db.session.add(recovery)
+        db.session.commit()
+
+        context = {
+            "target": target,
+            "recovery": recovery,
+            "original_vm_state": vm_state,
+            "snapshot_name": snapshot_name,
+            "snapshot_uuid": None,
+            "snapshot_created": False,
+            "snapshot_creation_attempted": False,
+            "snapshot_present": False,
+            "snapshot_includes_memory": snapshot_includes_memory,
+            "marker_path": marker_path,
+            "marker_created": False,
+            "restoration_executed": False,
+        }
+
+        try:
+            snapshot_arguments = [
+                "snapshot",
+                target.virtualbox_name,
+                "take",
+                snapshot_name,
+                "--description",
+                f"Baseline before controlled attack run {attack_run.id}",
+            ]
+            if vm_state == "running":
+                cls._run_vagrant(
+                    target,
+                    "halt",
+                    target.machine_name,
+                )
+            cls._require_vm_state(target, "poweroff")
+            context["snapshot_creation_attempted"] = True
+            cls._run_vbox(*snapshot_arguments)
+            context["snapshot_created"] = True
+            context["snapshot_present"] = True
+            snapshot_uuid = cls._find_snapshot_uuid(target, snapshot_name)
+            context["snapshot_uuid"] = snapshot_uuid
+            recovery.recovery_details = {
+                **(recovery.recovery_details or {}),
+                "snapshot_uuid": snapshot_uuid,
+                "snapshot_retained": True,
+            }
+            db.session.commit()
+
+            cls._run_vagrant(
+                target,
+                "up",
+                target.machine_name,
+                "--no-provision",
+            )
+            cls._verify_guest(target)
+            quoted_marker = shlex.quote(marker_path)
+            cls._run_vagrant(
+                target,
+                "ssh",
+                target.machine_name,
+                "-c",
+                f"test ! -e {quoted_marker} && touch {quoted_marker}",
+            )
+            context["marker_created"] = True
+            recovery.recovery_details = {
+                **(recovery.recovery_details or {}),
+                "post_snapshot_marker_created": True,
+            }
+            db.session.commit()
+            return context
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            AttackSnapshotError,
+        ) as error:
+            cleanup_verified = False
+            cleanup_state = None
+            if (
+                context["snapshot_creation_attempted"]
+                and not context["snapshot_created"]
+            ):
+                try:
+                    state, _ = cls._inspect_vm(target)
+                    if state in {"running", "poweroff"}:
+                        context["snapshot_uuid"] = cls._find_snapshot_uuid(
+                            target,
+                            snapshot_name,
+                        )
+                        context["snapshot_present"] = True
+                except AttackSnapshotError:
+                    current_app.logger.exception(
+                        "Could not determine whether the failed snapshot attempt left a snapshot"
+                    )
+
+            if context["snapshot_created"]:
+                try:
+                    cls._restore_snapshot(context, verify_marker=False)
+                    cls._restore_power_state(context)
+                    cleanup_verified = True
+                except (
+                    OSError,
+                    subprocess.SubprocessError,
+                    AttackSnapshotError,
+                ):
+                    current_app.logger.exception(
+                        "Could not recover VM after snapshot preparation failed"
+                    )
+            else:
+                try:
+                    cleanup_state, cleanup_uuid = cls._inspect_vm(target)
+                    if (
+                        target.expected_vm_uuid
+                        and cleanup_uuid.lower()
+                        != target.expected_vm_uuid.lower()
+                    ):
+                        raise AttackSnapshotError(
+                            "The VirtualBox VM UUID changed during snapshot preparation."
+                        )
+                    if vm_state == "running":
+                        if cleanup_state == "poweroff":
+                            cls._run_vagrant(
+                                target,
+                                "up",
+                                target.machine_name,
+                                "--no-provision",
+                            )
+                        elif cleanup_state != "running":
+                            raise AttackSnapshotError(
+                                "The target VM did not return to a stable power state."
+                            )
+                        cls._verify_guest(target)
+                        cls._require_vm_state(target, "running")
+                        if cls._vagrant_state(target) != "running":
+                            raise AttackSnapshotError(
+                                "Vagrant did not verify the target VM is running."
+                            )
+                    elif cleanup_state == "poweroff":
+                        cls._require_vm_state(target, "poweroff")
+                        if cls._vagrant_state(target) != "poweroff":
+                            raise AttackSnapshotError(
+                                "Vagrant did not verify the target VM is powered off."
+                            )
+                    else:
+                        raise AttackSnapshotError(
+                            "The target VM did not return to its original power state."
+                        )
+                    cleanup_verified = True
+                except (
+                    OSError,
+                    subprocess.SubprocessError,
+                    AttackSnapshotError,
+                ):
+                    current_app.logger.exception(
+                        "Could not return target VM to its original state"
+                    )
+
+            recovery.recovery_status = "failed"
+            recovery.completed_at = datetime.now(timezone.utc)
+            snapshot_retained = bool(context["snapshot_present"])
+            if (
+                context["snapshot_creation_attempted"]
+                and not context["snapshot_created"]
+                and not context["snapshot_present"]
+            ):
+                snapshot_retained = None
+            recovery.recovery_details = {
+                **(recovery.recovery_details or {}),
+                "restoration_executed": bool(
+                    context["restoration_executed"]
+                ),
+                "snapshot_includes_memory": snapshot_includes_memory,
+                "post_restore_verified": (
+                    cleanup_verified and context["restoration_executed"]
+                ),
+                "cleanup_verified": cleanup_verified,
+                "snapshot_retained": snapshot_retained,
+                "snapshot_creation_attempted": bool(
+                    context["snapshot_creation_attempted"]
+                ),
+                "snapshot_creation_uncertain": bool(
+                    context["snapshot_creation_attempted"]
+                    and not context["snapshot_created"]
+                ),
+                "snapshot_uuid": context["snapshot_uuid"],
+                "vm_state_after_failure": cleanup_state,
+                "failure_type": type(error).__name__,
+            }
+            db.session.commit()
+            raise AttackSnapshotError(
+                "The pre-simulation snapshot could not be verified; the simulation was not run.",
+                recovery_id=recovery.id,
+            ) from error
+
+    @classmethod
+    def restore_after_attack(cls, context, splunk_delivery):
+        recovery = context["recovery"]
+        acknowledged = (
+            isinstance(splunk_delivery, dict)
+            and splunk_delivery.get("status") == "acknowledged"
+            and splunk_delivery.get("acknowledged")
+            == splunk_delivery.get("total")
+        )
+        try:
+            cls._restore_snapshot(context, verify_marker=True)
+            cls._restore_power_state(context)
+            snapshot_retained = True
+            snapshot_cleanup_error = None
+            if acknowledged:
+                try:
+                    cls._run_vbox(
+                        "snapshot",
+                        context["target"].virtualbox_name,
+                        "delete",
+                        context["snapshot_name"],
+                    )
+                    snapshot_retained = False
+                except AttackSnapshotError as error:
+                    snapshot_cleanup_error = str(error)
+
+            recovery.recovery_status = "completed"
+            recovery.completed_at = datetime.now(timezone.utc)
+            recovery.recovery_details = {
+                **(recovery.recovery_details or {}),
+                "restoration_executed": True,
+                "post_restore_verified": True,
+                "returned_to_original_power_state": True,
+                "snapshot_retained": snapshot_retained,
+                "splunk_delivery_status": (
+                    splunk_delivery.get("status", "not_attempted")
+                    if isinstance(splunk_delivery, dict)
+                    else "not_attempted"
+                ),
+                "snapshot_cleanup_error": snapshot_cleanup_error,
+            }
+            db.session.commit()
+            return recovery
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            AttackSnapshotError,
+        ) as error:
+            emergency_poweroff_verified = False
+            try:
+                state, vm_uuid = cls._inspect_vm(context["target"])
+                if (
+                    context["target"].expected_vm_uuid
+                    and vm_uuid.lower()
+                    != context["target"].expected_vm_uuid.lower()
+                ):
+                    raise AttackSnapshotError(
+                        "The VirtualBox VM UUID changed during recovery."
+                    )
+                if state == "running":
+                    cls._run_vagrant(
+                        context["target"],
+                        "halt",
+                        context["target"].machine_name,
+                    )
+                cls._require_vm_state(context["target"], "poweroff")
+                emergency_poweroff_verified = True
+            except (
+                OSError,
+                subprocess.SubprocessError,
+                AttackSnapshotError,
+            ):
+                current_app.logger.exception(
+                    "Could not power off the target after snapshot restore failed"
+                )
+
+            recovery.recovery_status = "failed"
+            recovery.completed_at = datetime.now(timezone.utc)
+            recovery.recovery_details = {
+                **(recovery.recovery_details or {}),
+                "restoration_executed": bool(
+                    context["restoration_executed"]
+                ),
+                "post_restore_verified": False,
+                "snapshot_retained": bool(context["snapshot_created"]),
+                "emergency_poweroff_verified": emergency_poweroff_verified,
+                "splunk_delivery_status": (
+                    splunk_delivery.get("status", "not_attempted")
+                    if isinstance(splunk_delivery, dict)
+                    else "not_attempted"
+                ),
+                "failure_type": type(error).__name__,
+            }
+            db.session.commit()
+            current_app.logger.exception(
+                "Automatic snapshot restore failed for recovery %s",
+                recovery.id,
+            )
+            raise AttackSnapshotError(
+                "Automatic VM restoration failed; the recovery record and snapshot were retained.",
+                recovery_id=recovery.id,
+            ) from error
+
+    @classmethod
+    def _restore_snapshot(cls, context, verify_marker):
+        target = context["target"]
+        state, vm_uuid = cls._inspect_vm(target)
+        if (
+            target.expected_vm_uuid
+            and vm_uuid.lower() != target.expected_vm_uuid.lower()
+        ):
+            raise AttackSnapshotError(
+                "The VirtualBox VM UUID changed during snapshot recovery."
+            )
+        if state == "running":
+            cls._run_vagrant(target, "halt", target.machine_name)
+        cls._require_vm_state(target, "poweroff")
+        cls._run_vbox(
+            "snapshot",
+            target.virtualbox_name,
+            "restore",
+            context["snapshot_name"],
+        )
+        context["restoration_executed"] = True
+        restored_state, restored_vm_uuid = cls._inspect_vm(target)
+        if (
+            target.expected_vm_uuid
+            and restored_vm_uuid.lower() != target.expected_vm_uuid.lower()
+        ):
+            raise AttackSnapshotError(
+                "The VirtualBox VM UUID changed during snapshot recovery."
+            )
+        if restored_state == "saved" and context.get(
+            "snapshot_includes_memory",
+            False,
+        ):
+            cls._run_vagrant(
+                target,
+                "resume",
+                target.machine_name,
+                "--no-provision",
+            )
+        elif restored_state == "poweroff":
+            cls._run_vagrant(
+                target,
+                "up",
+                target.machine_name,
+                "--no-provision",
+            )
+        elif restored_state != "running":
+            raise AttackSnapshotError(
+                "VirtualBox restored the VM to an unexpected power state."
+            )
+        cls._verify_guest(target)
+        if verify_marker and context["marker_created"]:
+            cls._run_vagrant(
+                target,
+                "ssh",
+                target.machine_name,
+                "-c",
+                f"test ! -e {shlex.quote(context['marker_path'])}",
+            )
+        if context["original_vm_state"] == "poweroff":
+            cls._run_vagrant(target, "halt", target.machine_name)
+            cls._require_vm_state(target, "poweroff")
+        else:
+            cls._require_vm_state(target, "running")
+
+    @classmethod
+    def _restore_power_state(cls, context):
+        if context["original_vm_state"] == "running":
+            cls._require_vm_state(context["target"], "running")
+        else:
+            cls._require_vm_state(context["target"], "poweroff")
+
+    @classmethod
+    def _verify_guest(cls, target):
+        output = cls._run_vagrant(
+            target,
+            "ssh",
+            target.machine_name,
+            "-c",
+            "hostnamectl --static && ip -4 -o addr show",
+        ).stdout
+        hostname, _, addresses = output.partition("\n")
+        hostname = hostname.strip()
+        if hostname != target.hostname:
+            raise AttackSnapshotError(
+                "The target VM hostname does not match its registered identity."
+            )
+
+        if re.search(
+            rf"\b{re.escape(target.ip_address)}/\d+\b",
+            addresses,
+        ) is None:
+            raise AttackSnapshotError(
+                "The target VM address does not match its registered identity."
+            )
+
+    @classmethod
+    def _vagrant_state(cls, target):
+        output = cls._run_vagrant(
+            target,
+            "status",
+            target.machine_name,
+        ).stdout
+        match = re.search(
+            rf"\b{re.escape(target.machine_name)}\s+(running|poweroff)\b",
+            output,
+            re.IGNORECASE,
+        )
+        if match is None:
+            raise AttackSnapshotError(
+                "Vagrant could not verify the target VM power state."
+            )
+        return match.group(1).lower()
+
+    @classmethod
+    def _inspect_vm(cls, target):
+        output = cls._run_vbox(
+            "showvminfo",
+            target.virtualbox_name,
+            "--machinereadable",
+        ).stdout
+        state = re.search(r'^VMState="([^"]+)"$', output, re.MULTILINE)
+        vm_uuid = re.search(r'^UUID="([^"]+)"$', output, re.MULTILINE)
+        if state is None or vm_uuid is None:
+            raise AttackSnapshotError(
+                "VirtualBox did not return verifiable target VM metadata."
+            )
+        return state.group(1).lower(), vm_uuid.group(1)
+
+    @classmethod
+    def _require_vm_state(cls, target, expected_state):
+        state, vm_uuid = cls._inspect_vm(target)
+        if (
+            target.expected_vm_uuid
+            and vm_uuid.lower() != target.expected_vm_uuid.lower()
+        ):
+            raise AttackSnapshotError(
+                "The VirtualBox VM UUID changed during snapshot recovery."
+            )
+        if state != expected_state:
+            raise AttackSnapshotError(
+                f"Expected the target VM to be {expected_state}, found {state}."
+            )
+
+    @classmethod
+    def _find_snapshot_uuid(cls, target, snapshot_name):
+        output = cls._run_vbox(
+            "snapshot",
+            target.virtualbox_name,
+            "list",
+            "--machinereadable",
+        ).stdout
+        names = {}
+        uuids = {}
+        for line in output.splitlines():
+            name_match = re.fullmatch(
+                r'SnapshotName(?:-(\d+(?:-\d+)*))?="([^"]+)"',
+                line,
+            )
+            uuid_match = re.fullmatch(
+                r'SnapshotUUID(?:-(\d+(?:-\d+)*))?="([^"]+)"',
+                line,
+            )
+            if name_match:
+                names[name_match.group(1) or "0"] = name_match.group(2)
+            elif uuid_match:
+                uuids[uuid_match.group(1) or "0"] = uuid_match.group(2)
+
+        for index, name in names.items():
+            if name == snapshot_name and index in uuids:
+                return uuids[index]
+        raise AttackSnapshotError(
+            "VirtualBox did not list the newly created baseline snapshot."
+        )
+
+    @classmethod
+    def _run_vbox(cls, *arguments):
+        executable = (
+            current_app.config.get("VBOXMANAGE_EXECUTABLE")
+            or shutil.which("VBoxManage")
+            or shutil.which("VBoxManage.exe")
+        )
+        if not executable and Path(
+            r"C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
+        ).is_file():
+            executable = r"C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
+        if not executable:
+            raise AttackSnapshotError("VBoxManage was not found.")
+
+        return cls._run_command(
+            [str(executable), *arguments],
+            Path(__file__).resolve().parents[3],
+        )
+
+    @classmethod
+    def _run_vagrant(cls, target, *arguments):
+        executable = (
+            current_app.config.get("VAGRANT_EXECUTABLE")
+            or shutil.which("vagrant")
+        )
+        if not executable and Path(
+            r"C:\Program Files\Vagrant\bin\vagrant.exe"
+        ).is_file():
+            executable = r"C:\Program Files\Vagrant\bin\vagrant.exe"
+        if not executable:
+            raise AttackSnapshotError("Vagrant was not found.")
+
+        environment = dict(os.environ)
+        if target.additional_targets is not None:
+            environment["INFRASURE_ADDITIONAL_TARGETS"] = str(
+                target.additional_targets
+            )
+        return cls._run_command(
+            [str(executable), *arguments],
+            target.lab_directory,
+            environment,
+        )
+
+    @staticmethod
+    def _run_command(command, working_directory, environment=None):
+        timeout = current_app.config.get(
+            "VAGRANT_CONTROL_TIMEOUT",
+            240,
+        )
+        try:
+            result = subprocess.run(
+                command,
+                cwd=str(working_directory),
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise AttackSnapshotError(
+                "A required VirtualBox or Vagrant command could not be completed."
+            ) from error
+        if result.returncode != 0:
+            raise AttackSnapshotError(
+                "A required VirtualBox or Vagrant command failed."
+            )
+        return result

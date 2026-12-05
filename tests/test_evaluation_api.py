@@ -1,4 +1,8 @@
 
+from app.extensions import db
+from app.models import Evaluation
+
+
 def create_test_system(client, name="Evaluation-Test-System"):
     response = client.post("/api/systems/", json={
         "name": name,
@@ -174,7 +178,6 @@ def test_update_evaluation(client):
             "detection_rate": 0.95,
             "false_positive_rate": 0.02,
             "confidence_score": 0.90,
-            "evaluation_status": "completed",
             "evaluation_details": {
                 "test_only": True,
                 "updated": True
@@ -189,8 +192,66 @@ def test_update_evaluation(client):
     assert data["detection_rate"] == 0.95
     assert data["false_positive_rate"] == 0.02
     assert data["confidence_score"] == 0.90
-    assert data["evaluation_status"] == "completed"
-    assert data["evaluated_at"] is not None
+    assert data["evaluation_status"] == "pending"
+    assert data["evaluated_at"] is None
+
+
+def test_update_evaluation_cannot_claim_splunk_completion(client):
+    system_id = create_test_system(client)
+    attack_run_id = create_test_attack_run(client, system_id)
+    ai_rule_id = create_test_ai_rule(client, attack_run_id)
+    evaluation_id = create_test_evaluation(
+        client, attack_run_id, ai_rule_id
+    ).get_json()["evaluation"]["id"]
+
+    response = client.put(
+        f"/api/evaluations/{evaluation_id}",
+        json={"evaluation_status": "completed"},
+    )
+
+    assert response.status_code == 400
+    assert "Splunk-backed workflow" in response.get_json()["error"]
+
+
+def test_create_evaluation_cannot_claim_splunk_completion(client):
+    system_id = create_test_system(client)
+    attack_run_id = create_test_attack_run(client, system_id)
+    ai_rule_id = create_test_ai_rule(client, attack_run_id)
+
+    response = client.post("/api/evaluations/", json={
+        "attack_run_id": attack_run_id,
+        "ai_rule_id": ai_rule_id,
+        "evaluation_status": "completed",
+    })
+
+    assert response.status_code == 400
+    assert "Splunk-backed workflow" in response.get_json()["error"]
+
+
+def test_completed_evaluation_evidence_cannot_be_manually_changed(
+    client,
+    app,
+):
+    system_id = create_test_system(client)
+    attack_run_id = create_test_attack_run(client, system_id)
+    ai_rule_id = create_test_ai_rule(client, attack_run_id)
+    evaluation_id = create_test_evaluation(
+        client, attack_run_id, ai_rule_id
+    ).get_json()["evaluation"]["id"]
+    with app.app_context():
+        evaluation = db.session.get(Evaluation, evaluation_id)
+        evaluation.evaluation_status = "completed"
+        db.session.commit()
+
+    response = client.put(
+        f"/api/evaluations/{evaluation_id}",
+        json={"detection_rate": 0.25},
+    )
+
+    assert response.status_code == 409
+    assert response.get_json()["error"] == (
+        "Completed evaluation evidence is immutable"
+    )
 
 
 def test_create_evaluation_without_attack_run_id(client):

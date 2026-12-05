@@ -39,22 +39,10 @@
       owner: root
       group: infrasecure-telemetry
       mode: "0750"
-    - path: /usr/local/lib/infrasecure
-      owner: root
-      group: root
-      mode: "0755"
     - path: /var/lib/infrasecure-telemetry
       owner: infrasecure-telemetry
       group: infrasecure-telemetry
       mode: "0750"
-
-- name: Install the native journal forwarder
-  ansible.builtin.copy:
-    src: "{{ playbook_dir }}/../../telemetry/journal_forwarder.py"
-    dest: /usr/local/lib/infrasecure/journal_forwarder.py
-    owner: root
-    group: root
-    mode: "0755"
 
 - name: Install the Splunk CA bundle
   ansible.builtin.copy:
@@ -75,7 +63,7 @@
 
 - name: Install the telemetry systemd unit
   ansible.builtin.copy:
-    src: "{{ playbook_dir }}/../../telemetry/infrasecure-telemetry.service"
+    src: "{{ role_path }}/files/infrasecure-telemetry.service"
     dest: /etc/systemd/system/infrasecure-telemetry.service
     owner: root
     group: root

@@ -1,5 +1,3 @@
-from datetime import datetime, timezone
-
 from flask import Blueprint, jsonify, request
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -8,6 +6,7 @@ from app.models import Evaluation, AttackRun, AIRule
 from app.services.evaluation_service import (
     EvaluationWorkflowService,
     InvalidEvaluationDataset,
+    SplunkEvaluationError,
 )
 
 
@@ -60,6 +59,10 @@ def run_labeled_evaluation():
         return jsonify({"error": str(error)}), 404
     except InvalidEvaluationDataset as error:
         return jsonify({"error": str(error)}), 400
+    except SplunkEvaluationError:
+        return jsonify({
+            "error": "Splunk could not execute the evaluation searches",
+        }), 502
     except SQLAlchemyError:
         db.session.rollback()
         return jsonify({"error": "Unable to store evaluation results"}), 500
@@ -153,6 +156,13 @@ def create_evaluation():
 
     if error:
         return jsonify({"error": error}), 400
+    if data.get("evaluation_status") == "completed":
+        return jsonify({
+            "error": (
+                "Completed evaluations must be produced by the "
+                "Splunk-backed workflow"
+            ),
+        }), 400
 
     attack_run = db.session.get(AttackRun, data["attack_run_id"])
 
@@ -181,9 +191,6 @@ def create_evaluation():
             evaluation_status=data.get("evaluation_status", "pending"),
             evaluation_details=data.get("evaluation_details")
         )
-
-        if data.get("evaluation_status") == "completed":
-            evaluation.evaluated_at = datetime.now(timezone.utc)
 
         db.session.add(evaluation)
         db.session.commit()
@@ -286,6 +293,17 @@ def update_evaluation(evaluation_id):
 
     if error:
         return jsonify({"error": error}), 400
+    if data.get("evaluation_status") == "completed":
+        return jsonify({
+            "error": (
+                "Completed evaluations must be produced by the "
+                "Splunk-backed workflow"
+            ),
+        }), 400
+    if evaluation.evaluation_status == "completed":
+        return jsonify({
+            "error": "Completed evaluation evidence is immutable",
+        }), 409
 
     allowed_fields = [
         "detection_success",
@@ -301,10 +319,6 @@ def update_evaluation(evaluation_id):
         for field in allowed_fields:
             if field in data:
                 setattr(evaluation, field, data[field])
-
-        if data.get("evaluation_status") == "completed":
-            if evaluation.evaluated_at is None:
-                evaluation.evaluated_at = datetime.now(timezone.utc)
 
         db.session.commit()
 

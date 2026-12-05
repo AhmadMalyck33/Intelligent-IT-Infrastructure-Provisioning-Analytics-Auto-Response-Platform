@@ -18,6 +18,7 @@ class AttackRun(db.Model):
     technique_id = db.Column(db.String(50), nullable=False)
     technique_name = db.Column(db.String(150), nullable=False)
     attack_name = db.Column(db.String(150), nullable=True)
+    test_name = db.Column(db.String(120), nullable=True)
 
     # Execution details
     execution_status = db.Column(

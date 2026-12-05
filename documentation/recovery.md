@@ -16,8 +16,9 @@ Recovery record 2 is the real, explicitly approved restore attempt. VirtualBox
 restored the named snapshot, post-restore Vagrant SSH commands verified the
 guest hostname, private IP, and removal of the pre-restore marker, and the VM
 was returned to `poweroff`. The attempt was initially recorded as failed
-because an additional Windows-host TCP connection to `192.168.56.31:22` timed
-out. That host-only probe is not the Vagrant SSH path used to manage this VM.
+because an additional host-side TCP connection to `192.168.56.31:22` timed
+out. That host-only probe is not the Vagrant NAT/SSH management path used to
+manage this VM.
 The verifier now uses successful Vagrant SSH guest checks as the SSH
 reachability evidence instead of requiring a separate host-only TCP probe.
 After a verification-only boot confirmed the guest checks and powered-off

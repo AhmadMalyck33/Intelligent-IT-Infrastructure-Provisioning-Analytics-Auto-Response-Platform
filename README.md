@@ -2,11 +2,11 @@
 
 **Intelligent IT Infrastructure Provisioning, Analytics & Auto-Response Platform**
 
-InfraSecure is a local-first FYP project for managing lab systems, collecting
-security telemetry, analyzing events, and demonstrating controlled response and
-recovery workflows. It uses a Flask API, PostgreSQL, a browser dashboard, and
-optional local lab integrations such as VirtualBox/Vagrant, Ansible, Splunk,
-and Ollama.
+InfraSecure is a local-first, Linux-first FYP project for managing Ubuntu lab
+systems, collecting Linux security telemetry, analyzing events, and
+demonstrating controlled response and recovery workflows. It uses a Flask API,
+PostgreSQL, a browser dashboard, and local lab integrations such as
+VirtualBox/Vagrant, Kali-hosted Ansible, host-based Splunk, and Ollama.
 
 > **Project status:** InfraSecure is a working prototype, not a fully automated
 > production security platform. The end-to-end workflow and every requirement
@@ -22,26 +22,64 @@ and Ollama.
   MITRE ATT&CK, AI Detection Rules, Evaluation & Comparison,
   Auto-Response & Recovery, and Security Logs.
 - Local Ollama inference and structured candidate-rule validation.
-- A limited set of controlled Ubuntu lab simulations and Linux journal
-  telemetry forwarding to Splunk.
+- Splunk REST-backed AI-rule evaluation over attack/benign time windows with
+  attack-run-grouped train/test partitioning. The workflow has mocked REST
+  tests but has not been live-verified against Splunk.
+- Ten fixed, reversible Ubuntu scenarios mapped to the requested MITRE
+  ATT&CK techniques. They have unit-test coverage, but this code revision has
+  not been run against the lab target.
+- Ansible configuration for auditd execve/file-watch rules. The latest
+  user-run playbook and a read-only target check verified auditd and its rules
+  on `192.168.56.30`. A subsequent playbook run reported that the corrected
+  `audisp-syslog` plugin was changed and auditd restarted. A post-run check
+  confirmed its config and active auditd service, but the earlier run rejected
+  the empty plugin `args` setting and loaded no plugins. After that setting was
+  removed, the latest playbook run reapplied the config and restarted auditd.
+  A fresh read-only check confirmed `/sbin/audisp-syslog` is running and the
+  journal reports one active plugin and successful syslog-plugin
+  initialization. The corrected plugin arguments and updated journal
+  forwarder are now deployed; a fresh audit event reached Splunk as
+  `systemd:journal:auditd` on `fyp-linux-target` (two matching events,
+  `_json`). The earlier SSH-only forwarder was updated independently of HEC
+  credentials. Scenarios, workload collection, and the formal holdout
+  evaluation remain unverified.
+- A configurable benign Linux admin workload collector for multiple Vagrant
+  SSH sessions. It stores matching native SSH/audit journal events with
+  benign labels and timestamps; unit tests pass, but no live collection or
+  200-event dataset has been verified.
 - Safe, approval-oriented response and recovery components.
-- Multi-machine Vagrant and Ansible configuration, with important
-  orchestration and multi-VM verification still incomplete.
+- Multi-machine Ubuntu Vagrant definitions and Ansible configuration for the
+  Kali controller. A capacity-aware PowerShell provisioner preflights
+  VirtualBox, host-only networking, disk, RAM, Vagrant configuration, and
+  available lab addresses, then can create only the resource-safe subset of
+  requested VMs. Created VMs are registered in the dashboard and can be
+  destroyed individually with exact confirmation. Ansible configuration of
+  those newly provisioned guests is not yet part of this script.
 
 ## Current limitations
 
-- Five-machine automatic provisioning and a complete provision/configure/
-  verify workflow are not verified.
-- Only a small number of controlled scenarios are supported; broad
-  MITRE-technique coverage is incomplete.
-- LoRA fine-tuning, a verified training dataset, and base-versus-fine-tuned
-  research results are not available.
-- Evaluation has only limited smoke-test evidence; confidence scoring and
-  detection-latency measurement are incomplete.
+- The capacity-aware provisioner's preflight and 100-request partial-capacity
+  plan are verified; an actual new-VM creation and five-machine deployment
+  have not yet been verified. End-to-end Ansible configuration and health
+  verification of newly provisioned guests remain incomplete.
+- All ten requested technique scenarios are implemented and unit-tested.
+  Only T1059.004 had prior lab evidence, from before the latest scenario and
+  telemetry changes; none of the current code has been re-run on the target.
+  The separate failed-SSH scenario remains `UNMAPPED` and is not brute force.
+- A CPU LoRA adapter was trained for SmolLM2 135M on the sanitized 160-row
+  training split. Its 20-row holdout results are exploratory and include
+  false positives on all five benign examples. It is not integrated into the
+  existing Ollama `llama3.2:3b` workflow.
+- The Splunk-backed evaluation workflow has mocked-response test coverage,
+  but no live evaluation search was run for this revision. Confidence scoring
+  and detection-latency measurement remain incomplete.
 - Automatic response execution is disabled by default. A verified,
   alert-triggered response workflow has not been demonstrated.
 - Recovery has been manually demonstrated with approval; automatic
   per-simulation snapshots and fallback reprovisioning are not implemented.
+- The benign workload collector requires the additive `attack_runs.test_name`
+  migration and an auditd-enabled target. It has not been run on the lab VM,
+  so the requested 200-event collection remains outstanding.
 
 Do not treat database records or HEC acknowledgements alone as proof that a
 simulation, detection, response, or recovery succeeded. Review the
@@ -51,15 +89,46 @@ simulation, detection, response, or recovery succeeded. Review the
 
 For the local backend and dashboard:
 
-- Windows 11 / PowerShell
+- Windows 11 / PowerShell on the development host
 - Python 3.12
 - PostgreSQL
+- Ubuntu targets on the VirtualBox lab network
+- Kali VM as the Ansible controller
+- Splunk running on the host at the lab HEC address `192.168.56.1`
 
-Optional integrations require their own local services and setup:
+The Ubuntu targets use the `192.168.56.0/24` host-only network for lab
+traffic. Vagrant's NAT interface is retained for VM management; this lab is
+not air-gapped. The API remains bound to loopback (`127.0.0.1`).
 
-- VirtualBox, Vagrant, and an Ansible controller for lab infrastructure
-- Splunk Enterprise for SIEM workflows
-- Ollama with the configured model for local AI inference
+Linux journald forwarding to Splunk was previously verified for SSH events.
+The current target has active auditd and the expected rules, but a uniquely
+marked audit probe was not found in Splunk. The updated auditd plugin path is
+covered by a focused test and was reapplied by the latest playbook run.
+Plugin startup and end-to-end forwarding are not yet verified. Windows guests
+and Sysmon telemetry are not part of the implemented lab.
+
+## MITRE ATT&CK technique coverage
+
+All rows have fixed scenario implementations and unit tests. A scenario is
+not lab-verified until its current implementation is run on the allowlisted
+target and its `AttackRun` timestamps and telemetry are checked. None of the
+latest changes has been exercised on that VM.
+
+| Technique | Name | Status |
+|---|---|---|
+| T1059.004 | Command and Scripting Interpreter: Unix Shell | Implemented; current lab verification pending |
+| T1053.003 | Scheduled Task/Job: Cron | Implemented; lab verification pending |
+| T1070.002 | Indicator Removal: Clear Linux or Mac System Logs | Implemented; lab verification pending |
+| T1136.001 | Create Account: Local Account | Implemented; lab verification pending |
+| T1087.001 | Account Discovery: Local Account | Implemented; lab verification pending |
+| T1082 | System Information Discovery | Implemented; lab verification pending |
+| T1016 | System Network Configuration Discovery | Implemented; lab verification pending |
+| T1057 | Process Discovery | Implemented; lab verification pending |
+| T1098.004 | Account Manipulation: SSH Authorized Keys | Implemented; lab verification pending |
+| T1548.003 | Abuse Elevation Control Mechanism: Sudo and Sudo Caching | Implemented; lab verification pending |
+
+The separate `single_ssh_auth_failure` scenario remains `UNMAPPED`: one failed
+login does not establish brute force and is not mapped to T1110.
 
 Keep the API and dashboard bound to loopback for local development. Do not
 expose them publicly or use simulations against systems outside your

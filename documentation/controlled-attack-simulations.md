@@ -1,19 +1,66 @@
 # Controlled attack simulations
 
-## Current supported scenario
+## Current supported scenarios
 
-InfraSecure currently supports two deliberately limited scenarios on the
-registered Ubuntu lab target at `192.168.56.30`:
+The loopback-only simulation endpoint supports ten fixed, reversible
+scenarios on either the legacy Ubuntu lab target at `192.168.56.30` or a
+verified, InfraSecure-managed VirtualBox target (for example `target03` at
+`192.168.56.32`). It does not accept arbitrary commands or target addresses.
+Destroyed or unverified managed VMs are not eligible.
 
-- **Safe shell command telemetry** runs a fixed `logger` command using the
-  existing Vagrant SSH connection and retrieves its unique target-journal event.
-  It maps to MITRE ATT&CK **T1059.004 — Unix Shell** because the shell command
-  actually runs on the target.
-- **Single failed SSH authentication** makes one SSH request from the target
-  back to its own loopback address, using a generated nonexistent account. The
-  client is configured not to use passwords, public keys, or interactive
-  authentication. The target's SSH journal must show the expected invalid-user
-  failure before the run can complete.
+| Technique | Scenario | Test name saved in `AttackRun` | Safety boundary |
+|---|---|---|---|
+| T1059.004 | `safe_shell_telemetry` | `test_safe_shell_telemetry` | Emits one unique logger marker; cleanup has no state to remove. |
+| T1053.003 | `cron_comment_file` | `test_cron_comment_file_cleanup` | Creates a comment-only `/etc/cron.d` file, never an executable schedule; removes only that unique file. |
+| T1070.002 | `log_removal_canary` | `test_log_canary_cleanup` | Creates and removes a unique canary below `/var/log`; never clears or edits existing logs. |
+| T1136.001 | `temporary_local_account` | `test_temporary_local_account_cleanup` | Creates a locked system account with no home and a no-login shell; removes that account. |
+| T1087.001 | `account_discovery` | `test_local_account_discovery_cleanup` | Performs a read-only local account lookup. |
+| T1082 | `system_information_discovery` | `test_system_information_discovery_cleanup` | Runs a read-only `uname` query. |
+| T1016 | `network_configuration_discovery` | `test_network_configuration_discovery_cleanup` | Reads local interface information; sends no network traffic. |
+| T1057 | `process_discovery` | `test_process_discovery_cleanup` | Reads the local process list. |
+| T1098.004 | `authorized_keys_sidecar` | `test_authorized_keys_sidecar_cleanup` | Creates a comment-only sidecar beside `authorized_keys`, not a key file; removes only that sidecar. |
+| T1548.003 | `sudo_timestamp_lifecycle` | `test_sudo_timestamp_cleanup` | Validates non-interactive sudo and invalidates only this session's sudo timestamp. |
+
+Each scenario script installs an exit cleanup trap before changing state.
+The target prints UTC start and end times with microsecond precision; the end
+time is taken after cleanup. Both are stored in the `AttackRun` record with
+the technique ID and stable test name. A run is `completed` only after the
+target returns both timestamps and matching journal evidence is collected.
+If cleanup fails, the run is failed rather than reported as successful.
+
+These scenarios and cleanup paths have mocked unit-test coverage. A live
+`target03` attempt of `temporary_local_account` failed before matching journal
+evidence was collected; its snapshot restoration was verified. The generated
+account name was 42 characters, so the scenario now limits it to 32. The
+failure's original command output was unavailable; live verification of this
+fix and Splunk indexing remains pending.
+
+Before each simulation, the host verifies the registered target identity and
+its VirtualBox UUID and records the original power state. A running VM is
+gracefully shut down before a run-specific cold snapshot is taken; a powered-off
+VM is snapshotted without starting it. The host then boots the guest without
+provisioning, verifies its identity, runs the fixed scenario, collects the
+matching journal event, and attempts HEC delivery. It restores and verifies the
+snapshot and returns the VM to its original powered-on/off state. If HEC is
+failed or not configured, restoration still proceeds and the snapshot is
+retained; the dashboard reports the delivery outcome. If HEC acknowledges all
+events, snapshot deletion is attempted only after restoration and original
+power-state verification. If deletion fails, the VM remains restored and the
+snapshot is retained with the cleanup error recorded. A failed restoration
+leaves the recovery record and snapshot available for manual recovery and marks
+the run failed.
+
+Cold snapshots avoid saving guest memory but require a shutdown and boot, so a
+complete run can take several minutes. Older retained snapshots that include
+memory are resumed according to their recorded recovery metadata. Failed
+Vagrant commands include a bounded portion of their output to help diagnose
+scenario failures.
+
+The separate **single failed SSH authentication** scenario makes one SSH
+request from the target back to its own loopback address, using a generated
+nonexistent account. The client is configured not to use passwords, public
+keys, or interactive authentication. The target's SSH journal must show the
+expected invalid-user failure before the run can complete.
 
 The authentication scenario is recorded with technique ID `UNMAPPED`, which is
 not a MITRE technique and is excluded from MITRE coverage. One no-password
@@ -21,6 +68,103 @@ failure does not establish password guessing or brute force, so no ATT&CK
 technique is claimed for it. Neither scenario demonstrates that a target was
 compromised. The simulation endpoint accepts requests only from loopback
 clients, and neither scenario accepts arbitrary commands or target addresses.
+
+## Lab network, telemetry, and technique scope
+
+Ubuntu targets use the `192.168.56.0/24` host-only network for lab traffic.
+Vagrant retains its NAT interface for VM management; the lab is not air-gapped.
+Splunk HEC is configured at the host's lab address, `192.168.56.1`. The Flask
+API remains bound to loopback. Keep simulations within the explicitly
+allowlisted private lab addresses.
+
+SSH journald forwarding has prior verification. On `192.168.56.30`, auditd
+and the expected rules are active. Earlier attempts exposed and fixed three
+issues: an obsolete `builtin_syslog` path, an empty plugin `args =` line that
+prevented plugin startup, and a facility mismatch (`SYSLOG_FACILITY=1`
+instead of `22`). The role now configures `/sbin/audisp-syslog` with
+`args = LOG_LOCAL6 LOG_INFO` in `/etc/audit/plugins.d/syslog.conf`; the plugin
+starts and fresh events reach journald with `SYSLOG_FACILITY=22`.
+
+The target initially had an older SSH-only forwarder, so the first facility-22
+probe did not appear in Splunk. The user then reran the role; the final recap
+was `ok=16 changed=2 unreachable=0 failed=0 skipped=1`. The updated
+credential-independent forwarder was deployed and the existing telemetry
+service restarted. A subsequent Splunk search found two records for
+`INFRASECURE_AUDIT_PROBE_20261204T123955Z`, with source
+`systemd:journal:auditd`, host `fyp-linux-target`, and sourcetype `_json`.
+Audit forwarding is therefore verified end to end. These probe records do
+not verify execution of any attack scenario or the formal evaluation.
+
+| Technique | Name | Status |
+|---|---|---|
+| T1059.004 | Command and Scripting Interpreter: Unix Shell | Implemented; current lab verification pending |
+| T1053.003 | Scheduled Task/Job: Cron | Implemented; live-lab verification pending |
+| T1070.002 | Indicator Removal: Clear Linux or Mac System Logs | Implemented; live-lab verification pending |
+| T1136.001 | Create Account: Local Account | Implemented; live-lab verification pending |
+| T1087.001 | Account Discovery: Local Account | Implemented; live-lab verification pending |
+| T1082 | System Information Discovery | Implemented; live-lab verification pending |
+| T1016 | System Network Configuration Discovery | Implemented; live-lab verification pending |
+| T1057 | Process Discovery | Implemented; live-lab verification pending |
+| T1098.004 | Account Manipulation: SSH Authorized Keys | Implemented; live-lab verification pending |
+| T1548.003 | Abuse Elevation Control Mechanism: Sudo and Sudo Caching | Implemented; live-lab verification pending |
+
+All ten techniques have code implementations and unit tests, but none has
+been run live in this code revision. Audit forwarding is verified separately;
+it does not count as scenario execution. T1059.004 has historical lab
+evidence from the earlier implementation. The separate
+`single_ssh_auth_failure` scenario remains `UNMAPPED`; do not map one failed
+login to T1110.
+
+## Collecting benign administrative samples
+
+The host-side collector runs ordinary administrative activity in separate
+Vagrant SSH sessions on the registered Ubuntu lab target `192.168.56.30`.
+It reads new native journal events after each session and stores qualifying
+SSH-login and interactive-user auditd execve events as `benign` `LogSample`
+records. Each sample retains its journal timestamp, workload ID, session ID,
+and source event. The related `AttackRun` is labeled `BENIGN` and records its
+session start/end times; this is data collection, not an ATT&CK simulation.
+
+The workload covers read-only process, account, and cron listings, temporary
+file edits under a uniquely named `/tmp` directory, and a guarded `apt update`
+attempt in the first session. The apt update is skipped unless all detected
+HTTP(S) package mirrors are exactly `192.168.56.1` and no apt hooks are
+configured. Each session removes only its own temporary file and directory.
+The default is five sessions over 1,800 seconds, with a goal of 200 events;
+at least three sessions must yield matching native events before any records
+are stored. If fewer than the requested event count are collected, the
+collected records are retained and the command exits with status 2 so they
+are not silently discarded.
+
+Before using the command, confirm the selected system is the approved lab
+target, auditd and the expected execve/syslog forwarding configuration are
+active, and the database has the additive migration that adds
+`attack_runs.test_name`. The script checks the registered target, Vagrant
+guest IP, auditd rule, forwarding plugin, and migration column before it
+starts. It never applies a migration itself.
+
+From the repository's `backend` directory in PowerShell, use the registered
+system ID from `GET /api/systems/`:
+
+```powershell
+Set-Location C:\FYP\IT-Infrastructure-Platform\backend
+& .\.venv\Scripts\python.exe .\scripts\benign_admin_workload.py `
+    --system-id 4 `
+    --duration-seconds 1800 `
+    --sessions 5 `
+    --minimum-events 200
+```
+
+Replace the example system ID with the registered `.30` lab target's ID.
+Adjust the session count, total activity duration, interval, or event target
+only as needed; the target and Vagrant guest remain fixed to the allowlisted
+lab IP. Do not use this command against a non-lab or non-allowlisted system.
+
+The collector and persistence behavior have unit tests only. The additive
+migration is applied to the configured project database, but the collector
+has not been run against a VM because auditd-to-Splunk forwarding is not
+verified. No 200-event dataset has been collected. Therefore do not report
+the benign workload as live-verified or the sample goal as achieved.
 
 ## Run it from the dashboard
 
@@ -43,13 +187,16 @@ clients, and neither scenario accepts arbitrary commands or target addresses.
 
 3. Open `http://127.0.0.1:5501/` (not the `file://` HTML path).
 4. Select **MITRE ATT&CK Technique Coverage**.
-5. Confirm the registered lab target at `192.168.56.30` is available in the
-   target selector.
+5. Confirm the registered legacy target or verified managed VM (such as
+   `target03`) is available in the target selector. Destroyed VMs are omitted.
 6. Choose a scenario and confirm the prompt. The SSH option makes exactly one
    no-password attempt to the target's loopback SSH service.
-7. Verify the returned run ID, `completed` status, timestamps, collected log
-   count, and Splunk HEC delivery status.
-8. Open **Security Logs** and find the log associated with that attack run.
+7. Verify the returned run ID, `completed` status, timestamps, test name,
+   collected log count, Splunk HEC delivery status, and snapshot restoration
+   status. If HEC is unavailable, the snapshot is intentionally retained.
+8. The dashboard refreshes its data while the request waits for VM restoration,
+   so collected events can appear in **Security Logs** before the full run
+   request returns. Find the log associated with that attack run.
 
 The endpoint is `POST /api/attack-runs/simulate` with this JSON body:
 
@@ -94,8 +241,8 @@ To run the one-attempt SSH authentication scenario instead, set
 
 - Splunk REST and HEC now verify the local CA-signed certificate. The backend
   uses the trusted CA bundle; certificate verification is enabled.
-- Ubuntu's restricted systemd journal forwarder independently sends native
-  SSH service events to HEC. A controlled, single no-password attempt from
+- Ubuntu's restricted systemd journal forwarder previously sent native SSH
+  service events to HEC. A controlled, single no-password attempt from
   `192.168.56.31` to `192.168.56.30` was indexed with host, source, sourcetype,
   timestamp, native-event provenance, and `test_only=false`. This proves the
   OS-journal forwarding path, not naturally occurring malicious activity.
@@ -133,27 +280,31 @@ To run the one-attempt SSH authentication scenario instead, set
 
 ## Current limitations
 
-- Password guessing, repeated login attempts, account lockout, and other
-  scenarios are not implemented.
-- The shell simulation runs through the Windows-host Vagrant connection. The
+- Credential guessing, repeated login attempts, account lockout, and
+  destructive log clearing are not implemented.
+- The in-app scenarios run through the host's Vagrant SSH management path. The
   SSH authentication event is generated on target loopback, not from Kali.
-  Neither scenario verifies Kali-to-target Ansible access.
-- The in-app simulation endpoint still targets only `192.168.56.30`. The
-  `.31` authentication attempt used for independent journal/detection
-  verification was issued manually through the existing Vagrant guest and is
-  not represented as a completed in-app `AttackRun`.
+  None verifies Kali-to-target Ansible access.
+- In-app simulations are limited to the legacy `.30` target and registered,
+  verified InfraSecure-managed VMs. The `.31` authentication attempt used for
+  independent journal/detection verification was issued manually through the
+  existing Vagrant guest and is not represented as a completed in-app
+  `AttackRun`.
 - HEC acceptance is tracked separately from local execution and log collection.
   Search Splunk for the returned `attack_run_id` to verify indexing.
-- Native journal forwarding is restricted to SSH service events on the
-  configured Ubuntu target; Universal Forwarder ingestion and other host
-  telemetry are not configured.
+- The Ansible role now configures auditd execve and file-watch rules for cron,
+  the target SSH key paths, and `/var/log`. The audit syslog plugin is assigned
+  `LOG_LOCAL6`; the existing journal forwarder selects SSH service events and
+  events on that dedicated facility. These configuration changes have unit
+  tests but have not been deployed or verified on a live target. Universal
+  Forwarder ingestion and Windows/Sysmon telemetry are not implemented.
 - The webhook callback is verified in dry-run mode. A manually invoked,
   user-approved response action was verified at the network layer, but
   automatic execution from a Splunk alert remains disabled and unverified.
-  Detection evaluation is a two-sample in-sample smoke test only. Recovery
-  was manually demonstrated for the fixed `target02` baseline, but it is not
-  automatically run before or after each simulation and has no verified
-  fallback re-provisioning path.
+  Detection evaluation is a two-sample in-sample smoke test only. Per-run
+  snapshot restoration is covered by mocked tests but has not yet been
+  exercised against a live VM in this code revision. The separate manual
+  recovery workflow remains specific to `target02`.
 
 ## FYP presentation explanation
 

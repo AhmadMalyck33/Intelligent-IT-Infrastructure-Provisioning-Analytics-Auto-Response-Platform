@@ -3,13 +3,19 @@ import re
 import shlex
 import subprocess
 
+import pytest
+
 from app.extensions import db
-from app.models import AttackRun, LogSample
+from app.models import AttackRun, LogSample, RecoveryLog
+from app.services.attack_run_snapshot_service import AttackRunSnapshotService
 from app.services.attack_simulation_service import AttackSimulationService
 from app.services.splunk_hec_service import (
     SplunkHecError,
     SplunkHecService,
 )
+
+SCENARIO_START = "2026-12-04T12:00:00.123456Z"
+SCENARIO_END = "2026-12-04T12:00:01.654321Z"
 
 
 def create_lab_target(client, ip_address="192.168.56.30"):
@@ -26,15 +32,118 @@ def create_lab_target(client, ip_address="192.168.56.30"):
     return response.get_json()["system"]["id"]
 
 
+def create_managed_lab_target(
+    client,
+    machine_name="target03",
+    virtual_machine_state="running",
+):
+    machine_number = int(machine_name.removeprefix("target"))
+    hostname = f"infrasecure-{machine_name}"
+    ip_address = f"192.168.56.{29 + machine_number}"
+    response = client.post("/api/systems/", json={
+        "name": f"InfraSecure-{machine_name}",
+        "hostname": hostname,
+        "ip_address": ip_address,
+        "os_type": "Ubuntu 24.04",
+        "environment": "lab",
+        "status": (
+            "inactive"
+            if virtual_machine_state == "destroyed"
+            else "active"
+        ),
+        "configuration_state": {
+            "managed_by": "infrasecure-provisioner",
+            "vagrant_machine": machine_name,
+            "virtual_machine_state": virtual_machine_state,
+            "provider": "virtualbox",
+            "vm_uuid": "5b512176-360f-4e7b-b0f1-800f1310bc01",
+            "guest_hostname": hostname,
+            "guest_ip_address": ip_address,
+            "guest_verified": True,
+        },
+    })
+
+    assert response.status_code == 201
+    return response.get_json()["system"]["id"]
+
+
 def install_vagrant_mock(monkeypatch, app, tmp_path, with_event=True):
     app.config["VAGRANT_EXECUTABLE"] = "vagrant"
     app.config["VAGRANT_LAB_DIR"] = str(tmp_path)
+    app.config["MULTI_MACHINE_VAGRANT_LAB_DIR"] = str(tmp_path)
     calls = []
     marker_data = {}
+
+    def fake_begin(system, attack_run, target):
+        recovery = RecoveryLog(
+            system_id=system.id,
+            attack_run_id=attack_run.id,
+            recovery_type="ATTACK_SIMULATION_SNAPSHOT",
+            snapshot_identifier=f"InfraSecure-Attack-Run-{attack_run.id}",
+            recovery_method="Mocked per-run snapshot restore",
+            recovery_status="running",
+            recovery_details={"snapshot_retained": True},
+        )
+        db.session.add(recovery)
+        db.session.commit()
+        return {
+            "target": target,
+            "recovery": recovery,
+            "snapshot_created": True,
+            "restoration_executed": False,
+        }
+
+    def fake_restore(context, splunk_delivery):
+        recovery = context["recovery"]
+        retained = splunk_delivery["status"] != "acknowledged"
+        recovery.recovery_status = "completed"
+        recovery.recovery_details = {
+            "snapshot_retained": retained,
+            "post_restore_verified": True,
+            "splunk_delivery_status": splunk_delivery["status"],
+        }
+        db.session.commit()
+        return recovery
+
+    monkeypatch.setattr(
+        AttackRunSnapshotService,
+        "begin_for_attack",
+        staticmethod(fake_begin),
+    )
+    monkeypatch.setattr(
+        AttackRunSnapshotService,
+        "restore_after_attack",
+        staticmethod(fake_restore),
+    )
 
     def fake_run(command, **kwargs):
         calls.append((command, kwargs))
         remote_command = command[-1]
+        hostname = (
+            "infrasecure-target03"
+            if "target03" in command
+            else "fyp-linux-target"
+        )
+
+        if "test_name=" in remote_command and "run_tag=" in remote_command:
+            for line in remote_command.splitlines():
+                if line.startswith("run_tag="):
+                    marker_data["tag"] = shlex.split(
+                        line.split("=", 1)[1]
+                    )[0]
+                elif line.startswith("marker="):
+                    marker_data["marker"] = shlex.split(
+                        line.split("=", 1)[1]
+                    )[0]
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                stdout=(
+                    f"INFRASECURE_RUN_START={SCENARIO_START}\n"
+                    f"INFRASECURE_RUN_END={SCENARIO_END}\n"
+                ),
+                stderr="",
+            )
 
         if remote_command.startswith("logger "):
             parts = shlex.split(remote_command)
@@ -69,7 +178,7 @@ def install_vagrant_mock(monkeypatch, app, tmp_path, with_event=True):
                 ),
                 "SYSLOG_IDENTIFIER": "sshd",
                 "__REALTIME_TIMESTAMP": "1796250000000000",
-                "_HOSTNAME": "fyp-linux-target",
+                "_HOSTNAME": hostname,
                 "PRIORITY": "4",
             }
             output = json.dumps(event) + "\n" if with_event else ""
@@ -84,7 +193,7 @@ def install_vagrant_mock(monkeypatch, app, tmp_path, with_event=True):
             "MESSAGE": marker_data["marker"],
             "SYSLOG_IDENTIFIER": marker_data["tag"],
             "__REALTIME_TIMESTAMP": "1796250000000000",
-            "_HOSTNAME": "fyp-linux-target",
+            "_HOSTNAME": hostname,
             "PRIORITY": "6",
         }
         output = json.dumps(event) + "\n" if with_event else ""
@@ -132,27 +241,34 @@ def test_safe_shell_simulation_records_verified_run_logs_and_splunk_ack(
     run = result["attack_run"]
     assert run["execution_status"] == "completed"
     assert run["technique_id"] == "T1059.004"
-    assert run["started_at"] is not None
-    assert run["completed_at"] is not None
+    assert run["test_name"] == "test_safe_shell_telemetry"
+    assert run["started_at"].startswith("2026-12-04T12:00:00.123456")
+    assert run["completed_at"].startswith("2026-12-04T12:00:01.654321")
     assert result["logs_collected"] == 1
     assert result["splunk_delivery"]["status"] == "acknowledged"
     assert result["splunk_delivery"]["acknowledged"] == 1
     assert len(calls) == 2
     assert all(call[1]["check"] is True for call in calls)
-    assert "logger " in calls[0][0][-1]
+    assert "logger --tag" in calls[0][0][-1]
+    assert "trap cleanup EXIT HUP INT TERM" in calls[0][0][-1]
     assert "journalctl" in calls[1][0][-1]
+    assert "--identifier" in calls[1][0][-1]
     assert "SYSTEMD_COLORS=0" in calls[1][0][-1]
     assert len(forwarded_events) == 1
     forwarded_event = forwarded_events[0][0]
     assert forwarded_event["event_origin"] == "controlled_lab_simulation"
     assert forwarded_event["test_only"] is False
+    recovery = result["recovery"]
+    assert recovery["recovery_status"] == "completed"
+    assert recovery["recovery_details"]["snapshot_retained"] is False
+    assert recovery["recovery_details"]["post_restore_verified"] is True
 
     stored_log = LogSample.query.filter_by(
         attack_run_id=run["id"]
     ).one()
     assert stored_log.parsed_data["simulation_type"] == "safe_shell_telemetry"
-    assert stored_log.parsed_data["journal_event"]["MESSAGE"].startswith(
-        "InfraSecure safe shell telemetry"
+    assert "scenario=safe_shell_telemetry" in (
+        stored_log.parsed_data["journal_event"]["MESSAGE"]
     )
     event_id = stored_log.parsed_data["_splunk_event_id"]
     assert len(event_id) == 64
@@ -184,6 +300,7 @@ def test_safe_shell_simulation_fails_without_matching_journal_evidence(
     assert run["execution_status"] == "failed"
     assert run["started_at"] is not None
     assert run["completed_at"] is not None
+    assert response.get_json()["recovery"]["recovery_status"] == "completed"
     assert LogSample.query.filter_by(attack_run_id=run["id"]).count() == 0
 
 
@@ -200,6 +317,21 @@ def test_journal_parser_ignores_noise_but_keeps_valid_evidence(app, caplog):
 
     assert events == [event]
     assert "Skipped 1 non-JSON journal output line" in caplog.text
+
+
+def test_scenario_timestamp_parser_rejects_missing_end_time():
+    with pytest.raises(RuntimeError, match="both scenario timestamps"):
+        AttackSimulationService._parse_scenario_timestamps(
+            "INFRASECURE_RUN_START=2026-12-04T12:00:00.123456Z\n"
+        )
+
+
+def test_scenario_timestamp_parser_rejects_end_before_start():
+    with pytest.raises(ValueError, match="precedes its start"):
+        AttackSimulationService._parse_scenario_timestamps(
+            "INFRASECURE_RUN_START=2026-12-04T12:00:02.000000Z\n"
+            "INFRASECURE_RUN_END=2026-12-04T12:00:01.000000Z\n"
+        )
 
 
 def test_single_ssh_auth_failure_is_recorded_without_false_mitre_mapping(
@@ -227,6 +359,7 @@ def test_single_ssh_auth_failure_is_recorded_without_false_mitre_mapping(
     assert run["execution_status"] == "completed"
     assert run["technique_id"] == "UNMAPPED"
     assert run["source_ip"] == "127.0.0.1"
+    assert run["test_name"] == "single_ssh_auth_failure"
     assert run["started_at"] is not None
     assert run["completed_at"] is not None
     assert result["logs_collected"] == 1
@@ -301,9 +434,54 @@ def test_hec_failure_does_not_undo_verified_simulation(
     assert result["attack_run"]["execution_status"] == "completed"
     assert result["logs_collected"] == 1
     assert result["splunk_delivery"]["status"] == "failed"
+    assert result["recovery"]["recovery_status"] == "completed"
+    assert result["recovery"]["recovery_details"]["snapshot_retained"] is True
     assert LogSample.query.filter_by(
         attack_run_id=result["attack_run"]["id"]
     ).count() == 1
+
+
+def test_managed_target_uses_its_vagrant_machine_and_environment(
+    app,
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    system_id = create_managed_lab_target(client)
+    calls = install_vagrant_mock(monkeypatch, app, tmp_path)
+    monkeypatch.setattr(
+        SplunkHecService,
+        "send_event",
+        lambda *args, **kwargs: {"status": "acknowledged"},
+    )
+
+    response = client.post("/api/attack-runs/simulate", json={
+        "system_id": system_id,
+        "scenario": "safe_shell_telemetry",
+    })
+
+    assert response.status_code == 201
+    assert len(calls) == 2
+    assert all(call[0][2] == "target03" for call in calls)
+    assert all(call[1]["cwd"] == str(tmp_path) for call in calls)
+    assert all(
+        call[1]["env"]["INFRASURE_ADDITIONAL_TARGETS"] == "2"
+        for call in calls
+    )
+
+
+def test_destroyed_managed_target_is_not_simulation_eligible(client):
+    system_id = create_managed_lab_target(
+        client,
+        virtual_machine_state="destroyed",
+    )
+
+    response = client.post("/api/attack-runs/simulate", json={
+        "system_id": system_id,
+        "scenario": "safe_shell_telemetry",
+    })
+
+    assert response.status_code == 403
 
 
 def test_simulation_rejects_non_loopback_request(client):
@@ -339,3 +517,155 @@ def test_simulation_rejects_unknown_scenario(client):
     })
 
     assert response.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("scenario", "technique_id", "test_name", "cleanup_evidence"),
+    [
+        (
+            "safe_shell_telemetry",
+            "T1059.004",
+            "test_safe_shell_telemetry",
+            "  :",
+        ),
+        (
+            "cron_comment_file",
+            "T1053.003",
+            "test_cron_comment_file_cleanup",
+            'sudo rm -f -- "$artifact"',
+        ),
+        (
+            "log_removal_canary",
+            "T1070.002",
+            "test_log_canary_cleanup",
+            'sudo rmdir -- "$artifact_dir"',
+        ),
+        (
+            "temporary_local_account",
+            "T1136.001",
+            "test_temporary_local_account_cleanup",
+            'sudo userdel -- "$account"',
+        ),
+        (
+            "account_discovery",
+            "T1087.001",
+            "test_local_account_discovery_cleanup",
+            "  :",
+        ),
+        (
+            "system_information_discovery",
+            "T1082",
+            "test_system_information_discovery_cleanup",
+            "  :",
+        ),
+        (
+            "network_configuration_discovery",
+            "T1016",
+            "test_network_configuration_discovery_cleanup",
+            "  :",
+        ),
+        (
+            "process_discovery",
+            "T1057",
+            "test_process_discovery_cleanup",
+            "  :",
+        ),
+        (
+            "authorized_keys_sidecar",
+            "T1098.004",
+            "test_authorized_keys_sidecar_cleanup",
+            'sudo rm -f -- "$artifact"',
+        ),
+        (
+            "sudo_timestamp_lifecycle",
+            "T1548.003",
+            "test_sudo_timestamp_cleanup",
+            "sudo -K || cleanup_status=$?",
+        ),
+    ],
+)
+def test_technique_scenario_records_metadata_and_cleanup(
+    app,
+    client,
+    monkeypatch,
+    tmp_path,
+    scenario,
+    technique_id,
+    test_name,
+    cleanup_evidence,
+):
+    system_id = create_lab_target(client)
+    calls = install_vagrant_mock(monkeypatch, app, tmp_path)
+    monkeypatch.setattr(
+        SplunkHecService,
+        "send_event",
+        lambda *args, **kwargs: {"status": "acknowledged"},
+    )
+
+    response = client.post("/api/attack-runs/simulate", json={
+        "system_id": system_id,
+        "scenario": scenario,
+    })
+
+    assert response.status_code == 201
+    run = response.get_json()["attack_run"]
+    assert run["execution_status"] == "completed"
+    assert run["technique_id"] == technique_id
+    assert run["test_name"] == test_name
+    assert run["started_at"].startswith("2026-12-04T12:00:00.123456")
+    assert run["completed_at"].startswith("2026-12-04T12:00:01.654321")
+    assert len(calls) == 2
+    remote_script = calls[0][0][-1]
+    assert "trap cleanup EXIT HUP INT TERM" in remote_script
+    assert cleanup_evidence in remote_script
+    assert "logger --tag \"$run_tag\" -- \"$marker\"" in remote_script
+
+    stored_run = db.session.get(AttackRun, run["id"])
+    assert stored_run.test_name == test_name
+
+
+def test_temporary_account_scenario_uses_supported_username_length():
+    run_id = "a" * 32
+
+    script = AttackSimulationService._build_scenario_command(
+        "temporary_local_account",
+        run_id,
+        "test-run",
+        "test marker",
+    )
+
+    assert "account_id=" + ("a" * 22) in script
+    assert 'account="infra_sim_$account_id"' in script
+    assert len("infra_sim_" + ("a" * 22)) == 32
+
+
+def test_vagrant_failure_includes_bounded_command_output(
+    monkeypatch,
+    tmp_path,
+):
+    target = type(
+        "Target",
+        (),
+        {
+            "additional_targets": None,
+            "lab_directory": tmp_path,
+        },
+    )()
+
+    def fail_command(*args, **kwargs):
+        raise subprocess.CalledProcessError(
+            3,
+            args[0],
+            output="",
+            stderr="useradd: invalid user name",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fail_command)
+
+    with pytest.raises(RuntimeError, match="useradd: invalid user name"):
+        AttackSimulationService._run_vagrant(
+            "vagrant",
+            ["ssh", "target03"],
+            target,
+            20,
+        )

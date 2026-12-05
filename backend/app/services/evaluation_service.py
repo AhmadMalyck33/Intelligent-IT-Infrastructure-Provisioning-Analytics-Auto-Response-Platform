@@ -1,7 +1,10 @@
 import ipaddress
+import math
 import re
-from datetime import datetime, timedelta, timezone
+import time
+from datetime import datetime, timezone
 
+import requests
 from flask import current_app
 
 from app.extensions import db
@@ -13,15 +16,22 @@ from app.models import (
     LogSample,
     System,
 )
+from app.services.splunk_service import SplunkService
 
 
 class InvalidEvaluationDataset(ValueError):
     """Raised when labeled evaluation evidence is invalid or insufficient."""
 
 
+class SplunkEvaluationError(RuntimeError):
+    """Raised when Splunk cannot execute or return an evaluation search."""
+
+
 class EvaluationWorkflowService:
     SAFE_RULE_TEXT = re.compile(r"^[A-Za-z _-]{4,32}$")
     SAFE_HOST = re.compile(r"^[A-Za-z0-9._-]{1,253}$")
+    TRAIN_FRACTION = 0.7
+    TEST_FRACTION = 0.3
 
     @classmethod
     def _metrics(cls, true_positive, false_positive, true_negative, false_negative):
@@ -60,6 +70,16 @@ class EvaluationWorkflowService:
             "accuracy": accuracy,
             "false_positive_rate": false_positive_rate,
         }
+
+    @staticmethod
+    def _as_utc(value, description):
+        if not isinstance(value, datetime):
+            raise InvalidEvaluationDataset(
+                f"{description} must be a timezone-aware timestamp"
+            )
+        if value.tzinfo is None or value.utcoffset() is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
 
     @classmethod
     def _load_lab_journal_sample(cls, sample_id):
@@ -102,13 +122,20 @@ class EvaluationWorkflowService:
             )
         try:
             address = ipaddress.ip_address(system.ip_address)
+            allowed_networks = [
+                ipaddress.ip_network(network)
+                for network in current_app.config.get(
+                    "SYSTEM_MONITOR_ALLOWED_NETWORKS",
+                    ("192.168.56.0/24",),
+                )
+            ]
         except (TypeError, ValueError) as error:
             raise InvalidEvaluationDataset(
-                f"Log sample {sample_id} has no valid system IP"
+                f"Log sample {sample_id} has invalid lab network evidence"
             ) from error
-        if not address.is_private:
+        if not any(address in network for network in allowed_networks):
             raise InvalidEvaluationDataset(
-                f"Log sample {sample_id} is not from a private lab address"
+                f"Log sample {sample_id} is outside the allowlisted lab network"
             )
 
         message = journal.get("MESSAGE")
@@ -130,6 +157,8 @@ class EvaluationWorkflowService:
             "host": host,
             "systemd_unit": journal.get("_SYSTEMD_UNIT"),
             "timestamp": sample.timestamp,
+            "run": run,
+            "system": system,
         }
 
     @classmethod
@@ -161,6 +190,10 @@ class EvaluationWorkflowService:
             )
 
         source_id = rule.source_log_sample_id
+        if source_id is None:
+            raise InvalidEvaluationDataset(
+                "The AI rule has no source event to exclude from its test split"
+            )
         source = cls._load_lab_journal_sample(source_id)
         if source["sample"].attack_run_id != rule.attack_run_id:
             raise InvalidEvaluationDataset(
@@ -187,7 +220,203 @@ class EvaluationWorkflowService:
                 "The stored AI rule differs from its validated search"
             )
 
-        return source, phrase
+        return source, phrase, index_name
+
+    @classmethod
+    def _split_by_attack_run(cls, groups, source_run_id):
+        run_ids_by_label = {
+            label: sorted(
+                run_id
+                for run_id, group in groups.items()
+                if group["is_positive"] is label
+            )
+            for label in (False, True)
+        }
+        if any(len(run_ids) < 2 for run_ids in run_ids_by_label.values()):
+            raise InvalidEvaluationDataset(
+                "The grouped train/test split requires at least two "
+                "attack runs in each label class"
+            )
+
+        run_count = len(groups)
+        target_test_count = max(2, math.ceil(run_count * cls.TEST_FRACTION))
+        target_test_count = min(target_test_count, run_count - 2)
+        quotas = {
+            label: max(
+                1,
+                math.floor(len(run_ids) * cls.TEST_FRACTION),
+            )
+            for label, run_ids in run_ids_by_label.items()
+        }
+        capacities = {
+            label: len(run_ids) - 1
+            for label, run_ids in run_ids_by_label.items()
+        }
+
+        while sum(quotas.values()) > target_test_count:
+            reducible = [
+                label for label in (False, True) if quotas[label] > 1
+            ]
+            if not reducible:
+                raise InvalidEvaluationDataset(
+                    "Unable to preserve both classes in the test split"
+                )
+            label = max(
+                reducible,
+                key=lambda item: (
+                    quotas[item] - len(run_ids_by_label[item])
+                    * cls.TEST_FRACTION
+                ),
+            )
+            quotas[label] -= 1
+
+        while sum(quotas.values()) < target_test_count:
+            expandable = [
+                label
+                for label in (False, True)
+                if quotas[label] < capacities[label]
+            ]
+            if not expandable:
+                break
+            label = max(
+                expandable,
+                key=lambda item: (
+                    len(run_ids_by_label[item]) * cls.TEST_FRACTION
+                    - quotas[item],
+                    -int(item),
+                ),
+            )
+            quotas[label] += 1
+
+        test_run_ids = set()
+        for label, run_ids in run_ids_by_label.items():
+            candidates = [
+                run_id for run_id in run_ids if run_id != source_run_id
+            ]
+            if quotas[label] > len(candidates):
+                raise InvalidEvaluationDataset(
+                    "The rule source run cannot be kept in the training split"
+                )
+            test_run_ids.update(candidates[-quotas[label]:])
+
+        if source_run_id in test_run_ids:
+            raise InvalidEvaluationDataset(
+                "The source attack run cannot be part of the test split"
+            )
+        train_run_ids = set(groups) - test_run_ids
+        return sorted(train_run_ids), sorted(test_run_ids)
+
+    @classmethod
+    def _build_run_queries(cls, index_name, host, phrase, run):
+        started_at = cls._as_utc(run.started_at, "Attack run start")
+        completed_at = cls._as_utc(run.completed_at, "Attack run end")
+        if completed_at <= started_at:
+            raise InvalidEvaluationDataset(
+                "Attack run end must be later than its start"
+            )
+
+        start_epoch = started_at.timestamp()
+        end_epoch = completed_at.timestamp()
+        time_bounds = (
+            f"| where _time >= {start_epoch:.6f} "
+            f"AND _time <= {end_epoch:.6f}"
+        )
+        search_base = (
+            f"search index={index_name} sourcetype=_json "
+            'source="systemd:journal:ssh" '
+            f'host="{host}" earliest={math.floor(start_epoch)} '
+            f"latest={math.floor(end_epoch) + 1}"
+        )
+        total_query = (
+            f"{search_base} {time_bounds} | stats count AS event_count"
+        )
+        detection_query = (
+            f'{search_base} "{phrase}" {time_bounds} '
+            "| stats count AS hit_count"
+        )
+        return started_at, completed_at, total_query, detection_query
+
+    @classmethod
+    def _execute_count_query(cls, query, result_field):
+        try:
+            job = SplunkService.create_search_job(query)
+            sid = job.get("sid") if isinstance(job, dict) else None
+            if not isinstance(sid, str) or not sid:
+                raise SplunkEvaluationError(
+                    "Splunk did not return an evaluation search ID"
+                )
+
+            timeout = current_app.config.get(
+                "SPLUNK_EVALUATION_TIMEOUT_SECONDS",
+                60,
+            )
+            if (
+                isinstance(timeout, bool)
+                or not isinstance(timeout, int)
+                or timeout <= 0
+            ):
+                raise SplunkEvaluationError(
+                    "The Splunk evaluation timeout is invalid"
+                )
+
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                status = SplunkService.get_search_job(sid)
+                if not isinstance(status, dict):
+                    raise SplunkEvaluationError(
+                        "Splunk returned an invalid evaluation job status"
+                    )
+                dispatch_state = str(
+                    status.get("dispatch_state", "")
+                ).upper()
+                if dispatch_state in {"FAILED", "ERROR", "CANCELED", "CANCELLED"}:
+                    raise SplunkEvaluationError(
+                        "Splunk failed to execute an evaluation search"
+                    )
+                is_done = status.get("is_done")
+                if is_done is True or str(is_done).lower() in {"1", "true"}:
+                    break
+                time.sleep(0.25)
+            else:
+                raise SplunkEvaluationError(
+                    "A Splunk evaluation search timed out"
+                )
+
+            results = SplunkService.get_search_results(sid, count=10)
+        except SplunkEvaluationError:
+            raise
+        except (
+            KeyError,
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+        ) as error:
+            raise SplunkEvaluationError(
+                "Splunk could not execute an evaluation search"
+            ) from error
+
+        if not isinstance(results, list) or len(results) != 1:
+            raise SplunkEvaluationError(
+                "Splunk returned an invalid count result for evaluation"
+            )
+        value = results[0].get(result_field) if isinstance(results[0], dict) else None
+        if isinstance(value, bool):
+            raise SplunkEvaluationError(
+                "Splunk returned a non-integer evaluation count"
+            )
+        if isinstance(value, int):
+            count = value
+        elif isinstance(value, str) and value.isdecimal():
+            count = int(value)
+        else:
+            raise SplunkEvaluationError(
+                "Splunk returned a non-integer evaluation count"
+            )
+        if count < 0:
+            raise SplunkEvaluationError(
+                "Splunk returned a negative evaluation count"
+            )
+        return count
 
     @classmethod
     def evaluate_labeled_rule(cls, rule_id, labeled_events):
@@ -197,21 +426,20 @@ class EvaluationWorkflowService:
             or rule_id <= 0
         ):
             raise InvalidEvaluationDataset("ai_rule_id must be a positive integer")
-        if not isinstance(labeled_events, list) or len(labeled_events) < 2:
+        if not isinstance(labeled_events, list) or len(labeled_events) < 4:
             raise InvalidEvaluationDataset(
-                "At least two explicitly labeled log samples are required"
+                "At least four labeled samples across positive and negative "
+                "attack runs are required"
             )
 
         rule = db.session.get(AIRule, rule_id)
         if rule is None:
             raise LookupError("AI rule not found")
-        source, phrase = cls._validate_rule(rule)
+        source, phrase, index_name = cls._validate_rule(rule)
 
         seen_ids = set()
+        groups = {}
         labels = []
-        true_positive = false_positive = true_negative = false_negative = 0
-        positive_count = negative_count = 0
-
         for item in labeled_events:
             if not isinstance(item, dict):
                 raise InvalidEvaluationDataset(
@@ -241,52 +469,167 @@ class EvaluationWorkflowService:
                 raise InvalidEvaluationDataset(
                     "Each label_reason must contain 1 to 500 characters"
                 )
-            if label:
-                positive_count += 1
-            else:
-                negative_count += 1
 
             event = cls._load_lab_journal_sample(sample_id)
-            event_timestamp = event["timestamp"]
-            if (
-                event_timestamp is not None
-                and event_timestamp.tzinfo is None
-            ):
-                event_timestamp = event_timestamp.replace(tzinfo=timezone.utc)
-            within_search_window = (
-                event_timestamp is not None
-                and event_timestamp >= (
-                    datetime.now(timezone.utc) - timedelta(days=7)
+            if event["system"].id != source["system"].id:
+                raise InvalidEvaluationDataset(
+                    "All evaluation runs must belong to the rule's lab system"
                 )
+            if event["host"] != source["host"]:
+                raise InvalidEvaluationDataset(
+                    "All evaluation runs must use the rule's validated host"
+                )
+            if event["systemd_unit"] != "ssh.service":
+                raise InvalidEvaluationDataset(
+                    "Splunk evaluation is limited to SSH journal events"
+                )
+            run = event["run"]
+            if (
+                run.execution_status != "completed"
+                or run.started_at is None
+                or run.completed_at is None
+            ):
+                raise InvalidEvaluationDataset(
+                    f"Attack run {run.id} must be completed and timestamped"
+                )
+            started_at = cls._as_utc(run.started_at, "Attack run start")
+            completed_at = cls._as_utc(run.completed_at, "Attack run end")
+            event_timestamp = cls._as_utc(
+                event["timestamp"],
+                f"Log sample {sample_id} timestamp",
             )
-            predicted = (
-                within_search_window
-                and event["systemd_unit"] == "ssh.service"
-                and event["host"] == source["host"]
-                and phrase.casefold() in event["message"].casefold()
-            )
+            if (
+                completed_at <= started_at
+                or event_timestamp < started_at
+                or event_timestamp > completed_at
+            ):
+                raise InvalidEvaluationDataset(
+                    f"Log sample {sample_id} falls outside its attack-run window"
+                )
 
-            if label and predicted:
-                true_positive += 1
-            elif label:
-                false_negative += 1
-            elif predicted:
-                false_positive += 1
-            else:
-                true_negative += 1
-
+            group = groups.setdefault(run.id, {
+                "run": run,
+                "is_positive": label,
+                "events": [],
+            })
+            if group["is_positive"] is not label:
+                raise InvalidEvaluationDataset(
+                    "All samples in an attack run must have the same label"
+                )
+            group["events"].append({
+                "sample_id": sample_id,
+                "is_positive": label,
+                "label_reason": reason.strip(),
+            })
             labels.append({
                 "log_sample_id": sample_id,
+                "attack_run_id": run.id,
                 "is_positive": label,
-                "predicted_positive": predicted,
                 "label_reason": reason.strip(),
-                "event_type": event["sample"].event_type,
-                "simulation_type": event["parsed"].get("simulation_type"),
             })
 
+        source_group = groups.get(source["run"].id)
+        if (
+            source_group is None
+            or source["sample"].id not in {
+                event["sample_id"] for event in source_group["events"]
+            }
+        ):
+            raise InvalidEvaluationDataset(
+                "Include the rule's source event in the labeled training data; "
+                "it will not be evaluated"
+            )
+
+        for group in groups.values():
+            group["started_at"] = cls._as_utc(
+                group["run"].started_at,
+                "Attack run start",
+            )
+            group["completed_at"] = cls._as_utc(
+                group["run"].completed_at,
+                "Attack run end",
+            )
+        chronological_groups = sorted(
+            groups.values(),
+            key=lambda group: group["started_at"],
+        )
+        for previous, following in zip(
+            chronological_groups,
+            chronological_groups[1:],
+        ):
+            if previous["completed_at"] >= following["started_at"]:
+                raise InvalidEvaluationDataset(
+                    "Labeled attack-run time windows must not overlap"
+                )
+
+        train_run_ids, test_run_ids = cls._split_by_attack_run(
+            groups,
+            source["run"].id,
+        )
+        if source["sample"].id in {
+            event["sample_id"]
+            for run_id in test_run_ids
+            for event in groups[run_id]["events"]
+        }:
+            raise InvalidEvaluationDataset(
+                "The rule source event cannot be part of the test set"
+            )
+
+        true_positive = false_positive = true_negative = false_negative = 0
+        test_windows = []
+        for run_id in test_run_ids:
+            group = groups[run_id]
+            run = group["run"]
+            started_at, completed_at, total_query, detection_query = (
+                cls._build_run_queries(
+                    index_name,
+                    source["host"],
+                    phrase,
+                    run,
+                )
+            )
+            total_count = cls._execute_count_query(
+                total_query,
+                "event_count",
+            )
+            hit_count = cls._execute_count_query(
+                detection_query,
+                "hit_count",
+            )
+            if total_count == 0:
+                raise InvalidEvaluationDataset(
+                    f"Splunk returned no SSH events for test attack run {run_id}"
+                )
+            if hit_count > total_count:
+                raise SplunkEvaluationError(
+                    f"Splunk hit count exceeded event count for attack run {run_id}"
+                )
+
+            missed_count = total_count - hit_count
+            if group["is_positive"]:
+                true_positive += hit_count
+                false_negative += missed_count
+            else:
+                false_positive += hit_count
+                true_negative += missed_count
+
+            test_windows.append({
+                "attack_run_id": run_id,
+                "label": "attack" if group["is_positive"] else "benign",
+                "started_at": started_at.isoformat(),
+                "completed_at": completed_at.isoformat(),
+                "total_query": total_query,
+                "detection_query": detection_query,
+                "event_count": total_count,
+                "hit_count": hit_count,
+                "miss_count": missed_count,
+            })
+
+        positive_count = true_positive + false_negative
+        negative_count = false_positive + true_negative
         if positive_count == 0 or negative_count == 0:
             raise InvalidEvaluationDataset(
-                "The labeled dataset must include both positive and negative events"
+                "The held-out attack-run split must contain attack and benign events"
             )
 
         metrics = cls._metrics(
@@ -313,18 +656,45 @@ class EvaluationWorkflowService:
             "true_negative": negative_count,
             "false_negative": positive_count,
         }
-        evaluation_scope = (
-            "in_sample_smoke_test"
-            if rule.source_log_sample_id in seen_ids
-            else "labeled_holdout_smoke_test"
+        train_sample_ids = sorted(
+            event["sample_id"]
+            for run_id in train_run_ids
+            for event in groups[run_id]["events"]
+        )
+        test_sample_ids = sorted(
+            event["sample_id"]
+            for run_id in test_run_ids
+            for event in groups[run_id]["events"]
         )
         details = {
-            "evaluation_method": "validated_spl_filter_replayed_on_labeled_journal_samples",
-            "evaluation_scope": evaluation_scope,
+            "evaluation_method": "splunk_rest_attack_run_window_holdout",
+            "evaluation_scope": "attack_run_grouped_train_test",
             "generalization_claim": False,
             "actual_lab_events": True,
             "test_only": False,
-            "ground_truth": "Explicit per-event labels and reasons supplied to this evaluation",
+            "ground_truth": (
+                "Explicit attack/benign labels assigned consistently per "
+                "completed attack run"
+            ),
+            "train_test_split": {
+                "strategy": "stratified_attack_run_group_split",
+                "requested_train_fraction": cls.TRAIN_FRACTION,
+                "requested_test_fraction": cls.TEST_FRACTION,
+                "actual_train_fraction": (
+                    len(train_run_ids) / len(groups)
+                ),
+                "actual_test_fraction": len(test_run_ids) / len(groups),
+                "train_attack_run_ids": train_run_ids,
+                "test_attack_run_ids": test_run_ids,
+                "train_sample_ids": train_sample_ids,
+                "test_sample_ids": test_sample_ids,
+                "source_attack_run_id": source["run"].id,
+                "source_log_sample_id": source["sample"].id,
+                "source_event_in_test_set": False,
+                "rule_model_retrained": False,
+            },
+            "rule_query": rule.detection_query,
+            "windows": test_windows,
             "labels": labels,
             "confusion_matrix": confusion_matrix,
             "metrics": metrics,
@@ -371,12 +741,13 @@ class EvaluationWorkflowService:
             ) - (baseline_metrics["false_positive_rate"] or 0.0),
             time_to_detect_difference=None,
             comparison_details={
-                "evaluation_scope": evaluation_scope,
+                "evaluation_scope": details["evaluation_scope"],
                 "generalization_claim": False,
                 "evaluated_confusion_matrix": confusion_matrix,
                 "evaluated_metrics": metrics,
                 "baseline_confusion_matrix": baseline_confusion,
                 "baseline_metrics": baseline_metrics,
+                "train_test_split": details["train_test_split"],
                 "confidence_score_measured": False,
             },
             compared_at=evaluated_at,

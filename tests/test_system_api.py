@@ -1,5 +1,7 @@
 
 from app.services import system_monitor_service
+from app.api import system_routes
+from app.models import ProvisioningLog
 
 
 def test_dashboard_cors_allows_local_dashboard_ports(client):
@@ -126,6 +128,142 @@ def test_delete_system(client):
     get_response = client.get(f"/api/systems/{system_id}")
 
     assert get_response.status_code == 404
+
+
+def test_destroy_managed_vm_requires_exact_confirmation(client, monkeypatch):
+    created = client.post("/api/systems/", json={
+        "name": "Managed-Target02",
+        "hostname": "infrasecure-target02",
+        "ip_address": "192.168.56.31",
+        "configuration_state": {
+            "managed_by": "infrasecure-provisioner",
+            "vagrant_machine": "target02",
+            "virtual_machine_state": "running",
+        },
+    })
+    system_id = created.get_json()["system"]["id"]
+    destroy_calls = []
+    monkeypatch.setattr(
+        system_routes,
+        "destroy_managed_vm",
+        lambda machine_name: destroy_calls.append(machine_name),
+    )
+
+    response = client.delete(
+        f"/api/systems/{system_id}/virtual-machine",
+        json={"confirmation": "DESTROY target03"},
+    )
+
+    assert response.status_code == 400
+    assert destroy_calls == []
+
+
+def test_destroy_vm_rejects_unmanaged_system(client, monkeypatch):
+    created = client.post("/api/systems/", json={
+        "name": "External-Target",
+        "ip_address": "192.168.56.31",
+    })
+    system_id = created.get_json()["system"]["id"]
+    destroy_calls = []
+    monkeypatch.setattr(
+        system_routes,
+        "destroy_managed_vm",
+        lambda machine_name: destroy_calls.append(machine_name),
+    )
+
+    response = client.delete(
+        f"/api/systems/{system_id}/virtual-machine",
+        json={"confirmation": "DESTROY target02"},
+    )
+
+    assert response.status_code == 409
+    assert destroy_calls == []
+
+
+def test_destroy_managed_vm_retains_inventory_record(client, monkeypatch):
+    created = client.post("/api/systems/", json={
+        "name": "Managed-Target03",
+        "hostname": "infrasecure-target03",
+        "ip_address": "192.168.56.32",
+        "configuration_state": {
+            "managed_by": "infrasecure-provisioner",
+            "vagrant_machine": "target03",
+            "virtual_machine_state": "running",
+        },
+    })
+    system_id = created.get_json()["system"]["id"]
+    destroy_calls = []
+    monkeypatch.setattr(
+        system_routes,
+        "destroy_managed_vm",
+        lambda machine_name: destroy_calls.append(machine_name),
+    )
+
+    response = client.delete(
+        f"/api/systems/{system_id}/virtual-machine",
+        json={"confirmation": "DESTROY target03"},
+    )
+
+    assert response.status_code == 200
+    assert destroy_calls == ["target03"]
+    system = response.get_json()["system"]
+    assert system["status"] == "inactive"
+    assert system["configuration_state"]["virtual_machine_state"] == "destroyed"
+    assert client.get(f"/api/systems/{system_id}").status_code == 200
+    destroy_logs = ProvisioningLog.query.filter_by(
+        system_id=system_id,
+        step_name="vm-destroy",
+    ).all()
+    assert [log.status for log in destroy_logs] == ["started", "succeeded"]
+
+
+def test_destroy_vm_is_loopback_only(client, monkeypatch):
+    destroy_calls = []
+    monkeypatch.setattr(
+        system_routes,
+        "destroy_managed_vm",
+        lambda machine_name: destroy_calls.append(machine_name),
+    )
+    response = client.delete(
+        "/api/systems/1/virtual-machine",
+        json={"confirmation": "DESTROY target02"},
+        environ_base={"REMOTE_ADDR": "192.168.56.1"},
+    )
+
+    assert response.status_code == 403
+    assert destroy_calls == []
+
+
+def test_destroy_managed_vm_failure_keeps_inventory_active(client, monkeypatch):
+    created = client.post("/api/systems/", json={
+        "name": "Managed-Target04",
+        "hostname": "infrasecure-target04",
+        "ip_address": "192.168.56.33",
+        "configuration_state": {
+            "managed_by": "infrasecure-provisioner",
+            "vagrant_machine": "target04",
+            "virtual_machine_state": "running",
+        },
+    })
+    system_id = created.get_json()["system"]["id"]
+
+    def fail_destroy(machine_name):
+        raise system_routes.ManagedVMError("Vagrant destroy failed")
+
+    monkeypatch.setattr(system_routes, "destroy_managed_vm", fail_destroy)
+    response = client.delete(
+        f"/api/systems/{system_id}/virtual-machine",
+        json={"confirmation": "DESTROY target04"},
+    )
+
+    assert response.status_code == 502
+    system = client.get(f"/api/systems/{system_id}").get_json()["system"]
+    assert system["configuration_state"]["virtual_machine_state"] == "running"
+    destroy_logs = ProvisioningLog.query.filter_by(
+        system_id=system_id,
+        step_name="vm-destroy",
+    ).all()
+    assert [log.status for log in destroy_logs] == ["started", "failed"]
 
 def test_create_system_without_name(client):
     response = client.post("/api/systems/", json={

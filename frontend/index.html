@@ -393,6 +393,12 @@
                             role="status"
                             aria-live="polite"
                         ></p>
+                        <p
+                            class="dashboard-message"
+                            id="system-vm-message"
+                            role="status"
+                            aria-live="polite"
+                        ></p>
 
                         <div class="table-wrapper">
 
@@ -408,12 +414,13 @@
                                         <th>Connectivity</th>
                                         <th>Last checked</th>
                                         <th>Last successful check</th>
+                                        <th>Managed VM</th>
                                     </tr>
                                 </thead>
 
                                 <tbody id="systems-table">
                                     <tr>
-                                        <td colspan="9" class="empty-state">
+                                        <td colspan="10" class="empty-state">
                                             Loading infrastructure...
                                         </td>
                                     </tr>
@@ -423,6 +430,35 @@
 
                         </div>
 
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <div>
+                                <h3>Provisioning Activity</h3>
+                                <p>Preflight, VM boot verification, registration, and destruction history.</p>
+                            </div>
+                        </div>
+                        <div class="table-wrapper">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Machine</th>
+                                        <th>Step</th>
+                                        <th>Status</th>
+                                        <th>Result</th>
+                                        <th>Time</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="provisioning-logs-table">
+                                    <tr>
+                                        <td colspan="5" class="empty-state">
+                                            Loading provisioning activity...
+                                        </td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
                     </div>
 
                 </section>
@@ -446,8 +482,9 @@
                             <div>
                                 <h3>Controlled Lab Simulation</h3>
                                 <p>
-                                    Runs a fixed, bounded scenario on the supported Ubuntu lab target.
-                                    No passwords are guessed and no system configuration is changed.
+                                    Runs only fixed, reversible canary or read-only scenarios on an approved lab VM.
+                                    A running VM is shut down before a cold snapshot is taken, then restored after log collection.
+                                    If Splunk does not acknowledge the logs, the VM is still restored and the snapshot is retained.
                                 </p>
                             </div>
                         </div>
@@ -462,10 +499,37 @@
                                 required
                             >
                                 <option value="safe_shell_telemetry">
-                                    Safe shell command telemetry
+                                    T1059.004 - Safe shell telemetry
+                                </option>
+                                <option value="cron_comment_file">
+                                    T1053.003 - Cron comment-file canary
+                                </option>
+                                <option value="log_removal_canary">
+                                    T1070.002 - Disposable log canary
+                                </option>
+                                <option value="temporary_local_account">
+                                    T1136.001 - Locked temporary local account
+                                </option>
+                                <option value="account_discovery">
+                                    T1087.001 - Local account discovery
+                                </option>
+                                <option value="system_information_discovery">
+                                    T1082 - System information discovery
+                                </option>
+                                <option value="network_configuration_discovery">
+                                    T1016 - Local network configuration discovery
+                                </option>
+                                <option value="process_discovery">
+                                    T1057 - Local process discovery
+                                </option>
+                                <option value="authorized_keys_sidecar">
+                                    T1098.004 - Authorized-keys sidecar canary
+                                </option>
+                                <option value="sudo_timestamp_lifecycle">
+                                    T1548.003 - Sudo timestamp lifecycle
                                 </option>
                                 <option value="single_ssh_auth_failure">
-                                    Single failed SSH authentication (no password)
+                                    UNMAPPED - Single failed SSH authentication (no password)
                                 </option>
                             </select>
 
@@ -838,6 +902,8 @@
                                         <th>System ID</th>
                                         <th>Recovery Type</th>
                                         <th>Recovery Method</th>
+                                        <th>Snapshot</th>
+                                        <th>Snapshot Retention</th>
                                         <th>Status</th>
                                         <th>Started At</th>
                                         <th>Completed At</th>
@@ -846,7 +912,7 @@
 
                                 <tbody id="recoveries-table">
                                     <tr>
-                                        <td colspan="7" class="empty-state">
+                                        <td colspan="9" class="empty-state">
                                             Loading recovery records...
                                         </td>
                                     </tr>
@@ -938,7 +1004,7 @@
     <script src="js/config.js?v=2"></script>
     <script src="js/api.js"></script>
     <script src="js/charts.js"></script>
-    <script src="js/dashboard.js?v=2"></script>
+    <script src="js/dashboard.js?v=5"></script>
 
 </body>
 </html>

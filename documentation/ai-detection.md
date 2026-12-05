@@ -2,7 +2,7 @@
 
 InfraSecure can analyze a collected SSH journal log with Ollama on the same
 computer. It does not send log content to a remote model service, train or
-fine-tune a model, activate generated rules, or execute remediation.
+load a fine-tuned adapter, activate generated rules, or execute remediation.
 
 ## Configuration and endpoints
 
@@ -66,5 +66,13 @@ candidate pending human review.
 Only collected SSH journal events from registered private lab systems are
 accepted. Test-only records and unsupported sources are rejected. MITRE
 techniques are not assigned by the language model; one authentication failure
-does not justify a brute-force mapping. No LoRA training has been performed or
-claimed.
+does not justify a brute-force mapping.
+
+Separately, a CPU LoRA adapter was trained for `HuggingFaceTB/SmolLM2-135M-Instruct`
+using 160 sanitized training rows, 20 validation rows, and a 20-row holdout.
+The best validation loss was 1.579. On the holdout, the adapter produced valid
+JSON for 20/20 examples, with 75% detection accuracy, 30% category accuracy,
+and 40% severity accuracy; it incorrectly flagged all five benign examples.
+These small-sample results are exploratory and not suitable for automated
+response. The adapter is not the configured Ollama `llama3.2:3b` model and is
+not integrated into this inference workflow.

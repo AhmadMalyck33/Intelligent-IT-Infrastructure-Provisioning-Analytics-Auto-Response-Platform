@@ -13,13 +13,38 @@
       - net-tools
       - htop
       - rsyslog
+      - auditd
+      - audispd-plugins
     state: present
+
+- name: Configure auditd rules and journal forwarding
+  ansible.builtin.include_tasks: auditd.yml
 
 - name: Ensure SSH service is enabled and running
   ansible.builtin.service:
     name: ssh
     state: started
     enabled: true
+
+- name: Gather service facts for existing telemetry
+  ansible.builtin.service_facts:
+
+- name: Ensure native telemetry code directory exists
+  ansible.builtin.file:
+    path: /usr/local/lib/infrasecure
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Update native journal forwarder independently of HEC credentials
+  ansible.builtin.copy:
+    src: "{{ role_path }}/files/journal_forwarder.py"
+    dest: /usr/local/lib/infrasecure/journal_forwarder.py
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart native telemetry forwarder
 
 - name: Configure independent Splunk telemetry when credentials are supplied
   ansible.builtin.include_tasks: telemetry.yml

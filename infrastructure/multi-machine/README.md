@@ -1,29 +1,136 @@
 # InfraSecure multi-machine lab
 
-This is a separate Vagrant environment for adding Ubuntu targets without changing
-the existing `infrastructure\Vagrantfile` or its `FYP-Linux-Target` VM. The
-existing Ubuntu target remains `192.168.56.30`; new targets are named `target02`
-onward and use `192.168.56.31` onward.
+This is a separate Vagrant environment for adding Ubuntu targets without
+changing the existing `infrastructure\Vagrantfile` or its `FYP-Linux-Target`
+VM. Ubuntu targets use `192.168.56.0/24` on the host-only network; Vagrant's
+default NAT interface is retained for VM management. The existing Ubuntu
+target remains `192.168.56.30`; new targets are named `target02` onward and
+use `192.168.56.31` onward. This network arrangement is not air-gapped.
 
-## Capacity and safety
+Splunk runs on the host and the configured HEC endpoint uses
+`192.168.56.1`. Kali is the Ansible controller; inventory entries use the
+controller's `/home/kali/.ssh/fyp_ansible` key path. End-to-end Ansible
+provisioning from Kali is not verified.
 
-- Each additional VM is configured with 1 GB RAM and 1 virtual CPU.
-- The host was observed with about 3 GB RAM available. Do not run all targets
-  simultaneously; start and verify one additional target at a time, then halt it
-  before starting another. Recheck available host memory before each start.
-- The address range is limited to `.31` through `.99`, below the VirtualBox
-  DHCP pool observed for this lab (`.101` through `.254`). Check that each
-  address is unused on the host-only network before first boot.
-- The configuration does not create or start VMs. That only happens when you
-  explicitly run `vagrant up`.
+## Capacity-aware provisioning
+
+Each additional VM is configured with 1 GB RAM and 1 virtual CPU. The
+provisioning script checks free physical RAM, free disk on the project drive,
+the existing InfraSecure VM count, and the `.31` through `.99` address range.
+It retains 1 GB free RAM and 15 GB free disk by default, budgeting 1 GB RAM
+and 15 GB disk per new VM. These are conservative planning budgets, not
+guaranteed guest disk consumption.
+
+The script provisions only the safe subset of the requested count and reports
+how many were not started, including the RAM, disk, or address limit. It never
+starts every defined target implicitly. With insufficient resources for even
+one VM, it stops before `vagrant up`.
+
+Run a preflight only:
+
+```powershell
+Set-Location C:\FYP\IT-Infrastructure-Platform
+.\infrastructure\multi-machine\Invoke-InfraSecureProvision.ps1 `
+  -RequestedTargetCount 1
+```
+
+Ask for up to 100 additional targets, and see the safe subset without
+starting VMs:
+
+```powershell
+.\infrastructure\multi-machine\Invoke-InfraSecureProvision.ps1 `
+  -RequestedTargetCount 100
+```
+
+Create the capacity-safe subset after reviewing the printed plan:
+
+```powershell
+.\infrastructure\multi-machine\Invoke-InfraSecureProvision.ps1 `
+  -RequestedTargetCount 1 -Provision
+```
+
+The script checks VirtualBox, `VBoxManage`, the host-only network, Vagrant
+configuration, target addresses, and resource capacity before starting any
+VM. It starts only selected unused `InfraSecure-targetNN` machines. If the
+backend is running, each preflight, create, verification, and dashboard
+registration step is written to provisioning logs. Verified VMs are marked as
+managed after successful dashboard registration.
+If registration fails after VM creation, the VM is left running and the
+failure response is logged; register or reconcile it before using Dashboard
+VM deletion.
+
+## Test account and access
+
+Every new guest is provisioned with a separate `test` account in the `sudo`
+group. During provisioning, PowerShell asks for and confirms a password with
+hidden input. The password is sent to the guest over Vagrant SSH, but is never
+printed, logged, or saved in the repository or database. A short password such
+as `test` is easy to guess; use a unique passphrase if possible.
+
+Create a VM from **Windows PowerShell** at the project root:
+
+```powershell
+Set-Location C:\FYP\IT-Infrastructure-Platform
+.\infrastructure\multi-machine\Invoke-InfraSecureProvision.ps1 `
+  -RequestedTargetCount 1 -Provision
+```
+
+The script prints the machine name it created and prompts you to set the
+password for its `test` account. Keep the password in your own viva notes or
+password manager. To connect from **Windows PowerShell**, go to the
+multi-machine folder and set the target count needed for that name (`2` for
+`target03`, `3` for `target04`):
+
+```powershell
+Set-Location C:\FYP\IT-Infrastructure-Platform\infrastructure\multi-machine
+$env:INFRASURE_ADDITIONAL_TARGETS = "2"
+vagrant ssh target03
+```
+
+After `vagrant ssh`, the prompt is a **Linux shell inside the VM**
+(`vagrant@infrasecure-target03:~$`). Run Linux commands there, not PowerShell
+commands. The password has already been set by the local provisioning prompt.
+Test it by switching to the `test` account:
+
+```bash
+su - test
+whoami
+```
+
+`su` asks for the password you entered during provisioning, and `whoami`
+should print `test`. Use username `test` and that password at the VirtualBox
+text login too. Type `exit` to return to the `vagrant` shell; type it again to
+return to Windows PowerShell.
+
+If the VirtualBox login rejects the password, return to a Vagrant SSH session
+and reset it from the `vagrant` account:
+
+```bash
+sudo passwd test
+su - test
+whoami
+```
+
+Enter and confirm a new password at the `passwd` prompts. The `su` check
+should accept it and `whoami` should print `test` before trying the console
+login again.
+
+## Dashboard VM deletion
+
+Only VMs created and registered by this provisioning script show a **Destroy
+VM** button in Infrastructure. The dashboard asks for the exact text
+`DESTROY targetNN`. This permanently removes that VM and its virtual disk;
+the system inventory and historical records are retained and marked destroyed.
+Manually registered systems and existing unmarked VMs cannot be destroyed from
+this control.
 
 ## Choose how many additional targets to define
 
 In PowerShell, set the number of **additional** VMs. For five Ubuntu targets
 total, including the existing target, use `4`:
 
-Kali is separate from this count. If you mean five VMs total including Kali,
-use `3` additional Ubuntu targets instead.
+Kali, the Ansible controller, is separate from this count. If you mean five
+VMs total including Kali, use `3` additional Ubuntu targets instead.
 
 ```powershell
 $env:INFRASURE_ADDITIONAL_TARGETS = "4"
@@ -68,4 +175,5 @@ access still works, but Ansible access from Kali is not configured for the new
 guests.
 
 The existing Ansible inventory and Vagrant environment are intentionally left
-unchanged.
+unchanged. The script creates Vagrant guests but does not yet configure them
+through Ansible. Windows guests and Sysmon telemetry are not implemented.

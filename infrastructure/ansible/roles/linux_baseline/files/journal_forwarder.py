@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forward native SSH journal events to the local InfraSecure Splunk HEC."""
+"""Forward native SSH and audit journal events to the local InfraSecure Splunk HEC."""
 
 import hashlib
 import json
@@ -35,12 +35,19 @@ def build_hec_payload(journal_entry, index):
         raise ValueError("Journal timestamp is invalid") from error
 
     event_id = hashlib.sha256(cursor.encode("utf-8")).hexdigest()
+    is_audit_event = str(journal_entry.get("SYSLOG_FACILITY", "")) == "22"
     event = {
         "event_id": event_id,
-        "event_origin": "native_systemd_journal",
+        "event_origin": (
+            "native_auditd" if is_audit_event else "native_systemd_journal"
+        ),
         "test_only": False,
-        "systemd_unit": journal_entry.get("_SYSTEMD_UNIT", "ssh.service"),
+        "systemd_unit": journal_entry.get(
+            "_SYSTEMD_UNIT",
+            "auditd" if is_audit_event else "ssh.service",
+        ),
         "syslog_identifier": journal_entry.get("SYSLOG_IDENTIFIER"),
+        "syslog_facility": journal_entry.get("SYSLOG_FACILITY"),
         "message": message,
         "priority": journal_entry.get("PRIORITY"),
         "pid": journal_entry.get("_PID"),
@@ -49,7 +56,11 @@ def build_hec_payload(journal_entry, index):
     return {
         "time": event_time,
         "host": hostname,
-        "source": "systemd:journal:ssh",
+        "source": (
+            "systemd:journal:auditd"
+            if is_audit_event
+            else "systemd:journal:ssh"
+        ),
         "sourcetype": "_json",
         "index": index,
         "event": event,
@@ -136,7 +147,9 @@ def journalctl_command(cursor):
         "--follow",
         "--output=json",
         "--no-pager",
-        "--unit=ssh.service",
+        "_SYSTEMD_UNIT=ssh.service",
+        "+",
+        "SYSLOG_FACILITY=22",
     ]
     if cursor:
         command.extend(["--after-cursor", cursor])
@@ -167,7 +180,7 @@ def run():
                 event_cursor = journal_entry["__CURSOR"]
             except (json.JSONDecodeError, KeyError, ValueError) as error:
                 print(
-                    "Skipping invalid SSH journal entry: "
+                    "Skipping invalid native journal entry: "
                     + type(error).__name__,
                     file=sys.stderr,
                     flush=True,

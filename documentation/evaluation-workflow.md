@@ -1,84 +1,137 @@
-# Labeled detection-rule evaluation
+# Splunk-backed detection-rule evaluation
 
-InfraSecure evaluates a saved SPL candidate against explicitly labeled,
-collected journal samples. The endpoint replays the already validated rule
-conditions against those stored samples; it does not run a new Splunk search,
-train the AI model, or establish that a real attack succeeded.
+The labeled-evaluation endpoint now executes each validated SPL candidate or
+active rule through the configured Splunk Management REST API. It evaluates
+held-out, completed attack-run windows containing labeled attack and benign
+SSH journal events. It does not fine-tune or retrain the AI model.
 
 ## Requirements
 
-The rule must be a saved SPL candidate or active rule with successful Splunk
-syntax validation and a confirmed match to its source event. Its source and all
-evaluation samples must be collected `journald:` events from a registered
-private lab system. Test-only samples, duplicate sample IDs, invalid labels,
-and data sets missing either positive or negative examples are rejected.
+- The AI rule must be a saved `SPL` rule whose query and source event passed
+  the existing Splunk syntax/source validation.
+- The source and labeled samples must be structured, non-test-only
+  `journald:` SSH events from the same registered system on the allowlisted
+  lab network.
+- Every labeled sample's `AttackRun` must be completed and have valid start
+  and end timestamps; the sample timestamp must fall inside that run.
+- Each run must have one consistent label. The dataset must include at least
+  two attack runs and two benign runs, with the rule's source event included
+  in its training partition.
+- Run windows must not overlap. This prevents events from the source/training
+  run from entering a held-out query window.
+- Splunk REST credentials and TLS verification must be configured. A failed
+  Splunk query returns an error and does not create an evaluation record.
+- Generic evaluation-record endpoints cannot mark an evaluation completed or
+  modify completed evidence; only the Splunk-backed workflow can create a
+  completed evaluation.
 
-## Run a labeled evaluation
+## Submit labeled runs
 
-Start the backend from `backend` as described in the project setup
-documentation. Submit the rule ID and a label with a written reason for each
-sample:
+Start the backend from `backend`. Retrieve IDs from `GET /api/ai-rules/` and
+`GET /api/log-samples/`, then submit each sample with its run-level label and
+reason to `POST /api/evaluations/run-labeled`:
 
-```powershell
-$body = @{
-    ai_rule_id = 2
-    labeled_events = @(
-        @{
-            log_sample_id = 5
-            is_positive = $true
-            label_reason = "Native SSH journal event contains the Invalid user pattern."
-        },
-        @{
-            log_sample_id = 6
-            is_positive = $false
-            label_reason = "Safe shell telemetry is not an SSH authentication event."
-        }
-    )
-} | ConvertTo-Json -Depth 6
-
-Invoke-RestMethod -Method Post `
-    -Uri http://127.0.0.1:5001/api/evaluations/run-labeled `
-    -ContentType application/json -Body $body
+```json
+{
+  "ai_rule_id": 2,
+  "labeled_events": [
+    {
+      "log_sample_id": 5,
+      "is_positive": true,
+      "label_reason": "SSH journal event records an invalid-user attempt."
+    },
+    {
+      "log_sample_id": 6,
+      "is_positive": false,
+      "label_reason": "Routine successful SSH login from a benign workload."
+    }
+  ]
+}
 ```
 
-The sample and rule IDs above refer to the current development database and
-may differ in another installation. Retrieve available records from
-`GET /api/log-samples/` and `GET /api/ai-rules/` before using the endpoint.
-Each labeled event needs a unique positive `log_sample_id`, a boolean
-`is_positive`, and a non-empty `label_reason` (up to 500 characters).
+This is only a payload-shape example, not a sufficient dataset. Include the
+source event and all labeled SSH samples from at least two completed attack
+runs and two completed benign runs. Give every sample from the same
+`attack_run_id` the same label. The rule's source run is always held in the
+training partition; its source event is never searched as test data.
 
-## What is calculated
+The split is stratified by attack run, not by individual event: approximately
+70% of runs are assigned to training and 30% to test, while retaining both
+classes in each partition and keeping the source run in training. Small or
+imbalanced datasets may require a different integer ratio; the actual run
+IDs and resulting fractions are recorded with the evaluation. The training
+partition is recorded for leakage control; it does not retrain the already
+generated AI rule.
 
-For each labeled sample, the evaluator applies the validated rule's SSH unit,
-host, phrase, and seven-day time-window conditions to its stored journal
-fields. It stores the resulting TP, FP, TN, and FN counts and calculates
-precision, recall, F1, accuracy, and false-positive rate. It also stores an
-always-negative baseline, which predicts every event as negative. Undefined
-precision or rates remain `null` in the detailed metrics rather than being
-presented as measured values.
+## Splunk searches and confusion counts
 
-The evaluator writes an `Evaluation` and a linked `BaselineComparison` in one
-database transaction. The dashboard reads the stored metrics, displays the
-confusion matrix and evaluation scope, and marks confidence and detection time
-as **Not measured** when no measurement exists.
+For each held-out attack run, the backend submits two bounded SPL searches:
 
-## Verified result and limitations
+1. A baseline count of all SSH journal events for the validated index and
+   host within that run's timestamp window.
+2. The AI rule's validated phrase search over the same exact window.
 
-On 2026-12-03, the endpoint evaluated candidate rule 2 against stored lab
-samples 5 and 6:
+The SPL time picker is bounded to the run, then `_time` is filtered against
+the exact UTC start/end timestamps. For a held-out attack run, rule hits and
+misses count as TP and FN. For a held-out benign run, they count as FP and
+TN. A held-out window with no indexed SSH events is rejected rather than
+reported as a successful evaluation.
 
-- Sample 5 is a non-test-only `ssh.service` journal entry containing `Invalid
-  user`; it was labeled positive for this specific log-pattern rule. This does
-  **not** mean authentication succeeded or the host was compromised.
-- Sample 6 is a non-test-only controlled safe-shell event from a session scope;
-  it was labeled negative for this SSH-specific rule.
-- The result was TP=1, FP=0, TN=1, FN=0; precision=1.0, recall=1.0, F1=1.0,
-  accuracy=1.0, and false-positive rate=0.0.
-- The always-negative baseline had TP=0, FP=0, TN=1, FN=1 and 0.0 recall.
-- Confidence and time-to-detect were not measured.
+The resulting `Evaluation.evaluation_details` stores:
 
-Sample 5 is the source event from which this candidate rule was generated, so
-this is an **in-sample smoke test**. The rule was not evaluated on an
-independent holdout set. The result is not representative performance,
-generalization, or proof of a production alert firing. More independently
-labeled events are required for those claims.
+- requested and actual train/test fractions, attack-run IDs, and sample IDs;
+- the source sample/run and confirmation that it was excluded from test;
+- every test window's UTC start/end, baseline query, executed rule query,
+  total event count, hit count, and miss count;
+- aggregate TP/FP/TN/FN counts, precision, recall, F1, accuracy, and FPR.
+
+The related always-negative `BaselineComparison` is stored in the same
+database transaction. Confidence and detection latency remain unmeasured.
+Automatic response remains disabled; evaluation results do not trigger it.
+
+## Verification status and limitations
+
+Mocked Splunk REST responses verify query creation/polling, held-out-window
+counts, persistence, split behavior, source-event exclusion, and API error
+handling. Live Splunk REST connectivity was also confirmed. Two read-only
+smoke searches ran saved rule 2 over non-source attack-run windows 5 and 10:
+each base search returned five SSH events and the rule search returned zero
+hits. These searches did not produce TP/FP/TN/FN measurements and were not a
+formal holdout evaluation.
+
+The additive `attack_runs.test_name` migration was applied to the configured
+database with approval; Alembic now reports revision `f4a12d9b7c63`. The
+migration only adds a nullable column and does not alter existing records.
+The database has only one eligible SSH attack sample, which is the rule's
+source event in run 6; runs 5 and 10 have scope-event samples rather than
+labeled SSH samples. There are not enough independent, labeled attack and
+benign SSH runs to execute the required run-grouped holdout.
+
+The user ran the updated Ansible playbook from Kali against the single host
+`192.168.56.30`. Earlier recaps included `ok=15 changed=6`,
+`ok=14 changed=2`, and `ok=13 changed=2` as the audit plugin configuration
+was corrected. The final rerun after fixing the forwarder reported
+`ok=16 changed=2 unreachable=0 failed=0 skipped=1`; it deployed the
+credential-independent forwarder and restarted the existing telemetry
+service. Auditd and `/sbin/audisp-syslog` were active, and the plugin emitted
+events with `SYSLOG_FACILITY=22`, matching the forwarder's filter.
+
+The first facility-22 marker, `INFRASECURE_AUDIT_PROBE_20261204T122621Z`,
+was not found in Splunk because the target still had the older SSH-only
+forwarder. After the final deployment, a Splunk search found two records for
+`INFRASECURE_AUDIT_PROBE_20261204T123955Z`, with source
+`systemd:journal:auditd`, host `fyp-linux-target`, and sourcetype `_json`.
+This verifies audit forwarding end to end; the two probe records are not
+scenario samples or evaluation outcomes.
+
+No workload collection, live scenario, new run/sample record, or formal
+evaluation was performed. No project database records were changed, and no
+restore or rebuild was performed. Automatic response remains disabled. The
+new evaluation workflow is still not live-verified as a complete holdout
+evaluation.
+A historical two-sample in-sample smoke evaluation is still present in the
+development database and was recorded before this change. Its rule source
+event was included in its evaluation, so it is not evidence for the
+holdout workflow. The new endpoint requires multiple completed, disjoint,
+run-timestamped attack and benign windows and will not reproduce that
+two-sample evaluation.

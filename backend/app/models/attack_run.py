@@ -27,6 +27,8 @@ class AttackRun(db.Model):
         default="pending"
     )
 
+    failure_reason = db.Column(db.Text, nullable=True)
+
     started_at = db.Column(
         db.DateTime(timezone=True),
         nullable=True

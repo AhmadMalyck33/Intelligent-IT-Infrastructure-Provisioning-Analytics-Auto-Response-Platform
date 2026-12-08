@@ -66,10 +66,18 @@ VirtualBox/Vagrant, Kali-hosted Ansible, host-based Splunk, and Ollama.
   Only T1059.004 had prior lab evidence, from before the latest scenario and
   telemetry changes; none of the current code has been re-run on the target.
   The separate failed-SSH scenario remains `UNMAPPED` and is not brute force.
-- A CPU LoRA adapter was trained for SmolLM2 135M on the sanitized 160-row
-  training split. Its 20-row holdout results are exploratory and include
-  false positives on all five benign examples. It is not integrated into the
-  existing Ollama `llama3.2:3b` workflow.
+- The final offline SmolLM2 135M CPU LoRA run selected epoch 7 on validation
+  detection macro-F1 and was independently reloaded for evaluation. On the
+  same 20-row holdout, the adapter produced 85% valid outputs and 65% exact
+  detection accuracy (invalid outputs count as wrong), with 86.7% positive
+  detection precision/recall and 20% category accuracy. It classified all
+  five benign rows as detected or invalid. A separate frozen SmolLM2
+  classification head reached 100% detection and 75% category accuracy on
+  that same small holdout; a Naive Bayes baseline reached 90% and 70%.
+  These are exploratory results on unverified labels, not evidence of
+  generalization or production readiness. All predictions require review;
+  neither model is integrated into the existing Ollama `llama3.2:3b` workflow.
+  See the [training results](training/README.md#benign-detection-and-category-follow-up).
 - The Splunk-backed evaluation workflow has mocked-response test coverage,
   but no live evaluation search was run for this revision. Confidence scoring
   and detection-latency measurement remain incomplete.

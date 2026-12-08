@@ -28,6 +28,11 @@ def test_provisioning_preflight_script_has_required_hard_stops() -> None:
     assert "$plannedCount" in text
     assert "Register-ManagedSystem" in text
     assert " list vms " in text
+    assert "list systemproperties" in text
+    assert "$virtualBoxMachineFolder" in text
+    assert "Test-Path -LiteralPath $expectedVmDirectory" in text
+    assert "$directoryConflicts" in text
+    assert "Existing VM data was left untouched" in text
     assert "ReserveFreeMemoryGb" in text
     assert "ReserveFreeDiskGb" in text
     assert "$BackendUrl/health" in text

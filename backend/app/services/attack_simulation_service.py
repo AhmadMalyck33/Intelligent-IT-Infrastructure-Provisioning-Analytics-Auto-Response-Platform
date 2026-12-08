@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from flask import current_app
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
 from app.models import AttackRun, LogSample, RecoveryLog
@@ -218,6 +219,17 @@ TECHNIQUE_SCENARIOS = {
     },
 }
 
+ATTACK_RUN_FAILURES = (
+    OSError,
+    subprocess.SubprocessError,
+    ValueError,
+    RuntimeError,
+    TypeError,
+    KeyError,
+    OverflowError,
+    SQLAlchemyError,
+)
+
 
 class AttackSimulationService:
     """Execute fixed, reversible scenarios on the allowlisted lab target."""
@@ -320,6 +332,7 @@ class AttackSimulationService:
             "total": 0,
         }
         simulation_error = None
+        failure_stage = "snapshot"
         try:
             snapshot_context = (
                 AttackRunSnapshotService.begin_for_attack(
@@ -328,6 +341,7 @@ class AttackSimulationService:
                     target,
                 )
             )
+            failure_stage = "scenario"
             (
                 events,
                 evidence_key,
@@ -406,10 +420,14 @@ class AttackSimulationService:
                 attack_run,
                 log_samples,
             )
-        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
+        except ATTACK_RUN_FAILURES as error:
             db.session.rollback()
             attack_run = db.session.get(AttackRun, attack_run.id)
             attack_run.execution_status = "failed"
+            attack_run.failure_reason = cls._failure_reason(
+                error,
+                failure_stage,
+            )
             if attack_run.completed_at is None:
                 attack_run.completed_at = datetime.now(timezone.utc)
             db.session.commit()
@@ -422,16 +440,30 @@ class AttackSimulationService:
                     snapshot_context,
                     splunk_delivery,
                 )
-            except AttackSnapshotError as error:
+            except ATTACK_RUN_FAILURES as error:
                 attack_run = db.session.get(AttackRun, attack_run.id)
                 attack_run.execution_status = "failed"
+                recovery_failure_reason = cls._failure_reason(
+                    error,
+                    "recovery",
+                )
+                if attack_run.failure_reason:
+                    attack_run.failure_reason += (
+                        f";{recovery_failure_reason}"
+                    )
+                else:
+                    attack_run.failure_reason = recovery_failure_reason
                 if attack_run.completed_at is None:
                     attack_run.completed_at = datetime.now(timezone.utc)
                 db.session.commit()
                 raise AttackSimulationError(
                     "Simulation evidence was recorded, but automatic VM restoration failed.",
                     attack_run,
-                    recovery_id=error.recovery_id,
+                    recovery_id=getattr(
+                        error,
+                        "recovery_id",
+                        snapshot_context["recovery"].id,
+                    ),
                     recovery=snapshot_context["recovery"],
                 ) from error
 
@@ -461,6 +493,51 @@ class AttackSimulationService:
             "splunk_delivery": splunk_delivery,
             "recovery": recovery,
         }
+
+    @staticmethod
+    def _failure_reason(error, stage):
+        chain = []
+        cause = error
+        while cause is not None and cause not in chain:
+            chain.append(cause)
+            cause = cause.__cause__
+
+        messages = " ".join(
+            str(item).casefold()
+            for item in chain
+            if str(item)
+        )
+        if any(isinstance(item, SQLAlchemyError) for item in chain):
+            return "database_error"
+        if any(
+            "already running" in str(item).casefold()
+            or "still restoring" in str(item).casefold()
+            for item in chain
+        ):
+            return "recovery_lock"
+
+        if any(
+            isinstance(item, subprocess.TimeoutExpired)
+            for item in chain
+        ) or "timed out" in messages or "timeout" in messages:
+            return {
+                "snapshot": "snapshot_timeout",
+                "scenario": "ssh_timeout",
+                "recovery": "recovery_timeout",
+            }[stage]
+
+        if stage == "snapshot":
+            return "snapshot_error"
+        if stage == "recovery":
+            return "recovery_error"
+        if "evidence" in messages or isinstance(
+            error,
+            (ValueError, KeyError, TypeError),
+        ):
+            return "evidence_error"
+        if any(isinstance(item, OSError) for item in chain):
+            return "ssh_error"
+        return "scenario_error"
 
     @classmethod
     def _execute_scenario_and_collect(cls, target, scenario):

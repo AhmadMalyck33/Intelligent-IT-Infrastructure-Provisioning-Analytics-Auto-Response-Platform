@@ -99,17 +99,28 @@ def test_audit_records_kali_playbook_and_auditd_status_without_overclaiming() ->
     assert "initial Splunk searches returned zero" in normalized_audit
 
 
-def test_audit_reports_observed_local_lora_results_and_limits() -> None:
+def test_audit_reports_classifier_comparison_and_limits() -> None:
     audit = (
         ROOT / "documentation" / "consolidated-requirements-audit.md"
     ).read_text(encoding="utf-8")
 
     assert "HuggingFaceTB/SmolLM2-135M-Instruct" in audit
-    assert "75% detection accuracy" in audit
-    assert "30% category accuracy" in audit
-    assert "40% severity accuracy" in audit
-    assert "five false positives among five benign examples" in audit
-    assert "not integrated with Ollama or the backend" in audit
+    assert "100% detection and 75% category accuracy" in audit
+    assert "Both typed classifiers got all five benign rows right" in audit
+    assert "outputs remain review-only" in audit
+    assert "neither candidate is integrated into Ollama/backend" in audit
+
+
+def test_training_guide_reports_benign_followup_as_exploratory() -> None:
+    guide = (ROOT / "training" / "README.md").read_text(encoding="utf-8")
+    normalized_guide = " ".join(guide.split())
+
+    assert "40 benign training examples" in guide
+    assert "9,809 trainable parameters" in guide
+    assert "100% | 100% / 100%" in guide
+    assert "parser invalid-output rate is **not applicable**" in normalized_guide
+    assert "not evidence of reliable generalization" in guide
+    assert "not a new PEFT LoRA adapter" in guide
 
 
 def test_single_ssh_failure_is_not_mapped_to_brute_force() -> None:

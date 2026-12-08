@@ -32,6 +32,7 @@ def attack_run_to_dict(attack_run):
         "attack_name": attack_run.attack_name,
         "test_name": attack_run.test_name,
         "execution_status": attack_run.execution_status,
+        "failure_reason": attack_run.failure_reason,
         "started_at": (
             attack_run.started_at.isoformat()
             if attack_run.started_at else None
@@ -240,6 +241,7 @@ def run_controlled_simulation():
         return jsonify({
             "error": str(error),
             "attack_run": attack_run_to_dict(error.attack_run),
+            "failure_reason": error.attack_run.failure_reason,
             "recovery_id": error.recovery_id,
             "recovery": recovery_to_dict(error.recovery),
         }), 502

@@ -2,12 +2,14 @@ import json
 import re
 import shlex
 import subprocess
+from datetime import datetime, timezone
 
 import pytest
 
 from app.extensions import db
 from app.models import AttackRun, LogSample, RecoveryLog
 from app.services.attack_run_snapshot_service import AttackRunSnapshotService
+from app.services.attack_run_snapshot_service import AttackSnapshotError
 from app.services.attack_simulation_service import AttackSimulationService
 from app.services.splunk_hec_service import (
     SplunkHecError,
@@ -298,6 +300,7 @@ def test_safe_shell_simulation_fails_without_matching_journal_evidence(
     assert response.status_code == 502
     run = response.get_json()["attack_run"]
     assert run["execution_status"] == "failed"
+    assert run["failure_reason"] == "evidence_error"
     assert run["started_at"] is not None
     assert run["completed_at"] is not None
     assert response.get_json()["recovery"]["recovery_status"] == "completed"
@@ -401,6 +404,7 @@ def test_single_ssh_auth_failure_fails_without_target_auth_log_evidence(
     assert response.status_code == 502
     run = response.get_json()["attack_run"]
     assert run["execution_status"] == "failed"
+    assert run["failure_reason"] == "evidence_error"
     assert run["started_at"] is not None
     assert run["completed_at"] is not None
     assert LogSample.query.filter_by(attack_run_id=run["id"]).count() == 0
@@ -626,6 +630,12 @@ def test_technique_scenario_records_metadata_and_cleanup(
 
 def test_temporary_account_scenario_uses_supported_username_length():
     run_id = "a" * 32
+    historical_account = f"infra_sim_{run_id}"
+    legacy_useradd_error = (
+        f"useradd: invalid user name: '{historical_account}'"
+        if len(historical_account) > 32
+        else None
+    )
 
     script = AttackSimulationService._build_scenario_command(
         "temporary_local_account",
@@ -634,9 +644,102 @@ def test_temporary_account_scenario_uses_supported_username_length():
         "test marker",
     )
 
+    assert len(historical_account) == 42
+    assert "useradd: invalid user name" in legacy_useradd_error
     assert "account_id=" + ("a" * 22) in script
     assert 'account="infra_sim_$account_id"' in script
     assert len("infra_sim_" + ("a" * 22)) == 32
+
+
+def test_failure_reason_classifies_snapshot_timeout_and_lock():
+    timeout = RuntimeError("snapshot operation failed")
+    timeout.__cause__ = subprocess.TimeoutExpired("VBoxManage", 1)
+
+    assert AttackSimulationService._failure_reason(
+        timeout,
+        "snapshot",
+    ) == "snapshot_timeout"
+    assert AttackSimulationService._failure_reason(
+        timeout,
+        "scenario",
+    ) == "ssh_timeout"
+    assert AttackSimulationService._failure_reason(
+        AttackSnapshotError(
+            "A snapshot or recovery operation is already running for this VM."
+        ),
+        "snapshot",
+    ) == "recovery_lock"
+
+
+def test_recovery_lock_failure_reason_is_persisted(
+    app,
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    system_id = create_lab_target(client)
+    install_vagrant_mock(monkeypatch, app, tmp_path)
+
+    def reject_lock(system, attack_run, target):
+        raise AttackSnapshotError(
+            "A snapshot or recovery operation is already running for this VM."
+        )
+
+    monkeypatch.setattr(
+        AttackRunSnapshotService,
+        "begin_for_attack",
+        staticmethod(reject_lock),
+    )
+    response = client.post("/api/attack-runs/simulate", json={
+        "system_id": system_id,
+        "scenario": "safe_shell_telemetry",
+    })
+
+    assert response.status_code == 502
+    run = response.get_json()["attack_run"]
+    assert run["execution_status"] == "failed"
+    assert run["failure_reason"] == "recovery_lock"
+    assert db.session.get(AttackRun, run["id"]).failure_reason == (
+        "recovery_lock"
+    )
+    assert client.get(
+        f"/api/attack-runs/{run['id']}"
+    ).get_json()["attack_run"]["failure_reason"] == "recovery_lock"
+
+
+def test_restoration_failure_reason_is_persisted(
+    app,
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    system_id = create_lab_target(client)
+    install_vagrant_mock(monkeypatch, app, tmp_path)
+
+    def fail_restoration(context, splunk_delivery):
+        recovery = context["recovery"]
+        recovery.recovery_status = "failed"
+        recovery.completed_at = datetime.now(timezone.utc)
+        db.session.commit()
+        raise AttackSnapshotError("Automatic VM restoration failed.")
+
+    monkeypatch.setattr(
+        AttackRunSnapshotService,
+        "restore_after_attack",
+        staticmethod(fail_restoration),
+    )
+    response = client.post("/api/attack-runs/simulate", json={
+        "system_id": system_id,
+        "scenario": "safe_shell_telemetry",
+    })
+
+    assert response.status_code == 502
+    run = response.get_json()["attack_run"]
+    assert run["execution_status"] == "failed"
+    assert run["failure_reason"] == "recovery_error"
+    assert db.session.get(AttackRun, run["id"]).failure_reason == (
+        "recovery_error"
+    )
 
 
 def test_vagrant_failure_includes_bounded_command_output(

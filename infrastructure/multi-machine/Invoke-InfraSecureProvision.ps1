@@ -28,6 +28,8 @@ $failures = [System.Collections.Generic.List[string]]::new()
 $pendingLogFailures = [System.Collections.Generic.List[string]]::new()
 $maximumTargets = 69
 $memoryPerVmMb = $MemoryPerVmGb * 1024
+$virtualBoxMachineFolder = $null
+$directoryConflicts = @()
 
 function Get-RequestErrorMessage {
     param([System.Management.Automation.ErrorRecord]$ErrorRecord)
@@ -335,6 +337,23 @@ if ($vboxCommand) {
         Record-Check "VirtualBox executable" ($version.Length -gt 0) `
             ($(if ($version) { "VirtualBox $version" } else { "VBoxManage returned no version" }))
 
+        $systemProperties = (
+            & $vboxCommand.Source list systemproperties 2>&1 | Out-String
+        )
+        if (
+            $systemProperties -match
+                "(?m)^\s*Default machine folder:\s*(.+?)\s*$"
+        ) {
+            $virtualBoxMachineFolder = $Matches[1].Trim()
+        }
+        Record-Check "VirtualBox machine folder" `
+            (-not [string]::IsNullOrWhiteSpace($virtualBoxMachineFolder)) `
+            ($(if ($virtualBoxMachineFolder) {
+                "VirtualBox stores VM data under $virtualBoxMachineFolder"
+            } else {
+                "Could not determine VirtualBox's default machine folder"
+            }))
+
         $hostOnly = (& $vboxCommand.Source list hostonlyifs 2>&1 | Out-String)
         $hostOnlyReady = $hostOnly -match "(?:IP address|IPAddress):\s*192\.168\.56\."
         Record-Check "Host-only network" $hostOnlyReady `
@@ -422,10 +441,35 @@ for ($number = 2; $number -le 70 -and $candidateNames.Count -lt $plannedCount; $
             $_.configuration_state.vagrant_machine -ne $name
         }
     ).Count -gt 0
-    if ($vboxMachines -notcontains $name -and -not $systemAtAddress) {
+    $vmDirectoryExists = $false
+    if (-not [string]::IsNullOrWhiteSpace($virtualBoxMachineFolder)) {
+        $expectedVmDirectory = Join-Path `
+            $virtualBoxMachineFolder "InfraSecure-$name"
+        $vmDirectoryExists = Test-Path -LiteralPath $expectedVmDirectory
+    }
+    if (
+        $vboxMachines -notcontains $name -and
+        -not $systemAtAddress -and
+        $vmDirectoryExists
+    ) {
+        $directoryConflicts += $name
+        continue
+    }
+    if (
+        $vboxMachines -notcontains $name -and
+        -not $systemAtAddress
+    ) {
         $candidateNames += $name
         $candidateNumbers += $number
     }
+}
+
+if ($directoryConflicts.Count -gt 0) {
+    Write-Warning (
+        "Skipping unregistered target slot(s) with existing VirtualBox " +
+        "data directories: $($directoryConflicts -join ', '). " +
+        "Existing VM data was left untouched."
+    )
 }
 
 if ($candidateNames.Count -lt $plannedCount) {

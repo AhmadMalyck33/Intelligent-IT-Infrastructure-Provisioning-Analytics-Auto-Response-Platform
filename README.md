@@ -54,9 +54,12 @@ VirtualBox/Vagrant, Kali-hosted Ansible, host-based Splunk, and Ollama.
   Kali controller. A capacity-aware PowerShell provisioner preflights
   VirtualBox, host-only networking, disk, RAM, Vagrant configuration, and
   available lab addresses, then can create only the resource-safe subset of
-  requested VMs. Created VMs are registered in the dashboard and can be
-  destroyed individually with exact confirmation. Ansible configuration of
-  those newly provisioned guests is not yet part of this script.
+  requested VMs. It can be started directly from PowerShell or from the
+  Infrastructure dashboard, which opens the same provisioner in a Windows
+  PowerShell window. Verified VMs are registered in the dashboard and
+  dashboard-managed VMs can be destroyed individually with exact confirmation.
+  Ansible configuration of those newly provisioned guests is not yet part of
+  this script.
 
 ## Current limitations
 
@@ -245,9 +248,36 @@ $env:PYTHONPATH = "$PWD\backend"
 & .\backend\.venv\Scripts\python.exe -m pytest .\tests -q
 ```
 
+## CI checks and manual lab verification
+
+GitHub Actions runs on a pinned Ubuntu 24.04 runner and Python 3.12.10. The
+unit job uses the SQLite test fixture and mocked service calls; it compiles
+Python sources, checks frontend JavaScript, parses workflow and Ansible YAML,
+checks both Vagrantfiles with Ruby's syntax parser, runs Pyflakes and Bandit,
+audits installed Python dependencies, and runs tests with a 75% minimum
+coverage threshold. JUnit, coverage, dependency-install, and dependency-audit
+reports are uploaded as artifacts. Backend and CI dependencies are
+version-pinned; CI pins Python, pip, Node.js, the PostgreSQL service, and
+action releases, then records the resolved install report and package freeze.
+
+A separate PostgreSQL 16.6 job applies all migrations, checks model/migration
+consistency, and verifies that the migration graph has one head using
+disposable CI-only credentials. That job runs tests marked `integration` and
+`postgres`; the SQLite unit-test job excludes all integration tests. Tests
+marked `splunk` or `lab` are not run against live services in CI and require
+manual verification in the authorized lab.
+
+CI does not install or start Vagrant, VirtualBox, Splunk, Ollama, or lab VMs.
+Test fixtures disable automatic response by default and block Vagrant and
+VirtualBox subprocess commands. Live Splunk/Ollama integrations, VM
+provisioning and recovery, Ansible changes, and end-to-end response behavior
+still require explicit manual verification in the authorized lab. CI uses no
+real credentials.
+
 ## Documentation
 
 - [Consolidated requirements audit](documentation/consolidated-requirements-audit.md)
+- [API security review](documentation/security-review.md)
 - [Database setup and migrations](documentation/database-setup.md)
 - [Controlled attack simulations](documentation/controlled-attack-simulations.md)
 - [AI detection](documentation/ai-detection.md)

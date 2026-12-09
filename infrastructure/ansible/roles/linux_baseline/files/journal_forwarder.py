@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import re
 import ssl
 import subprocess
 import sys
@@ -18,6 +19,44 @@ CURSOR_FILE = os.getenv(
     "INFRASECURE_CURSOR_FILE",
     "/var/lib/infrasecure-telemetry/journal.cursor",
 )
+AUDIT_EVENT_ID_PATTERN = re.compile(
+    r"\bmsg=audit\((?P<timestamp>\d+(?:\.\d+)?):(?P<serial>\d+)\)"
+)
+AUDIT_TYPE_PATTERN = re.compile(r"\btype=(?P<type>[A-Z_]+)\b")
+AUDIT_FIELD_PATTERN = re.compile(
+    r'\b(?P<name>pid|ppid|comm|exe|key)=(?:"(?P<quoted>[^"]*)"|(?P<plain>\S+))'
+)
+
+
+def parse_audit_metadata(message):
+    if not isinstance(message, str):
+        return {}
+    event_id = AUDIT_EVENT_ID_PATTERN.search(message)
+    event_type = AUDIT_TYPE_PATTERN.search(message)
+    fields = {
+        match.group("name"): (
+            match.group("quoted")
+            if match.group("quoted") is not None
+            else match.group("plain")
+        )
+        for match in AUDIT_FIELD_PATTERN.finditer(message)
+    }
+    metadata = {}
+    if event_id:
+        metadata["audit_event_id"] = event_id.group("serial")
+        metadata["audit_timestamp"] = event_id.group("timestamp")
+    if event_type:
+        metadata["audit_type"] = event_type.group("type")
+    process = {
+        name: fields[name]
+        for name in ("pid", "ppid", "comm", "exe")
+        if name in fields
+    }
+    if process:
+        metadata["audit_process"] = process
+    if "key" in fields:
+        metadata["audit_key"] = fields["key"]
+    return metadata
 
 
 def build_hec_payload(journal_entry, index):
@@ -52,6 +91,8 @@ def build_hec_payload(journal_entry, index):
         "priority": journal_entry.get("PRIORITY"),
         "pid": journal_entry.get("_PID"),
     }
+    if is_audit_event:
+        event.update(parse_audit_metadata(message))
 
     return {
         "time": event_time,

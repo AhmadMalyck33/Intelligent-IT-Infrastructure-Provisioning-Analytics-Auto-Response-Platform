@@ -65,6 +65,7 @@ class AttackRunSnapshotService:
             started_at=datetime.now(timezone.utc),
             recovery_details={
                 "test_only": True,
+                "execution_id": attack_run.execution_id,
                 "vm_name": target.virtualbox_name,
                 "vagrant_machine": target.machine_name,
                 "original_vm_state": vm_state,
@@ -271,11 +272,16 @@ class AttackRunSnapshotService:
     @classmethod
     def restore_after_attack(cls, context, splunk_delivery):
         recovery = context["recovery"]
+        evidence_verified = not (
+            isinstance(splunk_delivery, dict)
+            and splunk_delivery.get("evidence_verified") is False
+        )
         acknowledged = (
             isinstance(splunk_delivery, dict)
             and splunk_delivery.get("status") == "acknowledged"
             and splunk_delivery.get("acknowledged")
             == splunk_delivery.get("total")
+            and evidence_verified
         )
         try:
             cls._restore_snapshot(context, verify_marker=True)
@@ -306,6 +312,16 @@ class AttackRunSnapshotService:
                     splunk_delivery.get("status", "not_attempted")
                     if isinstance(splunk_delivery, dict)
                     else "not_attempted"
+                ),
+                "evidence_verified": evidence_verified,
+                "snapshot_retained_reason": (
+                    "evidence_not_verified"
+                    if not evidence_verified
+                    else "splunk_delivery_not_acknowledged"
+                    if not acknowledged
+                    else "snapshot_cleanup_failed"
+                    if snapshot_cleanup_error
+                    else None
                 ),
                 "snapshot_cleanup_error": snapshot_cleanup_error,
             }

@@ -1,4 +1,6 @@
 
+import subprocess
+
 import pytest
 from flask.testing import FlaskClient
 
@@ -17,6 +19,41 @@ class AuthenticatedTestClient(FlaskClient):
         return super().open(*args, **kwargs)
 
 
+@pytest.fixture(autouse=True)
+def prevent_live_lab_commands(monkeypatch):
+    original_run = subprocess.run
+    blocked_executables = {
+        "vagrant",
+        "vagrant.exe",
+        "vboxmanage",
+        "vboxmanage.exe",
+    }
+
+    def guarded_run(command, *args, **kwargs):
+        command_parts = (
+            command
+            if isinstance(command, (list, tuple))
+            else str(command).replace("\\", "/").split()
+        )
+        executable_names = set()
+        for part in command_parts:
+            executable_name = (
+                str(part)
+                .strip("\"'")
+                .replace("\\", "/")
+                .rsplit("/", 1)[-1]
+                .lower()
+            )
+            executable_names.add(executable_name)
+        if executable_names & blocked_executables:
+            raise RuntimeError(
+                "Live Vagrant and VirtualBox commands are disabled during tests."
+            )
+        return original_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", guarded_run)
+
+
 @pytest.fixture()
 def app():
     test_app = create_app({
@@ -25,8 +62,10 @@ def app():
         "SQLALCHEMY_TRACK_MODIFICATIONS": False,
         "SECRET_KEY": "test-secret-key",
         "INFRASECURE_API_KEY": "test-api-key",
+        "SPLUNK_WEBHOOK_TOKEN": "test-splunk-webhook-token-value-32",
         "AI_CLASSIFIER_ENABLED": False,
         "AI_CLASSIFIER_ADAPTER_DIR": "",
+        "AUTO_RESPONSE_EXECUTION_ENABLED": False,
     })
     test_app.test_client_class = AuthenticatedTestClient
 

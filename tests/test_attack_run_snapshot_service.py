@@ -330,6 +330,50 @@ def test_restore_retains_snapshot_when_hec_does_not_acknowledge(
         assert recovery.recovery_details["splunk_delivery_status"] == "failed"
 
 
+def test_restore_retains_snapshot_when_delivery_ack_lacks_action_evidence(
+    app,
+    monkeypatch,
+):
+    operations = []
+    with app.app_context():
+        context = create_recovery_context()
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_restore_snapshot",
+            staticmethod(
+                lambda context, verify_marker: operations.append("restore")
+            ),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_restore_power_state",
+            staticmethod(lambda context: operations.append("power_state")),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_run_vbox",
+            staticmethod(lambda *args: operations.append("delete_snapshot")),
+        )
+
+        recovery = AttackRunSnapshotService.restore_after_attack(
+            context,
+            {
+                "status": "acknowledged",
+                "acknowledged": 1,
+                "total": 1,
+                "evidence_verified": False,
+            },
+        )
+
+        assert operations == ["restore", "power_state"]
+        assert recovery.recovery_status == "completed"
+        assert recovery.recovery_details["snapshot_retained"] is True
+        assert recovery.recovery_details["evidence_verified"] is False
+        assert recovery.recovery_details["snapshot_retained_reason"] == (
+            "evidence_not_verified"
+        )
+
+
 def test_acknowledged_hec_deletes_snapshot_only_after_power_state_restore(
     app,
     monkeypatch,

@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from flask import current_app
@@ -227,6 +227,26 @@ ATTACK_RUN_FAILURES = (
     SQLAlchemyError,
 )
 
+SCENARIO_AUDIT_COMMANDS = {
+    "account_discovery": ("getent", "passwd", "root"),
+    "system_information_discovery": ("uname", "--all"),
+    "network_configuration_discovery": (
+        "ip",
+        "--brief",
+        "address",
+        "show",
+    ),
+    "process_discovery": ("ps", "-eo", "comm="),
+    "sudo_timestamp_lifecycle": ("sudo", "-n", "-v"),
+}
+SCENARIO_AUDIT_PATHS = {
+    "cron_comment_file": "/etc/cron.d/infrasecure-sim-{execution_id}",
+    "log_removal_canary": "/var/log/infrasecure-sim-{execution_id}/canary.log",
+    "authorized_keys_sidecar": (
+        "/home/vagrant/.ssh/authorized_keys.infrasecure-{execution_id}"
+    ),
+}
+
 
 class AttackSimulationService:
     """Execute fixed, reversible scenarios on the allowlisted lab target."""
@@ -264,11 +284,13 @@ class AttackSimulationService:
             description=definition["description"],
             event_type="controlled_simulation",
             log_level="INFO",
-            execute_and_collect=lambda target: cls._execute_scenario_and_collect(
-                target,
-                scenario,
+            execute_and_collect=lambda target, execution_id: (
+                cls._execute_scenario_and_collect(
+                    target,
+                    scenario,
+                    execution_id,
+                )
             ),
-            event_matches=cls._matches_shell_marker,
         )
 
     @classmethod
@@ -284,11 +306,13 @@ class AttackSimulationService:
             event_type="authentication_failure",
             log_level="WARNING",
             execute_and_collect=(
-                lambda target: cls._execute_ssh_auth_failure_and_collect(
-                    target
+                lambda target, execution_id: (
+                    cls._execute_ssh_auth_failure_and_collect(
+                        target,
+                        execution_id,
+                    )
                 )
             ),
-            event_matches=cls._matches_ssh_auth_failure,
         )
 
     @classmethod
@@ -304,7 +328,6 @@ class AttackSimulationService:
         event_type,
         log_level,
         execute_and_collect,
-        event_matches,
     ):
         target = resolve_simulation_target(system)
 
@@ -316,6 +339,12 @@ class AttackSimulationService:
             attack_name=attack_name,
             test_name=test_name,
             execution_status="running",
+            execution_id=uuid.uuid4().hex,
+            evidence_status="pending",
+            evidence_details={
+                "verification_status": "pending",
+                "missing_evidence_reasons": [],
+            },
             started_at=started_at,
             description=description,
         )
@@ -330,6 +359,13 @@ class AttackSimulationService:
         }
         simulation_error = None
         failure_stage = "snapshot"
+        log_samples = []
+        evidence_details = {
+            "execution_id": attack_run.execution_id,
+            "scenario": scenario,
+            "verification_status": "execution_unverified",
+            "missing_evidence_reasons": ["scenario_execution_not_verified"],
+        }
         try:
             snapshot_context = (
                 AttackRunSnapshotService.begin_for_attack(
@@ -339,76 +375,48 @@ class AttackSimulationService:
                 )
             )
             failure_stage = "scenario"
-            (
-                events,
-                evidence_key,
-                scenario_started_at,
-                scenario_completed_at,
-            ) = execute_and_collect(target)
+            collection = execute_and_collect(
+                target,
+                attack_run.execution_id,
+            )
+            if collection["execution"].get("status") != "verified":
+                raise RuntimeError(
+                    "The target did not independently verify scenario execution."
+                )
+            scenario_started_at = collection["started_at"]
+            scenario_completed_at = collection["completed_at"]
             if scenario_started_at is not None:
                 attack_run.started_at = scenario_started_at
             if scenario_completed_at is not None:
                 attack_run.completed_at = scenario_completed_at
-            db.session.commit()
-
-            matching_events = [
-                event for event in events
-                if event_matches(event, evidence_key)
-            ]
-
-            if not matching_events:
-                raise RuntimeError(
-                    "The target journal did not contain matching "
-                    "simulation evidence."
-                )
-
-            log_samples = []
-            for event in matching_events:
-                timestamp_value = event.get("__REALTIME_TIMESTAMP")
-                if not isinstance(timestamp_value, str):
-                    raise ValueError(
-                        "The journal event has no valid event timestamp."
-                    )
-
-                timestamp = datetime.fromtimestamp(
-                    int(timestamp_value) / 1_000_000,
-                    tz=timezone.utc,
-                )
-                host = str(event.get("_HOSTNAME") or system.hostname or "ubuntu")
-                event_identity = json.dumps(
-                    {
-                        "system_id": system.id,
-                        "simulation_type": scenario,
-                        "journal_event": event,
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                )
-                parsed_data = {
-                    "simulation_type": scenario,
-                    "technique_id": technique_id,
-                    "system_id": system.id,
-                    "event_origin": "controlled_lab_simulation",
-                    "journal_event": event,
-                    "_splunk_event_id": hashlib.sha256(
-                        event_identity.encode("utf-8")
-                    ).hexdigest(),
-                }
-                log_samples.append(LogSample(
-                    attack_run_id=attack_run.id,
-                    source=f"journald:{host}"[:100],
-                    event_type=event_type,
-                    log_level=log_level,
-                    raw_log=json.dumps(event, sort_keys=True),
-                    parsed_data=parsed_data,
-                    timestamp=timestamp,
-                ))
-
-            db.session.add_all(log_samples)
-            attack_run.source_ip = cls._source_ip_from_event(
-                matching_events[0]
+            evidence_details, evidence_records = cls._assess_evidence(
+                scenario=scenario,
+                execution_id=attack_run.execution_id,
+                expected_host=target.hostname,
+                started_at=scenario_started_at,
+                completed_at=scenario_completed_at,
+                collection=collection,
             )
+            log_samples = cls._build_evidence_log_samples(
+                system=system,
+                attack_run=attack_run,
+                technique_id=technique_id,
+                scenario=scenario,
+                default_event_type=event_type,
+                default_log_level=log_level,
+                evidence_records=evidence_records,
+            )
+            db.session.add_all(log_samples)
+            ssh_events = evidence_records["journal_action_events"]
+            if ssh_events:
+                attack_run.source_ip = cls._source_ip_from_event(
+                    ssh_events[0]
+                )
             attack_run.execution_status = "completed"
+            attack_run.evidence_status = evidence_details[
+                "verification_status"
+            ]
+            attack_run.evidence_details = evidence_details
             if attack_run.completed_at is None:
                 attack_run.completed_at = datetime.now(timezone.utc)
             db.session.commit()
@@ -417,10 +425,26 @@ class AttackSimulationService:
                 attack_run,
                 log_samples,
             )
+            evidence_details["splunk_delivery"] = {
+                **splunk_delivery,
+                "provenance": "Splunk HEC acknowledgement response",
+            }
+            attack_run.evidence_details = evidence_details
+            db.session.commit()
         except ATTACK_RUN_FAILURES as error:
             db.session.rollback()
             attack_run = db.session.get(AttackRun, attack_run.id)
             attack_run.execution_status = "failed"
+            attack_run.evidence_status = "execution_unverified"
+            evidence_details["verification_status"] = "execution_unverified"
+            evidence_details["execution"] = {
+                "status": "not_verified",
+                "provenance": "target command did not return verified execution",
+            }
+            evidence_details["missing_evidence_reasons"] = [
+                "scenario_execution_not_verified",
+            ]
+            attack_run.evidence_details = evidence_details
             attack_run.failure_reason = cls._failure_reason(
                 error,
                 failure_stage,
@@ -433,13 +457,43 @@ class AttackSimulationService:
         recovery = None
         if snapshot_context is not None:
             try:
+                delivery_for_restoration = {
+                    **splunk_delivery,
+                    "evidence_verified": (
+                        evidence_details.get("verification_status")
+                        == "verified"
+                    ),
+                }
                 recovery = AttackRunSnapshotService.restore_after_attack(
                     snapshot_context,
-                    splunk_delivery,
+                    delivery_for_restoration,
                 )
+                evidence_details["restoration"] = {
+                    "status": recovery.recovery_status,
+                    "post_restore_verified": (
+                        (recovery.recovery_details or {}).get(
+                            "post_restore_verified",
+                            False,
+                        )
+                    ),
+                    "recovery_id": recovery.id,
+                }
+                attack_run.evidence_details = evidence_details
+                db.session.commit()
             except ATTACK_RUN_FAILURES as error:
                 db.session.rollback()
                 attack_run = db.session.get(AttackRun, attack_run.id)
+                evidence_details["restoration"] = {
+                    "status": "failed",
+                    "post_restore_verified": False,
+                    "recovery_id": getattr(
+                        error,
+                        "recovery_id",
+                        snapshot_context["recovery"].id,
+                    ),
+                    "missing_evidence_reason": "snapshot_restoration_failed",
+                }
+                attack_run.evidence_details = evidence_details
                 attack_run.execution_status = "failed"
                 recovery_failure_reason = cls._failure_reason(
                     error,
@@ -489,6 +543,7 @@ class AttackSimulationService:
             "attack_run": attack_run,
             "log_samples": log_samples,
             "splunk_delivery": splunk_delivery,
+            "evidence_details": attack_run.evidence_details,
             "recovery": recovery,
         }
 
@@ -537,8 +592,494 @@ class AttackSimulationService:
             return "ssh_error"
         return "scenario_error"
 
+    @staticmethod
+    def _event_timestamp(event):
+        value = event.get("__REALTIME_TIMESTAMP")
+        if not isinstance(value, str) or not value.isdigit():
+            return None
+        try:
+            seconds, microseconds = divmod(int(value), 1_000_000)
+            return datetime.fromtimestamp(
+                seconds,
+                tz=timezone.utc,
+            ) + timedelta(microseconds=microseconds)
+        except (OverflowError, OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _deduplicate_events(events):
+        unique = []
+        seen = set()
+        for event in events:
+            cursor = event.get("__CURSOR")
+            identity = (
+                f"cursor:{cursor}"
+                if isinstance(cursor, str) and cursor
+                else json.dumps(event, sort_keys=True, default=str)
+            )
+            if identity not in seen:
+                seen.add(identity)
+                unique.append(event)
+        return unique
+
+    @staticmethod
+    def _audit_event_id(event):
+        stored_id = event.get("audit_event_id")
+        if isinstance(stored_id, (str, int)) and str(stored_id):
+            return str(stored_id)
+        message = event.get("MESSAGE", "")
+        match = re.search(
+            r"\bmsg=audit\([0-9.]+:(\d+)\)",
+            message if isinstance(message, str) else "",
+        )
+        return match.group(1) if match else None
+
+    @staticmethod
+    def _audit_event_type(event):
+        stored_type = event.get("audit_type")
+        if isinstance(stored_type, str) and stored_type:
+            return stored_type
+        message = event.get("MESSAGE", "")
+        match = re.search(
+            r"\btype=([A-Z_]+)\b",
+            message if isinstance(message, str) else "",
+        )
+        return match.group(1) if match else None
+
+    @staticmethod
+    def _audit_process_metadata(events):
+        process = {}
+        for event in events:
+            for source, target in (
+                ("_PID", "pid"),
+                ("pid", "pid"),
+                ("ppid", "ppid"),
+                ("_COMM", "comm"),
+                ("comm", "comm"),
+                ("_EXE", "exe"),
+                ("exe", "exe"),
+            ):
+                value = event.get(source)
+                if value is not None:
+                    process[target] = str(value)
+            message = event.get("MESSAGE", "")
+            if isinstance(message, str):
+                for name in ("pid", "ppid", "comm", "exe"):
+                    match = re.search(
+                        rf'\b{name}=(?:"([^"]*)"|(\S+))',
+                        message,
+                    )
+                    if match:
+                        process[name] = match.group(1) or match.group(2)
+        return process
+
     @classmethod
-    def _execute_scenario_and_collect(cls, target, scenario):
+    def _group_audit_events(cls, events):
+        groups = {}
+        for event in events:
+            audit_event_id = cls._audit_event_id(event)
+            fallback = json.dumps(event, sort_keys=True, default=str)
+            key = (
+                f"audit:{audit_event_id}"
+                if audit_event_id is not None
+                else f"record:{fallback}"
+            )
+            group = groups.setdefault(
+                key,
+                {
+                    "audit_event_id": audit_event_id,
+                    "events": [],
+                    "messages": [],
+                },
+            )
+            if event not in group["events"]:
+                group["events"].append(event)
+                message = event.get("MESSAGE")
+                if isinstance(message, str):
+                    group["messages"].append(message)
+        for group in groups.values():
+            group["process_metadata"] = cls._audit_process_metadata(
+                group["events"]
+            )
+        return list(groups.values())
+
+    @staticmethod
+    def _audit_execve_matches(messages, arguments):
+        for message in messages:
+            if "type=EXECVE" not in message:
+                continue
+            if all(
+                re.search(
+                    rf'\ba{index}=(?:"{re.escape(argument)}"|'
+                    rf'{re.escape(argument)})(?:\s|$)',
+                    message,
+                )
+                for index, argument in enumerate(arguments)
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _audit_group_matches(cls, scenario, execution_id, group):
+        messages = group["messages"]
+        if scenario in SCENARIO_AUDIT_PATHS:
+            expected_path = SCENARIO_AUDIT_PATHS[scenario].format(
+                execution_id=execution_id,
+            )
+            return any(
+                "type=PATH" in message and expected_path in message
+                for message in messages
+            )
+        if scenario == "temporary_local_account":
+            account_name = f"infra_sim_{execution_id[:22]}"
+            return cls._audit_execve_matches(
+                messages,
+                ("useradd", "--system", "--no-create-home"),
+            ) and any(
+                account_name in message
+                for message in messages
+            )
+        arguments = SCENARIO_AUDIT_COMMANDS.get(scenario)
+        return bool(
+            arguments
+            and cls._audit_execve_matches(messages, arguments)
+        )
+
+    @classmethod
+    def _assess_evidence(
+        cls,
+        *,
+        scenario,
+        execution_id,
+        expected_host,
+        started_at,
+        completed_at,
+        collection,
+    ):
+        collection_errors = collection.get("collection_errors", [])
+        journal_events = cls._deduplicate_events(
+            collection.get("journal_events", [])
+        )
+        audit_events = cls._deduplicate_events(
+            collection.get("audit_events", [])
+        )
+        rejected = {"host_mismatch": 0, "timestamp_outside_window": 0}
+
+        def in_window_for_host(event):
+            hostname = event.get("_HOSTNAME")
+            if hostname != expected_host:
+                rejected["host_mismatch"] += 1
+                return False
+            event_time = cls._event_timestamp(event)
+            if (
+                event_time is None
+                or event_time < started_at
+                or event_time > completed_at
+            ):
+                rejected["timestamp_outside_window"] += 1
+                return False
+            return True
+
+        journal_candidates = [
+            event for event in journal_events
+            if in_window_for_host(event)
+        ]
+        evidence_key = collection.get("evidence_key")
+        if scenario == cls.SSH_AUTH_SCENARIO:
+            journal_action_events = [
+                event for event in journal_candidates
+                if cls._matches_ssh_auth_failure(event, evidence_key)
+            ]
+            journal_marker_events = []
+        else:
+            journal_action_events = []
+            journal_marker_events = [
+                event for event in journal_candidates
+                if cls._matches_shell_marker(event, evidence_key)
+            ]
+
+        audit_candidates = [
+            event for event in audit_events
+            if str(event.get("SYSLOG_FACILITY", "")) == "22"
+            and in_window_for_host(event)
+        ]
+        audit_groups = cls._group_audit_events(audit_candidates)
+        matched_audit_groups = [
+            group for group in audit_groups
+            if cls._audit_group_matches(scenario, execution_id, group)
+        ]
+        for group in matched_audit_groups:
+            if any(execution_id in message for message in group["messages"]):
+                group["correlation_basis"] = (
+                    "execution_id_host_timestamp_audit_event_id"
+                )
+            elif group["audit_event_id"] is not None:
+                group["correlation_basis"] = (
+                    "host_timestamp_audit_event_id_process_metadata"
+                )
+            else:
+                group["correlation_basis"] = (
+                    "host_timestamp_process_metadata"
+                )
+        audit_required = (
+            scenario in SCENARIO_AUDIT_COMMANDS
+            or scenario in SCENARIO_AUDIT_PATHS
+            or scenario == "temporary_local_account"
+        )
+
+        if scenario == cls.SSH_AUTH_SCENARIO:
+            if journal_action_events:
+                verification_status = "verified"
+            elif journal_candidates:
+                verification_status = "partial"
+            else:
+                verification_status = "missing"
+        elif matched_audit_groups:
+            verification_status = "verified"
+        elif audit_groups:
+            verification_status = "partial"
+        elif journal_marker_events:
+            verification_status = "marker_only"
+        else:
+            verification_status = "missing"
+
+        missing_reasons = []
+        if scenario == cls.SSH_AUTH_SCENARIO and not journal_action_events:
+            missing_reasons.append("ssh_authentication_journal_evidence_missing")
+        elif audit_required and not matched_audit_groups:
+            if any(
+                error.get("source") == "auditd"
+                for error in collection_errors
+            ):
+                missing_reasons.append("auditd_collection_failed")
+            elif audit_groups:
+                missing_reasons.append(
+                    "scenario_specific_audit_signature_not_matched"
+                )
+            else:
+                missing_reasons.append(
+                    "scenario_specific_audit_evidence_missing"
+                )
+        elif not audit_required and scenario != cls.SSH_AUTH_SCENARIO:
+            if journal_marker_events:
+                missing_reasons.append(
+                    "generic_marker_is_not_independent_action_evidence"
+                )
+            else:
+                missing_reasons.append("journal_marker_evidence_missing")
+
+        if not journal_marker_events and scenario != cls.SSH_AUTH_SCENARIO:
+            if audit_required and matched_audit_groups:
+                missing_reasons.append("generic_journal_marker_missing")
+        for error in collection_errors:
+            if error["reason"] not in missing_reasons:
+                missing_reasons.append(error["reason"])
+        rejected_events = sum(rejected.values())
+        if rejected_events:
+            missing_reasons.append("unrelated_host_or_out_of_window_events_rejected")
+
+        journal_status = (
+            "action_verified"
+            if journal_action_events
+            else "marker_collected"
+            if journal_marker_events
+            else "missing"
+        )
+        if not audit_required:
+            audit_status = "not_required"
+        elif matched_audit_groups:
+            audit_status = "action_verified"
+        elif audit_groups:
+            audit_status = "partial"
+        elif any(error.get("source") == "auditd" for error in collection_errors):
+            audit_status = "collection_failed"
+        else:
+            audit_status = "missing"
+
+        journal_references = [
+            cls._event_reference(event)
+            for event in journal_action_events + journal_marker_events
+        ]
+        audit_references = [
+            group["audit_event_id"]
+            for group in matched_audit_groups
+            if group["audit_event_id"] is not None
+        ]
+        details = {
+            "execution_id": execution_id,
+            "scenario": scenario,
+            "verification_status": verification_status,
+            "execution": {
+                **collection["execution"],
+                "started_at": started_at.isoformat(),
+                "completed_at": completed_at.isoformat(),
+            },
+            "journal_evidence": {
+                "status": journal_status,
+                "provenance": (
+                    "Target journald queried by unique simulation identifier "
+                    "and constrained to the execution time window"
+                ),
+                "event_count": (
+                    len(journal_action_events) + len(journal_marker_events)
+                ),
+                "event_references": journal_references,
+            },
+            "auditd_evidence": {
+                "status": audit_status,
+                "provenance": (
+                    "Facility-22 audit journal records constrained by target "
+                    "host and inclusive execution timestamps"
+                ),
+                "candidate_event_count": len(audit_candidates),
+                "matched_event_groups": len(matched_audit_groups),
+                "audit_event_ids": audit_references,
+                "process_metadata": [
+                    group["process_metadata"]
+                    for group in matched_audit_groups
+                ],
+                "correlation_basis": [
+                    group["correlation_basis"]
+                    for group in matched_audit_groups
+                ],
+            },
+            "rejected_events": rejected,
+            "collection_errors": collection_errors,
+            "missing_evidence_reasons": missing_reasons,
+            "splunk_delivery": {
+                "status": "not_attempted",
+                "acknowledged": 0,
+                "total": 0,
+                "provenance": "Splunk HEC acknowledgement is tracked separately",
+            },
+        }
+        records = {
+            "journal_action_events": journal_action_events,
+            "journal_marker_events": journal_marker_events,
+            "audit_action_groups": matched_audit_groups,
+        }
+        return details, records
+
+    @staticmethod
+    def _event_reference(event):
+        cursor = event.get("__CURSOR")
+        if isinstance(cursor, str) and cursor:
+            return cursor
+        message = event.get("MESSAGE")
+        return hashlib.sha256(
+            str(message or json.dumps(event, sort_keys=True)).encode("utf-8")
+        ).hexdigest()
+
+    @classmethod
+    def _build_evidence_log_samples(
+        cls,
+        *,
+        system,
+        attack_run,
+        technique_id,
+        scenario,
+        default_event_type,
+        default_log_level,
+        evidence_records,
+    ):
+        records = [
+            (event, "journal", "action_specific")
+            for event in evidence_records["journal_action_events"]
+        ]
+        records.extend(
+            (event, "journal", "generic_marker", "execution_id_host_timestamp")
+            for event in evidence_records["journal_marker_events"]
+        )
+        for group in evidence_records["audit_action_groups"]:
+            records.extend(
+                (
+                    event,
+                    "auditd",
+                    "action_specific",
+                    group["correlation_basis"],
+                )
+                for event in group["events"]
+            )
+
+        samples = []
+        seen = set()
+        for record in records:
+            event, evidence_source, verification = record[:3]
+            correlation_basis = (
+                record[3]
+                if len(record) > 3
+                else "execution_id_host_timestamp_event_reference"
+            )
+            reference = cls._event_reference(event)
+            unique_key = (evidence_source, reference)
+            if unique_key in seen:
+                continue
+            seen.add(unique_key)
+            timestamp = cls._event_timestamp(event)
+            if timestamp is None:
+                continue
+            host = str(
+                event.get("_HOSTNAME")
+                or system.hostname
+                or system.name
+            )
+            audit_metadata = {
+                "audit_event_id": cls._audit_event_id(event),
+                "audit_type": cls._audit_event_type(event),
+                "process_metadata": cls._audit_process_metadata([event]),
+                "correlation_basis": correlation_basis,
+            }
+            parsed_data = {
+                "simulation_type": scenario,
+                "technique_id": technique_id,
+                "system_id": system.id,
+                "execution_id": attack_run.execution_id,
+                "event_origin": (
+                    "controlled_lab_auditd"
+                    if evidence_source == "auditd"
+                    else "controlled_lab_simulation"
+                ),
+                "evidence_source": evidence_source,
+                "evidence_verification": verification,
+                "journal_event": event,
+                **(
+                    {"audit_metadata": audit_metadata}
+                    if evidence_source == "auditd"
+                    else {}
+                ),
+            }
+            event_identity = json.dumps(
+                {
+                    "execution_id": attack_run.execution_id,
+                    "evidence_source": evidence_source,
+                    "event": event,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            parsed_data["_splunk_event_id"] = hashlib.sha256(
+                event_identity.encode("utf-8")
+            ).hexdigest()
+            samples.append(LogSample(
+                attack_run_id=attack_run.id,
+                source=f"journald:{host}"[:100],
+                event_type=(
+                    f"{default_event_type}_{evidence_source}"[:100]
+                ),
+                log_level=default_log_level,
+                raw_log=json.dumps(event, sort_keys=True),
+                parsed_data=parsed_data,
+                timestamp=timestamp,
+            ))
+        return samples
+
+    @classmethod
+    def _execute_scenario_and_collect(
+        cls,
+        target,
+        scenario,
+        execution_id,
+    ):
         executable = cls._vagrant_executable()
         if not executable:
             raise FileNotFoundError("Vagrant executable was not found.")
@@ -547,16 +1088,14 @@ class AttackSimulationService:
             "ATTACK_SIMULATION_TIMEOUT",
             20,
         )
-        run_id = uuid.uuid4().hex
-        run_tag = f"infrasecure-{scenario}-{run_id}"
+        run_tag = f"infrasecure-{scenario}-{execution_id}"
         marker = (
-            f"InfraSecure scenario={scenario} "
+            f"InfraSecure execution_id={execution_id} scenario={scenario} "
             f"test_name={TECHNIQUE_SCENARIOS[scenario]['test_name']} "
-            f"run_id={run_id}"
         )
         remote_command = cls._build_scenario_command(
             scenario,
-            run_id,
+            execution_id,
             run_tag,
             marker,
         )
@@ -570,24 +1109,90 @@ class AttackSimulationService:
             cls._parse_scenario_timestamps(output)
         )
 
-        journal_command = (
-            "sudo env SYSTEMD_COLORS=0 journalctl --identifier "
-            f"{shlex.quote(run_tag)} --since '5 minutes ago' "
-            "--no-pager --output=json"
-        )
-        events = cls._collect_journal_events(
-            executable,
-            target,
-            timeout,
-            journal_command,
-            cls._matches_shell_marker,
-            marker,
-        )
-        return (
-            events,
-            marker,
+        journal_events = []
+        audit_events = []
+        collection_errors = []
+        journal_command = cls._journal_marker_command(
+            run_tag,
             scenario_started_at,
             scenario_completed_at,
+        )
+        try:
+            journal_events = cls._collect_journal_events(
+                executable,
+                target,
+                timeout,
+                journal_command,
+                cls._matches_shell_marker,
+                marker,
+            )
+        except ATTACK_RUN_FAILURES as error:
+            collection_errors.append({
+                "source": "journal",
+                "reason": "journal_collection_failed",
+                "error_type": type(error).__name__,
+            })
+
+        if (
+            scenario in SCENARIO_AUDIT_COMMANDS
+            or scenario in SCENARIO_AUDIT_PATHS
+            or scenario == "temporary_local_account"
+        ):
+            audit_command = cls._audit_journal_command(
+                scenario_started_at,
+                scenario_completed_at,
+            )
+            try:
+                audit_events = cls._collect_journal_events(
+                    executable,
+                    target,
+                    timeout,
+                    audit_command,
+                    lambda event, key: True,
+                    None,
+                )
+            except ATTACK_RUN_FAILURES as error:
+                collection_errors.append({
+                    "source": "auditd",
+                    "reason": "auditd_collection_failed",
+                    "error_type": type(error).__name__,
+                })
+
+        return (
+            {
+                "execution": {
+                    "status": "verified",
+                    "provenance": (
+                        "Vagrant command exit status and target-reported "
+                        "start/end timestamps"
+                    ),
+                },
+                "started_at": scenario_started_at,
+                "completed_at": scenario_completed_at,
+                "evidence_key": marker,
+                "journal_events": journal_events,
+                "audit_events": audit_events,
+                "collection_errors": collection_errors,
+            }
+        )
+
+    @staticmethod
+    def _journal_marker_command(run_tag, started_at, completed_at):
+        return (
+            "sudo env SYSTEMD_COLORS=0 journalctl --identifier "
+            f"{shlex.quote(run_tag)} "
+            f"--since {shlex.quote(started_at.isoformat())} "
+            f"--until {shlex.quote(completed_at.isoformat())} "
+            "--no-pager --output=json"
+        )
+
+    @staticmethod
+    def _audit_journal_command(started_at, completed_at):
+        return (
+            "sudo env SYSTEMD_COLORS=0 journalctl SYSLOG_FACILITY=22 "
+            f"--since {shlex.quote(started_at.isoformat())} "
+            f"--until {shlex.quote(completed_at.isoformat())} "
+            "--no-pager --output=json"
         )
 
     @staticmethod
@@ -667,7 +1272,7 @@ class AttackSimulationService:
         return started_at, completed_at
 
     @classmethod
-    def _execute_ssh_auth_failure_and_collect(cls, target):
+    def _execute_ssh_auth_failure_and_collect(cls, target, execution_id):
         executable = cls._vagrant_executable()
         if not executable:
             raise FileNotFoundError("Vagrant executable was not found.")
@@ -676,7 +1281,7 @@ class AttackSimulationService:
             "ATTACK_SIMULATION_TIMEOUT",
             20,
         )
-        username = f"infra-{uuid.uuid4().hex[:12]}"
+        username = f"infra-{execution_id[:12]}"
         ssh_arguments = [
             "ssh",
             "-F",
@@ -712,9 +1317,13 @@ class AttackSimulationService:
             "set -eu",
             "sudo systemctl is-active --quiet ssh",
             f"username={shlex.quote(username)}",
+            'run_started_at=$(date -u +%Y-%m-%dT%H:%M:%S.%6NZ)',
+            'printf "INFRASECURE_RUN_START=%s\\n" "$run_started_at"',
             'if getent passwd "$username" >/dev/null 2>&1; then exit 73; fi',
             f"if {ssh_command}; then exit 74; fi",
             'printf "%s\\n" "$username"',
+            'run_completed_at=$(date -u +%Y-%m-%dT%H:%M:%S.%6NZ)',
+            'printf "INFRASECURE_RUN_END=%s\\n" "$run_completed_at"',
         ])
         output = cls._run_vagrant(
             executable,
@@ -727,22 +1336,50 @@ class AttackSimulationService:
             raise RuntimeError(
                 "The target did not confirm the expected SSH failure attempt."
             )
+        scenario_started_at, scenario_completed_at = (
+            cls._parse_scenario_timestamps(output)
+        )
 
         journal_command = (
             "sudo env SYSTEMD_COLORS=0 journalctl "
-            "--unit=ssh --since '5 minutes ago' "
+            "--unit=ssh "
+            f"--since {shlex.quote(scenario_started_at.isoformat())} "
+            f"--until {shlex.quote(scenario_completed_at.isoformat())} "
             f"--grep {shlex.quote(username)} "
             "--no-pager --output=json"
         )
-        events = cls._collect_journal_events(
-            executable,
-            target,
-            timeout,
-            journal_command,
-            cls._matches_ssh_auth_failure,
-            username,
-        )
-        return events, username, None, None
+        collection_errors = []
+        try:
+            journal_events = cls._collect_journal_events(
+                executable,
+                target,
+                timeout,
+                journal_command,
+                cls._matches_ssh_auth_failure,
+                username,
+            )
+        except ATTACK_RUN_FAILURES as error:
+            journal_events = []
+            collection_errors.append({
+                "source": "journal",
+                "reason": "journal_collection_failed",
+                "error_type": type(error).__name__,
+            })
+        return {
+            "execution": {
+                "status": "verified",
+                "provenance": (
+                    "Target wrapper confirmed the no-password SSH attempt "
+                    "and returned start/end timestamps"
+                ),
+            },
+            "started_at": scenario_started_at,
+            "completed_at": scenario_completed_at,
+            "evidence_key": username,
+            "journal_events": journal_events,
+            "audit_events": [],
+            "collection_errors": collection_errors,
+        }
 
     @staticmethod
     def _parse_journal_events(output):
@@ -879,6 +1516,13 @@ class AttackSimulationService:
 
     @classmethod
     def _forward_to_splunk(cls, system, attack_run, log_samples):
+        if not log_samples:
+            return {
+                "status": "not_attempted",
+                "acknowledged": 0,
+                "total": 0,
+            }
+
         acknowledged = 0
 
         for log_sample in log_samples:
@@ -895,11 +1539,18 @@ class AttackSimulationService:
                 "system_name": system.name,
                 "simulation_type": parsed_data["simulation_type"],
                 "event_origin": parsed_data["event_origin"],
+                "execution_id": attack_run.execution_id,
+                "evidence_status": attack_run.evidence_status,
+                "evidence_source": parsed_data["evidence_source"],
+                "evidence_verification": parsed_data[
+                    "evidence_verification"
+                ],
                 "event_type": log_sample.event_type,
                 "log_level": log_sample.log_level,
                 "test_only": False,
                 "_infrasecure_event_id": parsed_data["_splunk_event_id"],
                 "technique_id": parsed_data["technique_id"],
+                "audit_metadata": parsed_data.get("audit_metadata"),
                 "journal_event": journal_event,
             }
 

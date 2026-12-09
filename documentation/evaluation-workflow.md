@@ -114,6 +114,44 @@ database transaction. The computed confidence score and time-to-detect are
 evaluation metrics only; automatic response remains disabled and evaluation
 results do not trigger it.
 
+## Offline grouped cross-validation
+
+The research pipeline in `training/grouped_cross_validation.py` is separate
+from the Splunk-backed endpoint above. It consumes the immutable JSONL export
+created by `backend/scripts/export_grouped_cv_events.py` and compares
+Multinomial Naive Bayes, a frozen SmolLM2 linear head, and a fresh LoRA adapter
+using identical outer-fold test groups and events. All events from an
+`AttackRun` stay in one group. Threshold selection and model checkpoint
+selection use only inner training/validation groups, never outer test groups.
+
+The exporter retains source event text and provenance rather than deleting
+evidence. Before model loading, the evaluator rejects inconsistent run,
+window, host, label/provenance, or journal-source fields; attack/benign host
+or source confounding; scenario/run/host/timestamp/collection-process
+shortcuts; duplicate event cursors; and exact or near-duplicate event text
+across different runs (normalized character similarity >= 0.95). Events must
+map to supported SSH or auditd journal sources. A dataset must have at least
+five independent run groups per label; ten per label is the lower threshold
+used to flag insufficient group counts in the report.
+
+Per-fold mean and standard deviation and pooled out-of-fold metrics are
+reported separately for precision, recall, F1, specificity, balanced
+accuracy, false-positive rate, and invalid-output rate. The 95% percentile
+confidence intervals resample complete run groups within label. Paired F1
+comparisons use the same sampled groups for all models. Invalid LoRA output
+is reported separately; an invalid attack output counts as a false negative,
+and an invalid benign output counts as a true negative for specificity/FPR.
+Dataset SHA-256, pinned model revision, fold assignments, random seeds,
+software versions, and training settings are recorded for reproducibility.
+
+These are exploratory research measurements, not independently verified
+detection results. Labels reflect run provenance and are not independently
+validated; fewer than ten independent groups in either class is explicitly
+reported as a size limitation. The pipeline does not alter source labels,
+create synthetic data, or use the historical 20-row holdout to select model
+settings. Its predictions must not trigger blocking, recovery, or
+infrastructure changes.
+
 ## Verification status and limitations
 
 Mocked Splunk REST responses verify query creation/polling, held-out-window

@@ -7,7 +7,7 @@
 
     <title>IT Infrastructure Security Platform</title>
 
-    <link rel="stylesheet" href="css/style.css">
+    <link rel="stylesheet" href="css/style.css?v=2">
 
     <!-- Chart.js for dashboard visualizations -->
     <script
@@ -249,7 +249,7 @@
                             <div class="panel-header">
                                 <div>
                                     <h3>AI Evaluation Metrics</h3>
-                                    <p>Completed labeled-event metrics; results are smoke tests, not generalization claims.</p>
+                                    <p>Grouped held-out metrics from labeled runs; exploratory and not a generalization claim.</p>
                                 </div>
                             </div>
 
@@ -280,18 +280,24 @@
                             <table>
                                 <thead>
                                     <tr>
-                                        <th>Attack ID</th>
-                                        <th>Technique</th>
-                                        <th>Attack Name</th>
-                                        <th>Status</th>
-                                        <th>Failure reason</th>
+                                        <th>Run</th>
+                                        <th>Technique / Scenario</th>
+                                        <th>Execution</th>
+                                        <th>Local Evidence</th>
+                                        <th>Journal Evidence</th>
+                                        <th>Auditd</th>
+                                        <th>HEC Delivery</th>
+                                        <th>Splunk Detection</th>
+                                        <th>Recovery Verification</th>
+                                        <th>Snapshot Retention</th>
+                                        <th>Failure Reason</th>
                                         <th>Started At</th>
                                     </tr>
                                 </thead>
 
                                 <tbody id="recent-attacks-table">
                                     <tr>
-                                        <td colspan="6" class="empty-state">
+                                        <td colspan="12" class="empty-state">
                                             Loading attack activity...
                                         </td>
                                     </tr>
@@ -317,6 +323,34 @@
                             <h2>Infrastructure Management</h2>
                             <p>Registered target systems and their current configurations.</p>
                         </div>
+                    </div>
+
+                    <div class="panel">
+
+                        <div class="panel-header">
+                            <div>
+                                <h3>Create a VirtualBox VM</h3>
+                                <p>Provision one Ubuntu target using the guarded local workflow.</p>
+                            </div>
+                            <button class="text-button" id="provision-vm-btn" type="button">
+                                Create one VM
+                            </button>
+                        </div>
+
+                        <p>
+                            This opens the existing PowerShell provisioner on the Windows host. It checks
+                            available resources, asks for the test-account password in that window,
+                            verifies guest boot and networking, and registers the managed VM here.
+                            Refresh this page after verification. Only InfraSecure-managed VMs can be
+                            destroyed from this dashboard.
+                        </p>
+                        <p
+                            class="dashboard-message"
+                            id="system-vm-message"
+                            role="status"
+                            aria-live="polite"
+                        ></p>
+
                     </div>
 
                     <div class="panel">
@@ -407,12 +441,6 @@
                         <p
                             class="dashboard-message"
                             id="system-monitoring-message"
-                            role="status"
-                            aria-live="polite"
-                        ></p>
-                        <p
-                            class="dashboard-message"
-                            id="system-vm-message"
                             role="status"
                             aria-live="polite"
                         ></p>
@@ -598,7 +626,10 @@
                         <div class="panel-header">
                             <div>
                                 <h3>Technique Records</h3>
-                                <p>Coverage derived from actual attack run data</p>
+                                <p>
+                                    Scenario execution, evidence verification, and held-out Splunk detection
+                                    are distinct; unrun scenarios remain untested.
+                                </p>
                             </div>
                         </div>
 
@@ -609,13 +640,15 @@
                                     <tr>
                                         <th>Technique ID</th>
                                         <th>Technique Name</th>
-                                        <th>Associated Attack Runs</th>
+                                        <th>Recorded Runs</th>
+                                        <th>Coverage Status</th>
+                                        <th>Detection Evidence</th>
                                     </tr>
                                 </thead>
 
                                 <tbody id="mitre-table">
                                     <tr>
-                                        <td colspan="3" class="empty-state">
+                                        <td colspan="5" class="empty-state">
                                             Loading MITRE technique records...
                                         </td>
                                     </tr>
@@ -745,12 +778,48 @@
 
                     </div>
 
+                    <div class="panel architecture-panel">
+                        <div class="panel-header">
+                            <div>
+                                <h3>Model Architectures and Scope</h3>
+                                <p>Operational rule generation is separate from offline model experiments.</p>
+                            </div>
+                        </div>
+                        <div class="architecture-grid">
+                            <article class="architecture-card">
+                                <h4>Ollama · Llama 3.2 3B</h4>
+                                <p>Operational candidate-rule generation. Backend validation and human review remain required.</p>
+                                <span class="status-badge status-operational">Operational path</span>
+                            </article>
+                            <article class="architecture-card">
+                                <h4>SmolLM2 LoRA adapter</h4>
+                                <p>Separate LoRA experiment; not the frozen classification head. Its optional CPU advisory path is disabled by default and cannot trigger response actions.</p>
+                                <span class="status-badge status-optional">Optional advisory; disabled by default</span>
+                            </article>
+                            <article class="architecture-card">
+                                <h4>Frozen SmolLM2 classification head</h4>
+                                <p>Distinct frozen-feature linear-head experiment; its weights are not the LoRA adapter.</p>
+                                <span class="status-badge status-offline">Offline experiment</span>
+                            </article>
+                            <article class="architecture-card">
+                                <h4>Naive Bayes</h4>
+                                <p>Two-stage research baseline evaluated separately from the operational Ollama workflow.</p>
+                                <span class="status-badge status-offline">Offline baseline</span>
+                            </article>
+                        </div>
+                        <p class="evaluation-caveat">
+                            Grouped evaluations are exploratory and do not establish generalization. Independent test-run counts
+                            and the recorded dataset scope are shown per evaluation. Offline model metrics are not presented as live results.
+                            Heuristic/model confidence scores are not calibrated probabilities.
+                        </p>
+                    </div>
+
                     <div class="panel">
 
                         <div class="panel-header">
                             <div>
                                 <h3>Evaluation Results</h3>
-                                <p>Computed labeled-event metrics; smoke tests do not establish generalization.</p>
+                                <p>Metrics are shown with independent held-out run counts and evaluation limitations.</p>
                             </div>
                         </div>
 
@@ -760,25 +829,23 @@
                                 <thead>
                                     <tr>
                                         <th>ID</th>
-                                        <th>Attack Run</th>
-                                        <th>AI Rule</th>
-                                        <th>Detection Rate</th>
-                                        <th>False Positive Rate</th>
+                                        <th>Rule / Model Source</th>
+                                        <th>Independent Test Runs</th>
                                         <th>Precision</th>
                                         <th>Recall</th>
                                         <th>F1 Score</th>
+                                        <th>False Positive Rate</th>
                                         <th>Accuracy</th>
-                                        <th>Evaluation Scope</th>
                                         <th>Confusion Matrix</th>
-                                        <th>Confidence</th>
-                                        <th>Detection Time</th>
+                                        <th>Heuristic Score (Uncalibrated)</th>
+                                        <th>Dataset Limitations</th>
                                         <th>Status</th>
                                     </tr>
                                 </thead>
 
                                 <tbody id="evaluations-table">
                                     <tr>
-                                        <td colspan="14" class="empty-state">
+                                        <td colspan="12" class="empty-state">
                                             Loading evaluation results...
                                         </td>
                                     </tr>
@@ -851,7 +918,7 @@
                         </div>
 
                         <div class="stat-card">
-                            <span>Completed Responses</span>
+                            <span>Verified Executions</span>
                             <h2 id="response-completed">--</h2>
                         </div>
 
@@ -880,15 +947,16 @@
                                         <th>Response Type</th>
                                         <th>Target</th>
                                         <th>Action</th>
-                                        <th>Confidence</th>
-                                        <th>Status</th>
+                                        <th>Approval</th>
+                                        <th>Execution</th>
+                                        <th>Heuristic Score (Uncalibrated)</th>
                                         <th>Executed At</th>
                                     </tr>
                                 </thead>
 
                                 <tbody id="responses-table">
                                     <tr>
-                                        <td colspan="7" class="empty-state">
+                                        <td colspan="8" class="empty-state">
                                             Loading response records...
                                         </td>
                                     </tr>
@@ -921,7 +989,7 @@
                                         <th>Recovery Method</th>
                                         <th>Snapshot</th>
                                         <th>Snapshot Retention</th>
-                                        <th>Status</th>
+                                        <th>Recovery Verification</th>
                                         <th>Started At</th>
                                         <th>Completed At</th>
                                     </tr>
@@ -1009,7 +1077,12 @@
 
 
                 <!-- GLOBAL MESSAGE AREA -->
-                <div id="dashboard-message" class="dashboard-message"></div>
+                <div
+                    id="dashboard-message"
+                    class="dashboard-message"
+                    role="status"
+                    aria-live="polite"
+                ></div>
 
             </div>
 
@@ -1020,9 +1093,9 @@
 
     <!-- JAVASCRIPT FILES -->
     <script src="js/config.js?v=3"></script>
-    <script src="js/api.js"></script>
-    <script src="js/charts.js?v=2"></script>
-    <script src="js/dashboard.js?v=6"></script>
+    <script src="js/api.js?v=3"></script>
+    <script src="js/charts.js?v=3"></script>
+    <script src="js/dashboard.js?v=8"></script>
 
 </body>
 </html>

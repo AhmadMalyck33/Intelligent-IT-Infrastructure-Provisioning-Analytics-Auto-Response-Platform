@@ -8,33 +8,170 @@ permissions:
   contents: read
 
 jobs:
-  test-and-lint:
-    runs-on: ubuntu-latest
+  unit-tests-and-static-checks:
+    name: Unit tests and static checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PYTHONPATH: backend
+      SECRET_KEY: ci-only-secret-not-for-deployment
+      INFRASECURE_API_KEY: ci-only-api-key-not-for-deployment
+      SPLUNK_WEBHOOK_TOKEN: ci-only-webhook-token-not-for-deployment-32
+      SPLUNK_HEC_URL: ""
+      SPLUNK_HEC_TOKEN: ""
+      SPLUNK_REST_USERNAME: ""
+      SPLUNK_REST_PASSWORD: ""
+      OLLAMA_BASE_URL: http://127.0.0.1:11434
+      AI_CLASSIFIER_ENABLED: "false"
+      AUTO_RESPONSE_EXECUTION_ENABLED: "false"
+      VAGRANT_EXECUTABLE: infrasecure-ci-vagrant-disabled
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.2.2
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v5.6.0
         with:
-          python-version: "3.12"
+          python-version: "3.12.10"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            .github/ci-requirements.txt
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4.4.0
+        with:
+          node-version: "22.14.0"
+
+      - name: Install pinned dependencies
+        run: |
+          mkdir -p reports
+          python -m pip install --upgrade "pip==25.3"
+          python -m pip install \
+            --report reports/pip-install-report.json \
+            -r backend/requirements.txt \
+            -r .github/ci-requirements.txt
+          python -m pip check
+          python -m pip freeze --all > reports/installed-dependencies.txt
+
+      - name: Compile Python sources
+        run: python -m compileall -q backend tests training
+
+      - name: Check frontend JavaScript syntax
+        run: |
+          find frontend -type f -name '*.js' -print0 |
+            xargs -0 -r -n 1 node --check
+
+      - name: Check YAML and Vagrantfile syntax
+        run: |
+          python -c '
+          from pathlib import Path
+          import yaml
+
+          paths = (
+              list(Path(".github/workflows").rglob("*.yml"))
+              + list(Path(".github/workflows").rglob("*.yaml"))
+              + list(Path("infrastructure/ansible").rglob("*.yml"))
+              + list(Path("infrastructure/ansible").rglob("*.yaml"))
+          )
+          for path in paths:
+              with path.open(encoding="utf-8") as stream:
+                  list(yaml.parse(stream))
+          print(f"Parsed {len(paths)} YAML files")
+          '
+          ruby -c infrastructure/Vagrantfile
+          ruby -c infrastructure/multi-machine/Vagrantfile
+
+      - name: Run unit tests with coverage
+        run: |
+          pytest tests -m "not integration" -q \
+            --junitxml=reports/unit-tests.xml \
+            --cov=app \
+            --cov-report=term-missing \
+            --cov-report=xml:reports/coverage.xml \
+            --cov-fail-under=75
+
+      - name: Run Pyflakes
+        run: pyflakes backend/app backend/scripts tests training
+
+      - name: Run Bandit
+        run: bandit -r backend -ll -x backend/.venv
+
+      - name: Audit installed dependencies
+        run: pip-audit --format=json --output=reports/dependency-audit.json
+
+      - name: Upload unit-test and dependency reports
+        if: always()
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: infrasecure-unit-test-reports
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+  postgres-migration-check:
+    name: PostgreSQL migration integration check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16.6
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-only-postgres-password
+          POSTGRES_DB: infrasecure_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d infrasecure_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      PYTHONPATH: backend
+      CI_REPORT_DIR: reports
+      SECRET_KEY: ci-only-secret-not-for-deployment
+      INFRASECURE_API_KEY: ci-only-api-key-not-for-deployment
+      DB_USER: postgres
+      DB_PASSWORD: ci-only-postgres-password
+      DB_HOST: 127.0.0.1
+      DB_PORT: "5432"
+      DB_NAME: infrasecure_ci
+      AI_CLASSIFIER_ENABLED: "false"
+      AUTO_RESPONSE_EXECUTION_ENABLED: "false"
+      SPLUNK_HEC_URL: ""
+      SPLUNK_HEC_TOKEN: ""
+      SPLUNK_REST_USERNAME: ""
+      SPLUNK_REST_PASSWORD: ""
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12.10"
           cache: pip
           cache-dependency-path: backend/requirements.txt
 
-      - name: Install dependencies
+      - name: Install backend dependencies
         run: |
-          python -m pip install --upgrade pip
+          mkdir -p reports
+          python -m pip install --upgrade "pip==25.3"
           python -m pip install -r backend/requirements.txt
-          python -m pip install pyflakes bandit
 
-      - name: Run tests
-        env:
-          PYTHONPATH: backend:.
-        run: pytest tests -q
+      - name: Run PostgreSQL migration integration test
+        run: |
+          pytest tests -m "integration and postgres" -q \
+            --junitxml=reports/postgres-integration-tests.xml
 
-      - name: Run pyflakes
-        run: pyflakes backend tests
-
-      - name: Run Bandit
-        run: bandit -r backend -ll
+      - name: Upload PostgreSQL migration reports
+        if: always()
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: infrasecure-postgres-migration-reports
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 14

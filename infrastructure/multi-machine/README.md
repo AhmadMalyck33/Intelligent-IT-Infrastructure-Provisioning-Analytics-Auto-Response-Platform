@@ -116,14 +116,25 @@ Enter and confirm a new password at the `passwd` prompts. The `su` check
 should accept it and `whoami` should print `test` before trying the console
 login again.
 
-## Dashboard VM deletion
+## Dashboard VM creation and deletion
 
-Only VMs created and registered by this provisioning script show a **Destroy
-VM** button in Infrastructure. The dashboard asks for the exact text
-`DESTROY targetNN`. This permanently removes that VM and its virtual disk;
-the system inventory and historical records are retained and marked destroyed.
-Manually registered systems and existing unmarked VMs cannot be destroyed from
-this control.
+On the Infrastructure page, **Create one VM** opens the existing provisioner
+in a separate PowerShell window on the Windows host. It runs the same capacity
+preflight as the command-line workflow, then prompts for the test-account
+password in that window. After boot, guest-network, and account verification,
+the provisioner registers the VM and writes its steps to Provisioning Activity.
+Refresh the dashboard to see the managed VM. The Flask backend must be running
+in the interactive Windows user session that owns VirtualBox; this dashboard
+action is unavailable when the backend runs in Linux/WSL or as a Windows
+service.
+
+Only VMs created and registered by this provisioner show a **Destroy VM**
+button in Infrastructure. The dashboard asks for the exact text `DESTROY
+targetNN`. This permanently removes that VM and its virtual disk; the system
+inventory and historical records are retained and marked destroyed. Manually
+registered systems and existing unmarked VMs cannot be destroyed from this
+control. Dashboard creation requests are rate-limited. Do not run the dashboard
+and PowerShell provisioning workflows simultaneously.
 
 ## Choose how many additional targets to define
 

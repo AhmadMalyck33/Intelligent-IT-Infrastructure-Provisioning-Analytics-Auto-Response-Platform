@@ -672,6 +672,19 @@ td {
     vertical-align: middle;
 }
 
+.scenario-label strong {
+    display: block;
+    color: var(--text-primary);
+    font-weight: 600;
+}
+
+.scenario-label small {
+    display: block;
+    margin-top: 4px;
+    color: var(--text-muted);
+    font-size: 10px;
+}
+
 .failure-reason[title] {
     cursor: help;
     text-decoration: underline dotted;
@@ -715,7 +728,14 @@ tbody tr:last-child td {
 .status-completed,
 .status-active,
 .status-success,
-.status-reachable {
+.status-reachable,
+.status-verified,
+.status-action-verified,
+.status-executed,
+.status-detected,
+.status-acknowledged,
+.status-restoration-verified,
+.status-post-restore-verified {
     color: var(--accent-green);
 
     background: rgba(32, 201, 151, 0.09);
@@ -723,7 +743,25 @@ tbody tr:last-child td {
 }
 
 .status-pending,
-.status-unknown {
+.status-unknown,
+.status-not-evaluated,
+.status-not-recorded,
+.status-unavailable,
+.status-unverified,
+.status-verification-details-unavailable,
+.status-execution-unverified,
+.status-acknowledgement-unverified,
+.status-partial,
+.status-partially-verified,
+.status-partially-detected,
+.status-marker-only,
+.status-retained,
+.status-untested,
+.status-restoration-unverified,
+.status-post-restore-unverified,
+.status-post-restore-verification-unavailable,
+.status-state-verified-no-restore,
+.status-pending-approval {
     color: var(--accent-orange);
 
     background: rgba(245, 166, 35, 0.09);
@@ -731,7 +769,8 @@ tbody tr:last-child td {
 }
 
 .status-running,
-.status-candidate {
+.status-candidate,
+.status-exploratory-metrics-computed {
     color: var(--accent-blue);
 
     background: rgba(57, 132, 255, 0.09);
@@ -741,7 +780,12 @@ tbody tr:last-child td {
 .status-failed,
 .status-error,
 .status-cancelled,
-.status-unreachable {
+.status-unreachable,
+.status-missing,
+.status-missed,
+.status-false-positive-observed,
+.status-collection-failed,
+.status-post-restore-verification-failed {
     color: var(--accent-red);
 
     background: rgba(240, 91, 112, 0.09);
@@ -753,6 +797,70 @@ tbody tr:last-child td {
 
     background: rgba(141, 162, 188, 0.09);
     border-color: rgba(141, 162, 188, 0.2);
+}
+
+.status-removed,
+.status-not-attempted,
+.status-no-alert-observed,
+.status-not-restored,
+.status-not-required {
+    color: var(--text-secondary);
+
+    background: rgba(141, 162, 188, 0.09);
+    border-color: rgba(141, 162, 188, 0.2);
+}
+
+.architecture-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+}
+
+.architecture-card {
+    padding: 14px;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.015);
+}
+
+.architecture-card h4 {
+    margin-bottom: 8px;
+    color: var(--text-primary);
+    font-size: 12px;
+}
+
+.architecture-card p,
+.evaluation-caveat {
+    margin-bottom: 10px;
+    color: var(--text-secondary);
+    font-size: 11px;
+    line-height: 1.6;
+}
+
+.architecture-card .status-badge {
+    margin-top: 3px;
+}
+
+.status-operational {
+    color: var(--accent-blue);
+    border-color: rgba(57, 132, 255, 0.2);
+    background: rgba(57, 132, 255, 0.09);
+}
+
+.status-optional {
+    color: var(--accent-purple);
+    border-color: rgba(155, 124, 255, 0.2);
+    background: rgba(155, 124, 255, 0.09);
+}
+
+.status-offline {
+    color: var(--text-secondary);
+    border-color: rgba(141, 162, 188, 0.2);
+    background: rgba(141, 162, 188, 0.09);
+}
+
+.evaluation-caveat {
+    margin: 15px 0 0;
 }
 
 
@@ -837,6 +945,18 @@ tbody tr:last-child td {
     display: block;
 }
 
+.dashboard-message.success {
+    border-color: rgba(32, 201, 151, 0.45);
+}
+
+.dashboard-message.error {
+    border-color: rgba(240, 91, 112, 0.5);
+}
+
+.dashboard-message.loading {
+    border-color: rgba(57, 132, 255, 0.4);
+}
+
 
 /* =========================================
    14. RESPONSIVE DESIGN
@@ -914,6 +1034,10 @@ tbody tr:last-child td {
     }
 
     .stats-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .architecture-grid {
         grid-template-columns: 1fr;
     }
 

@@ -30,6 +30,21 @@ class Config:
     # Flask security
     SECRET_KEY = os.getenv("SECRET_KEY")
     INFRASECURE_API_KEY = os.getenv("INFRASECURE_API_KEY")
+    SPLUNK_WEBHOOK_TOKEN = os.getenv("SPLUNK_WEBHOOK_TOKEN")
+    MAX_CONTENT_LENGTH = 2 * 1024 * 1024
+    API_RATE_LIMIT_RULES = {
+        ("GET", "/api/ai-rules/model-status"): (30, 60),
+        ("POST", "/api/ai-rules/analyze-event"): (10, 60),
+        ("POST", "/api/ai-rules/<int:rule_id>/validate"): (5, 60),
+        ("POST", "/api/splunk/search/jobs"): (10, 60),
+        ("GET", "/api/splunk/search/jobs/<string:sid>"): (30, 60),
+        ("POST", "/api/splunk/search/jobs/<string:sid>/ingest"): (10, 60),
+        ("POST", "/api/evaluations/run-labeled"): (3, 60),
+        ("POST", "/api/attack-runs/simulate"): (2, 300),
+        ("POST", "/api/systems/monitor"): (6, 60),
+        ("POST", "/api/systems/virtual-machines/provision"): (1, 300),
+        ("POST", "/api/splunk/alerts/ssh-invalid-user"): (30, 60),
+    }
 
     # PostgreSQL database configuration
     DB_USER = quote_plus(os.getenv("DB_USER", "postgres"))
@@ -87,7 +102,7 @@ class Config:
         os.getenv("AI_RULE_VALIDATION_TIMEOUT_SECONDS", "60")
     )
 
-    # Optional local CPU-only SmolLM2 adapter; inference is disabled by default.
+    # Optional local CPU-only SmolLM2 PEFT LoRA advisory; disabled by default.
     AI_CLASSIFIER_ENABLED = (
         os.getenv("AI_CLASSIFIER_ENABLED", "false").lower() == "true"
     )

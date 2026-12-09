@@ -1,13 +1,21 @@
 
+import logging
 import hmac
 import json
+import math
+import re
+import threading
 import uuid
+from time import monotonic
 
-from flask import Flask, g, jsonify, request
+from flask import Flask, current_app, g, has_app_context, jsonify, request
 from flask_cors import CORS
 from sqlalchemy import text
+from urllib.parse import unquote_plus
+from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
 from app.core.config import Config
+from app.api.errors import api_error
 from app.extensions import db, migrate
 
 # API blueprint imports
@@ -22,6 +30,57 @@ from app.api.recovery_routes import recovery_bp
 from app.api.splunk_routes import splunk_bp
 from app.api.results_routes import results_bp
 from app.api.provisioning_log_routes import provisioning_log_bp
+
+
+SENSITIVE_ASSIGNMENT = re.compile(
+    r"(?i)(\b(?:password|passphrase|api[_ -]?key|webhook[_ -]?token|"
+    r"token|secret)\b[\"']?\s*[:=]\s*[\"']?)([^,\s;\"'}]+)"
+)
+AUTHORIZATION_ASSIGNMENT = re.compile(
+    r"(?im)(\bauthorization\s*[:=]\s*)([^\r\n,;]+)"
+)
+LOG_CREDENTIAL_CONFIG_KEYS = (
+    "SECRET_KEY",
+    "INFRASECURE_API_KEY",
+    "SPLUNK_WEBHOOK_TOKEN",
+    "SPLUNK_HEC_TOKEN",
+    "SPLUNK_REST_USERNAME",
+    "SPLUNK_REST_PASSWORD",
+    "DB_USER",
+    "DB_PASSWORD",
+)
+
+
+class SecretRedactingFilter(logging.Filter):
+    def filter(self, record):
+        secrets = []
+        if has_app_context():
+            for key in LOG_CREDENTIAL_CONFIG_KEYS:
+                value = str(current_app.config.get(key) or "")
+                if len(value) >= 4:
+                    secrets.append(value)
+                    decoded = unquote_plus(value)
+                    if decoded and decoded != value:
+                        secrets.append(decoded)
+
+        def redact(value):
+            for secret in sorted(secrets, key=len, reverse=True):
+                value = value.replace(secret, "[REDACTED]")
+            value = SENSITIVE_ASSIGNMENT.sub(r"\1[REDACTED]", value)
+            return AUTHORIZATION_ASSIGNMENT.sub(r"\1[REDACTED]", value)
+
+        record.msg = redact(record.getMessage())
+        record.args = ()
+        if record.exc_info:
+            record.exc_text = redact(
+                logging.Formatter().formatException(record.exc_info)
+            )
+            record.exc_info = None
+        elif record.exc_text:
+            record.exc_text = redact(record.exc_text)
+        if record.stack_info:
+            record.stack_info = redact(record.stack_info)
+        return True
 
 
 def create_app(test_config=None):
@@ -74,6 +133,26 @@ def create_app(test_config=None):
             "INFRASECURE_API_KEY must be configured with a private value."
         )
 
+    webhook_token = app.config.get("SPLUNK_WEBHOOK_TOKEN")
+    if webhook_token and (
+        not isinstance(webhook_token, str)
+        or len(webhook_token) < 32
+        or webhook_token != webhook_token.strip()
+        or webhook_token == "replace_with_a_private_random_webhook_token"
+    ):
+        raise RuntimeError(
+            "SPLUNK_WEBHOOK_TOKEN must be at least 32 characters."
+        )
+
+    if not any(
+        isinstance(log_filter, SecretRedactingFilter)
+        for log_filter in app.logger.filters
+    ):
+        app.logger.addFilter(SecretRedactingFilter())
+
+    rate_limit_state = {}
+    rate_limit_lock = threading.Lock()
+
     @app.before_request
     def assign_request_id():
         g.request_id = uuid.uuid4().hex
@@ -90,6 +169,101 @@ def create_app(test_config=None):
                     "error": "unauthorized",
                     "message": "A valid X-API-Key header is required.",
                 }), 401
+
+    @app.before_request
+    def apply_api_rate_limit():
+        if request.method == "OPTIONS" or request.url_rule is None:
+            return None
+
+        rule = app.config.get("API_RATE_LIMIT_RULES", {}).get((
+            request.method,
+            request.url_rule.rule,
+        ))
+        if rule is None:
+            return None
+        limit, period_seconds = rule
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or limit < 1
+            or isinstance(period_seconds, bool)
+            or not isinstance(period_seconds, int)
+            or period_seconds < 1
+        ):
+            raise RuntimeError("API rate-limit configuration is invalid.")
+
+        now = monotonic()
+        client = request.remote_addr or "unknown"
+        key = (client, request.method, request.url_rule.rule)
+        with rate_limit_lock:
+            expired = [
+                state_key
+                for state_key, state in rate_limit_state.items()
+                if now - state[0] >= state[2]
+            ]
+            for state_key in expired:
+                del rate_limit_state[state_key]
+
+            started_at, count, _period = rate_limit_state.get(
+                key,
+                (now, 0, period_seconds),
+            )
+            elapsed = now - started_at
+            if elapsed >= period_seconds:
+                started_at, count, elapsed = now, 0, 0
+            if count >= limit:
+                retry_after = max(
+                    1,
+                    math.ceil(period_seconds - elapsed),
+                )
+                response, status_code = api_error(
+                    "rate_limit_exceeded",
+                    "Too many requests. Try again later.",
+                    429,
+                )
+                response.status_code = status_code
+                response.headers["Retry-After"] = str(retry_after)
+                return response
+            rate_limit_state[key] = (
+                started_at,
+                count + 1,
+                period_seconds,
+            )
+        return None
+
+    @app.errorhandler(RequestEntityTooLarge)
+    def request_body_too_large(_error):
+        return api_error(
+            "request_too_large",
+            "Request body exceeds the configured size limit.",
+            413,
+        )
+
+    @app.errorhandler(HTTPException)
+    def handle_http_error(error):
+        if not request.path.startswith("/api/"):
+            return error
+        if error.code == 404:
+            return api_error(
+                "not_found",
+                "The requested API resource was not found.",
+                404,
+            )
+        if error.code == 405:
+            response, status_code = api_error(
+                "method_not_allowed",
+                "The HTTP method is not allowed for this API resource.",
+                405,
+            )
+            allowed_methods = error.get_response().headers.get("Allow")
+            if allowed_methods:
+                response.headers["Allow"] = allowed_methods
+            return response, status_code
+        return api_error(
+            "invalid_request",
+            "The API request could not be processed.",
+            error.code or 400,
+        )
 
     @app.after_request
     def log_request(response):

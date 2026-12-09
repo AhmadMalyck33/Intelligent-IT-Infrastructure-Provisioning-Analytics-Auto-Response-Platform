@@ -16,7 +16,11 @@ restore: `AttackSimulationService._run_scenario` calls
 registered VM identity/state, creates a run-specific snapshot, verifies the
 guest, then restores the snapshot and verifies the marker and original power
 state. It retains the snapshot if HEC does not acknowledge all events or if
-snapshot cleanup fails; failed restoration is recorded and the run fails.
+scenario evidence is not independently verified, if HEC does not acknowledge
+all events, or if snapshot cleanup fails; failed restoration is recorded and
+the run fails. HEC acknowledgement is only a delivery signal and is never
+treated as proof that the scenario action occurred. Recovery details retain
+the execution ID and explain why a snapshot was kept.
 
 These behaviors have unit-test coverage with mocked Vagrant/VirtualBox
 commands, including setup and restoration failure cases. They have **not**

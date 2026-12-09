@@ -125,6 +125,12 @@ window.API = (() => {
             });
         },
 
+        provisionManagedVM() {
+            return request("/api/systems/virtual-machines/provision", {
+                method: "POST"
+            });
+        },
+
         destroyManagedVM(systemId, confirmation) {
             return request(`/api/systems/${systemId}/virtual-machine`, {
                 method: "DELETE",
@@ -168,6 +174,10 @@ window.API = (() => {
         // AI detection evaluations
         getEvaluations() {
             return request("/api/evaluations/");
+        },
+
+        getResultsSummary() {
+            return request("/api/results/summary");
         },
 
         // Baseline comparisons

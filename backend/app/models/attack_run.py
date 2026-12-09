@@ -29,6 +29,15 @@ class AttackRun(db.Model):
 
     failure_reason = db.Column(db.Text, nullable=True)
 
+    execution_id = db.Column(db.String(32), nullable=True, unique=True)
+    evidence_status = db.Column(
+        db.String(32),
+        nullable=False,
+        default="pending",
+        server_default="legacy_unverified",
+    )
+    evidence_details = db.Column(db.JSON, nullable=True)
+
     started_at = db.Column(
         db.DateTime(timezone=True),
         nullable=True

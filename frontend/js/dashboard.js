@@ -31,11 +31,25 @@ window.Dashboard = (() => {
         comparisons: [],
         responses: [],
         recoveries: [],
+        summary: null,
         splunk: null,
         health: null,
         errors: []
     };
     let controlledSimulationInProgress = false;
+
+    const mitreTechniqueCatalog = [
+        ["T1059.004", "Unix Shell"],
+        ["T1053.003", "Cron"],
+        ["T1070.002", "Clear Linux or Mac System Logs"],
+        ["T1136.001", "Local Account"],
+        ["T1087.001", "Local Account Discovery"],
+        ["T1082", "System Information Discovery"],
+        ["T1016", "System Network Configuration Discovery"],
+        ["T1057", "Process Discovery"],
+        ["T1098.004", "SSH Authorized Keys"],
+        ["T1548.003", "Sudo and Sudo Caching"]
+    ];
 
     const viewInformation = {
         overview: {
@@ -154,6 +168,322 @@ window.Dashboard = (() => {
         return status.charAt(0).toUpperCase() + status.slice(1);
     }
 
+    function sourceError(resource) {
+        return state.errors.find((error) => error.resource === resource);
+    }
+
+    function emptyMessage(resource, fallback) {
+        const error = sourceError(resource);
+        return error
+            ? `Unable to load ${resource}: ${error.message}`
+            : fallback;
+    }
+
+    function getRunVerification(item) {
+        const details = item.evidence_details || {};
+        const detailStatus = String(
+            details.verification_status || ""
+        ).toLowerCase();
+        const status = detailStatus || String(
+            item.evidence_status || ""
+        ).toLowerCase();
+
+        if (status === "verified") {
+            return detailStatus
+                ? "Verified"
+                : "Verification details unavailable";
+        }
+        if (["partial", "partially_verified"].includes(status)) {
+            return "Partially verified";
+        }
+        if (status === "marker_only") return "Marker only";
+        if (status === "missing") return "Missing";
+        if (status === "pending") return "Pending";
+        if (
+            status === "execution_unverified" ||
+            status === "legacy_unverified"
+        ) {
+            return "Unverified";
+        }
+        return "Unavailable";
+    }
+
+    function getAuditdStatus(item) {
+        const auditd = item.evidence_details?.auditd_evidence;
+        if (!auditd || !auditd.status) return "Unavailable";
+
+        const status = String(auditd.status).toLowerCase();
+        const labels = {
+            action_verified: "Verified",
+            partial: "Partial",
+            collection_failed: "Collection failed",
+            missing: "Missing",
+            not_required: "Not required"
+        };
+        return labels[status] || formatStatus(status);
+    }
+
+    function getJournalEvidenceStatus(item) {
+        const journal = item.evidence_details?.journal_evidence;
+        if (!journal || !journal.status) return "Unavailable";
+
+        const status = String(journal.status).toLowerCase();
+        const labels = {
+            action_verified: "Action verified",
+            marker_collected: "Marker only",
+            missing: "Missing"
+        };
+        return labels[status] || formatStatus(status);
+    }
+
+    function getHecStatus(item) {
+        const delivery = item.evidence_details?.splunk_delivery;
+        if (!delivery || !delivery.status) return "Unavailable";
+
+        const status = String(delivery.status).toLowerCase();
+        const acknowledged = delivery.acknowledged;
+        const total = delivery.total;
+        const hasCounts = Number.isInteger(acknowledged)
+            && Number.isInteger(total)
+            && acknowledged >= 0
+            && total > 0;
+        if (status === "acknowledged") {
+            return hasCounts && acknowledged === total
+                ? "Acknowledged"
+                : "Acknowledgement unverified";
+        }
+        if (status === "partial") return "Partial";
+        if (status === "not_attempted") return "Not attempted";
+        return formatStatus(status);
+    }
+
+    function getHecTitle(item) {
+        const delivery = item.evidence_details?.splunk_delivery;
+        if (!delivery) {
+            return "Splunk HEC acknowledgement is separate from local evidence.";
+        }
+        const counts = Number.isInteger(delivery.acknowledged)
+            && Number.isInteger(delivery.total)
+            && delivery.acknowledged >= 0
+            && delivery.total >= 0
+            ? ` ${delivery.acknowledged} of ${delivery.total} event(s) acknowledged.`
+            : "";
+        return safeValue(
+            delivery.provenance,
+            "Splunk HEC acknowledgement is separate from local evidence."
+        ) + counts;
+    }
+
+    function getEvaluationWindowsForRun(attackRunId) {
+        return state.evaluations
+            .filter((evaluation) =>
+                String(evaluation.evaluation_status || "").toLowerCase()
+                    === "completed" &&
+                Boolean(evaluation.evaluated_at) &&
+                evaluation.evaluation_details?.evaluation_method
+                    === "splunk_rest_attack_run_window_holdout" &&
+                evaluation.evaluation_details?.evaluation_scope
+                    === "attack_run_grouped_train_test" &&
+                evaluation.evaluation_details?.generalization_claim === false
+            )
+            .flatMap((evaluation) => {
+                const windows = evaluation.evaluation_details?.windows;
+                if (!Array.isArray(windows)) return [];
+
+                return windows
+                    .filter((window) =>
+                        String(window.attack_run_id) === String(attackRunId)
+                    )
+                    .map((window) => ({ ...window, evaluation }));
+            })
+            .sort((left, right) =>
+                new Date(right.evaluation.evaluated_at || 0)
+                - new Date(left.evaluation.evaluated_at || 0)
+            );
+    }
+
+    function getDetectionOutcome(attackRunId) {
+        const [window] = getEvaluationWindowsForRun(attackRunId);
+        if (!window) {
+            return {
+                status: "Not evaluated",
+                title: "No completed held-out Splunk evaluation includes this run."
+            };
+        }
+
+        const hits = Number(window.hit_count);
+        const misses = Number(window.miss_count);
+        const total = Number(window.event_count);
+        if (
+            !Number.isInteger(hits) ||
+            !Number.isInteger(misses) ||
+            !Number.isInteger(total) ||
+            hits < 0 ||
+            misses < 0 ||
+            total <= 0 ||
+            hits + misses !== total
+        ) {
+            return {
+                status: "Unavailable",
+                title: `Evaluation #${window.evaluation.id} did not provide a complete, non-empty event count.`
+            };
+        }
+
+        const title =
+            `Held-out evaluation #${window.evaluation.id}: ${hits} matching `
+            + `event(s) of ${total}; this is not a generalization claim.`;
+        if (window.label === "benign") {
+            return {
+                status: hits > 0 ? "False positive observed" : "No alert observed",
+                title
+            };
+        }
+
+        return {
+            status: hits === 0
+                ? "Missed"
+                : misses === 0
+                    ? "Detected"
+                    : "Partially detected",
+            title
+        };
+    }
+
+    function getExecutionStatus(item) {
+        const evidenceStatus = String(
+            item.evidence_details?.execution?.status || ""
+        ).toLowerCase();
+        const status = String(item.execution_status || "").toLowerCase();
+        if (status === "failed") return "Failed";
+        if (status === "running") return "Running";
+        if (evidenceStatus === "verified") return "Executed";
+        if (status === "completed" || evidenceStatus === "not_verified") {
+            return "Execution unverified";
+        }
+        return "Not verified";
+    }
+
+    function getRecoveryForRun(attackRunId) {
+        return state.recoveries.find(
+            (recovery) =>
+                String(recovery.attack_run_id) === String(attackRunId)
+        );
+    }
+
+    function getRecoveryVerification(recovery) {
+        if (!recovery) return "Not recorded";
+        const details = recovery.recovery_details || {};
+
+        if (details.restoration_executed === false) {
+            return details.cleanup_verified === true
+                ? "State verified; no restore"
+                : "Not restored";
+        }
+        if (
+            details.restoration_executed === true &&
+            details.post_restore_verified === true
+        ) {
+            return "Restoration verified";
+        }
+        if (
+            details.restoration_executed === true ||
+            String(recovery.recovery_status || "").toLowerCase() === "completed"
+        ) {
+            return "Post-restore unverified";
+        }
+        return formatStatus(recovery.recovery_status || "Unavailable");
+    }
+
+    function getSnapshotRetention(recovery) {
+        if (!recovery) return "Not recorded";
+        const details = recovery.recovery_details || {};
+        if (details.snapshot_retained === true) return "Retained";
+        if (details.snapshot_retained === false) return "Removed";
+        if (details.snapshot_creation_uncertain === true) return "Unverified";
+        return "Unavailable";
+    }
+
+    function formatSimulationWorkflowSummary(attackRun, recovery) {
+        const detection = getDetectionOutcome(attackRun.id);
+        return [
+            `Run #${attackRun.id}`,
+            `scenario execution: ${getExecutionStatus(attackRun)}`,
+            `local evidence: ${getRunVerification(attackRun)}`,
+            `journal evidence: ${getJournalEvidenceStatus(attackRun)}`,
+            `auditd: ${getAuditdStatus(attackRun)}`,
+            `HEC delivery: ${getHecStatus(attackRun)}`,
+            `Splunk detection: ${detection.status}`,
+            `recovery verification: ${getRecoveryVerification(recovery)}`,
+            `snapshot retention: ${getSnapshotRetention(recovery)}`
+        ].join(" | ");
+    }
+
+    function getTechniqueCoverage(runs) {
+        if (sourceError("attacks")) {
+            return {
+                status: "Unavailable",
+                detectionSummary: "Attack-run data unavailable"
+            };
+        }
+        if (runs.length === 0) {
+            return { status: "Untested", detectionSummary: "No runs recorded" };
+        }
+
+        const verifiedRuns = runs.filter(
+            (run) =>
+                getRunVerification(run) === "Verified" &&
+                getExecutionStatus(run) === "Executed"
+        );
+        const attackOutcomes = runs.map((run) => {
+            const window = getEvaluationWindowsForRun(run.id)
+                .find((candidate) => candidate.label === "attack");
+            return window
+                ? {
+                    hits: Number(window.hit_count),
+                    misses: Number(window.miss_count),
+                    total: Number(window.event_count)
+                }
+                : null;
+        });
+        const validOutcomes = attackOutcomes.filter(
+            (outcome) => outcome &&
+                Number.isInteger(outcome.hits) &&
+                Number.isInteger(outcome.misses) &&
+                Number.isInteger(outcome.total) &&
+                outcome.total > 0 &&
+                outcome.hits + outcome.misses === outcome.total
+        );
+        const detectedCount = validOutcomes.filter(
+            (outcome) => outcome.hits > 0
+        ).length;
+        const missedCount = validOutcomes.filter(
+            (outcome) => outcome.hits === 0
+        ).length;
+        const untestedCount = Math.max(0, runs.length - validOutcomes.length);
+        let status = "Partially verified";
+
+        if (
+            verifiedRuns.length === runs.length &&
+            validOutcomes.length === runs.length &&
+            detectedCount === runs.length
+        ) {
+            status = "Detected";
+        } else if (
+            verifiedRuns.length === runs.length &&
+            validOutcomes.length === runs.length &&
+            missedCount === runs.length
+        ) {
+            status = "Missed";
+        }
+
+        return {
+            status,
+            detectionSummary:
+                `Detected ${detectedCount}; missed ${missedCount}; `
+                + `not evaluated ${untestedCount}`
+        };
+    }
+
     // --------------------------------------------------
     // Safe table rendering
     // --------------------------------------------------
@@ -210,6 +540,34 @@ window.Dashboard = (() => {
         badge.textContent = formatStatus(value);
 
         return badge;
+    }
+
+    function statusBadge(value, title) {
+        const badge = createStatusElement(value);
+        if (title) badge.title = title;
+        return badge;
+    }
+
+    function createScenarioLabel(item) {
+        const container = document.createElement("div");
+        const technique = document.createElement("strong");
+        const scenario = document.createElement("small");
+        const techniqueId = String(item.technique_id || "").trim();
+        const techniqueName = safeValue(
+            item.technique_name,
+            "Technique unavailable"
+        );
+
+        technique.textContent = techniqueId
+            ? `${techniqueId} - ${techniqueName}`
+            : techniqueName;
+        scenario.textContent = safeValue(
+            item.attack_name,
+            "Scenario name unavailable"
+        );
+        container.className = "scenario-label";
+        container.append(technique, scenario);
+        return container;
     }
 
     function createFailureReasonElement(value) {
@@ -321,6 +679,7 @@ window.Dashboard = (() => {
             loadResource("comparisons", "getBaselineComparisons", "comparisons"),
             loadResource("responses", "getAutoResponses", "responses"),
             loadResource("recoveries", "getRecoveries", "recoveries"),
+            loadResource("summary", "getResultsSummary", null),
             loadResource("splunk", "getSplunkConnection", null),
             loadResource("health", "getHealth", null)
         ];
@@ -333,14 +692,20 @@ window.Dashboard = (() => {
     // --------------------------------------------------
 
     function updateOverviewStatistics() {
-        setText("total-systems", state.systems.length);
-        setText("total-attacks", state.attacks.length);
-        setText("total-logs", state.logs.length);
-        setText("total-rules", state.rules.length);
-        setText("total-evaluations", state.evaluations.length);
-        setText("total-comparisons", state.comparisons.length);
-        setText("total-responses", state.responses.length);
-        setText("total-recoveries", state.recoveries.length);
+        const summary = state.summary;
+        const count = (section, field = "total") => {
+            const value = summary?.[section]?.[field];
+            return Number.isInteger(value) && value >= 0 ? value : "—";
+        };
+
+        setText("total-systems", count("systems", "registered"));
+        setText("total-attacks", count("attack_runs"));
+        setText("total-logs", count("log_samples"));
+        setText("total-rules", count("ai_rules"));
+        setText("total-evaluations", count("evaluations"));
+        setText("total-comparisons", count("baseline_comparisons"));
+        setText("total-responses", count("auto_responses"));
+        setText("total-recoveries", count("recoveries"));
     }
 
     // --------------------------------------------------
@@ -433,7 +798,10 @@ window.Dashboard = (() => {
                     }
                 }
             ],
-            "No registered infrastructure systems found."
+            emptyMessage(
+                "systems",
+                "No registered infrastructure systems found."
+            )
         );
     }
 
@@ -456,7 +824,10 @@ window.Dashboard = (() => {
                     render: (item) => formatDate(item.created_at)
                 }
             ],
-            "No provisioning activity has been recorded."
+            emptyMessage(
+                "provisioningLogs",
+                "No provisioning activity has been recorded."
+            )
         );
     }
 
@@ -478,6 +849,46 @@ window.Dashboard = (() => {
         message.className = text
             ? `dashboard-message show ${status}`
             : "dashboard-message";
+    }
+
+    function setupManagedVMProvision() {
+        const button = getElement("provision-vm-btn");
+        if (!button) return;
+
+        button.addEventListener("click", async () => {
+            const confirmed = window.confirm(
+                "Start the guarded provisioner for one Ubuntu VirtualBox VM? " +
+                "It will run host-capacity checks and open a PowerShell window " +
+                "for the test-account password."
+            );
+            if (!confirmed) return;
+
+            button.disabled = true;
+            button.textContent = "Opening PowerShell...";
+            setSystemMonitoringMessage("", "");
+            const message = getElement("system-vm-message");
+            if (message) {
+                message.textContent = "Starting the local VM provisioner...";
+                message.className = "dashboard-message show loading";
+            }
+
+            try {
+                const result = await window.API.provisionManagedVM();
+                if (message) {
+                    message.textContent = result.message;
+                    message.className = "dashboard-message show loading";
+                }
+            } catch (error) {
+                console.error("Failed to start managed VM provisioning:", error);
+                if (message) {
+                    message.textContent = error.message;
+                    message.className = "dashboard-message show error";
+                }
+            } finally {
+                button.disabled = false;
+                button.textContent = "Create one VM";
+            }
+        });
     }
 
     function setupManagedVMDestroy() {
@@ -700,17 +1111,79 @@ window.Dashboard = (() => {
                 { key: "id" },
 
                 {
-                    render: (item) =>
-                        item.technique_id
-                            ? `${item.technique_id} - ${safeValue(item.technique_name)}`
-                            : safeValue(item.technique_name)
+                    render: createScenarioLabel
                 },
-
-                { key: "attack_name" },
 
                 {
                     render: (item) =>
-                        createStatusElement(item.execution_status)
+                        statusBadge(
+                            getExecutionStatus(item),
+                            `Recorded execution status: ${safeValue(item.execution_status, "unavailable")}`
+                        )
+                },
+
+                {
+                    render: (item) => {
+                        const details = item.evidence_details || {};
+                        const missing = Array.isArray(
+                            details.missing_evidence_reasons
+                        )
+                            ? details.missing_evidence_reasons.join(", ")
+                            : "";
+                        return statusBadge(
+                            getRunVerification(item),
+                            missing || "Scenario-specific local evidence verification status."
+                        );
+                    }
+                },
+
+                {
+                    render: (item) =>
+                        statusBadge(
+                            getJournalEvidenceStatus(item),
+                            item.evidence_details?.journal_evidence?.provenance
+                        )
+                },
+
+                {
+                    render: (item) =>
+                        statusBadge(
+                            getAuditdStatus(item),
+                            item.evidence_details?.auditd_evidence?.provenance
+                        )
+                },
+
+                {
+                    render: (item) =>
+                        statusBadge(
+                            getHecStatus(item),
+                            getHecTitle(item)
+                        )
+                },
+
+                {
+                    render: (item) => {
+                        const outcome = getDetectionOutcome(item.id);
+                        return statusBadge(outcome.status, outcome.title);
+                    }
+                },
+
+                {
+                    render: (item) =>
+                        statusBadge(
+                            getRecoveryVerification(
+                                getRecoveryForRun(item.id)
+                            )
+                        )
+                },
+
+                {
+                    render: (item) =>
+                        statusBadge(
+                            getSnapshotRetention(
+                                getRecoveryForRun(item.id)
+                            )
+                        )
                 },
 
                 {
@@ -723,7 +1196,10 @@ window.Dashboard = (() => {
                         formatDate(item.started_at)
                 }
             ],
-            "No attack simulation records available."
+            emptyMessage(
+                "attacks",
+                "No attack simulation records available."
+            )
         );
     }
 
@@ -848,41 +1324,15 @@ window.Dashboard = (() => {
 
                     if (!currentRun) return;
 
-                    const logCount = state.logs.filter(
-                        (log) =>
-                            Number(log.attack_run_id)
-                            === Number(currentRun.id)
-                    ).length;
                     const recovery = state.recoveries.find(
                         (item) =>
                             Number(item.attack_run_id)
                             === Number(currentRun.id)
                     );
-                    const restoreVerified = (
+                    message.textContent = formatSimulationWorkflowSummary(
+                        currentRun,
                         recovery
-                        && recovery.recovery_details
-                        && recovery.recovery_details.post_restore_verified
-                        === true
                     );
-
-                    if (
-                        currentRun.execution_status === "completed"
-                        && logCount > 0
-                    ) {
-                        message.textContent =
-                            `Run #${currentRun.id} completed; ${logCount} `
-                            + "log(s) are now available in Security Logs. "
-                            + (
-                                restoreVerified
-                                    ? "Snapshot restoration is verified."
-                                    : "Snapshot restoration is still in progress."
-                            );
-                    } else {
-                        message.textContent =
-                            `Run #${currentRun.id} is `
-                            + `${currentRun.execution_status}; `
-                            + "checking for collected logs and VM restoration.";
-                    }
                 } catch (error) {
                     console.error(
                         "Could not refresh simulation progress:",
@@ -908,25 +1358,19 @@ window.Dashboard = (() => {
                     systemId,
                     scenario
                 );
-                const splunkStatus = result.splunk_delivery
-                    ? result.splunk_delivery.status
-                    : "unknown";
-                const recovery = result.recovery || {};
-                const recoveryDetails = recovery.recovery_details || {};
-                const snapshotMessage = recoveryDetails.snapshot_retained === true
-                    ? "VM restored; its snapshot was retained for review."
-                    : recoveryDetails.snapshot_retained === false
-                        ? "VM restored; temporary snapshot cleaned up."
-                        : "VM restored; snapshot retention could not be verified.";
-
-                message.textContent =
-                    `Run #${result.attack_run.id} completed; `
-                    + `${result.logs_collected} target log(s) stored. `
-                    + `Splunk HEC: ${splunkStatus}. `
-                    + snapshotMessage;
-                message.className = "dashboard-message show";
-
                 await refreshDashboard();
+                const attackRun = state.attacks.find(
+                    (item) =>
+                        Number(item.id) === Number(result.attack_run.id)
+                ) || result.attack_run;
+                const recovery = getRecoveryForRun(attackRun.id)
+                    || result.recovery
+                    || null;
+                message.textContent = formatSimulationWorkflowSummary(
+                    attackRun,
+                    recovery
+                );
+                message.className = "dashboard-message show";
             } catch (error) {
                 const responseData = error.responseData || {};
                 const recovery = responseData.recovery || {};
@@ -979,46 +1423,34 @@ window.Dashboard = (() => {
 
 
 function renderMitreCoverage() {
-    const techniques = new Map();
+    const techniqueRecords = mitreTechniqueCatalog.map(
+        ([techniqueId, techniqueName]) => {
+            const runs = state.attacks.filter(
+                (attack) =>
+                    String(attack.technique_id || "")
+                        .trim()
+                        .toUpperCase() === techniqueId
+            );
+            const coverage = getTechniqueCoverage(runs);
 
-    state.attacks.forEach((attack) => {
-        const techniqueId = String(
-            attack.technique_id || ""
-        ).trim().toUpperCase();
-
-        // Only include valid MITRE ATT&CK technique IDs.
-        // Example: T1059 or T1059.001.
-        if (!/^T\d{4}(?:\.\d{3})?$/.test(techniqueId)) {
-            return;
-        }
-
-        if (!techniques.has(techniqueId)) {
-            techniques.set(techniqueId, {
+            return {
                 technique_id: techniqueId,
-                technique_name: attack.technique_name || "Unknown",
-                attack_count: 0
-            });
+                technique_name: techniqueName,
+                run_count: sourceError("attacks") ? "—" : runs.length,
+                coverage_status: coverage.status,
+                detection_summary: coverage.detectionSummary
+            };
         }
+    );
 
-        const entry = techniques.get(techniqueId);
-
-        entry.attack_count += 1;
-
-        if (
-            entry.technique_name === "Unknown" &&
-            attack.technique_name
-        ) {
-            entry.technique_name = attack.technique_name;
-        }
-    });
-
-    const techniqueRecords = Array.from(techniques.values())
-        .sort((a, b) =>
-            a.technique_id.localeCompare(b.technique_id)
-        );
-
-    setText("mitre-technique-count", techniqueRecords.length);
-    setText("mitre-attack-count", state.attacks.length);
+    const testedTechniqueCount = sourceError("attacks")
+        ? "—"
+        : techniqueRecords.filter((item) => item.run_count > 0).length;
+    setText("mitre-technique-count", testedTechniqueCount);
+    setText(
+        "mitre-attack-count",
+        sourceError("attacks") ? "—" : state.attacks.length
+    );
 
     renderTable(
         "mitre-table",
@@ -1026,9 +1458,17 @@ function renderMitreCoverage() {
         [
             { key: "technique_id" },
             { key: "technique_name" },
-            { key: "attack_count" }
+            { key: "run_count" },
+            {
+                render: (item) =>
+                    statusBadge(item.coverage_status, item.detection_summary)
+            },
+            { key: "detection_summary" }
         ],
-        "No MITRE ATT&CK technique IDs found in recorded attack simulations."
+        emptyMessage(
+            "attacks",
+            "No configured MITRE scenarios are available."
+        )
     );
 }
 
@@ -1041,8 +1481,14 @@ function renderMitreCoverage() {
             String(rule.status || "").toLowerCase() === "candidate"
         );
 
-        setText("rules-total", state.rules.length);
-        setText("rules-candidate", candidateRules.length);
+        setText(
+            "rules-total",
+            sourceError("rules") ? "—" : state.rules.length
+        );
+        setText(
+            "rules-candidate",
+            sourceError("rules") ? "—" : candidateRules.length
+        );
 
         renderTable(
             "ai-rules-table",
@@ -1064,7 +1510,10 @@ function renderMitreCoverage() {
                         formatDate(item.created_at)
                 }
             ],
-            "No AI detection rules available."
+            emptyMessage(
+                "rules",
+                "No AI detection rules available."
+            )
         );
 
         // Add a selectable rule detail action to each row.
@@ -1148,7 +1597,9 @@ function renderEvaluations() {
     const hasComputedMetrics = (item) =>
         isEvaluationCompleted(item) &&
         item.evaluation_details?.evaluation_method ===
-            "validated_spl_filter_replayed_on_labeled_journal_samples" &&
+            "splunk_rest_attack_run_window_holdout" &&
+        item.evaluation_details?.evaluation_scope ===
+            "attack_run_grouped_train_test" &&
         item.evaluation_details?.generalization_claim === false;
     const metric = (item, key) => {
         const value = item.evaluation_details?.metrics?.[key];
@@ -1158,28 +1609,167 @@ function renderEvaluations() {
             ? formatPercentage(value)
             : "Not measured";
     };
+    const independentGroups = (item) => {
+        const details = item.evaluation_details || {};
+        const windows = details.windows;
+        const split = details.train_test_split || {};
+        if (
+            !hasComputedMetrics(item) ||
+            !Array.isArray(windows) ||
+            windows.length === 0 ||
+            !Array.isArray(split.train_attack_run_ids)
+        ) {
+            return "Unavailable";
+        }
 
-    setText("evaluation-total", state.evaluations.length);
-    setText("evaluation-completed", completed.length);
-    setText("comparison-total", state.comparisons.length);
+        const testLabels = new Map();
+        windows.forEach((window) => {
+            if (window.attack_run_id === null || window.attack_run_id === undefined) {
+                return;
+            }
+            if (window.label === "attack" || window.label === "benign") {
+                const runId = String(window.attack_run_id);
+                if (!testLabels.has(runId)) {
+                    testLabels.set(runId, new Set());
+                }
+                testLabels.get(runId).add(window.label);
+            }
+        });
+
+        const labelsByRun = new Map();
+        if (Array.isArray(details.labels)) {
+            details.labels.forEach((label) => {
+                if (
+                    label.attack_run_id === null ||
+                    label.attack_run_id === undefined ||
+                    typeof label.is_positive !== "boolean"
+                ) {
+                    return;
+                }
+                const runId = String(label.attack_run_id);
+                if (!labelsByRun.has(runId)) labelsByRun.set(runId, new Set());
+                labelsByRun.get(runId).add(label.is_positive);
+            });
+        }
+
+        const trainRunIds = new Set(
+            split.train_attack_run_ids.map(String)
+        );
+        let trainAttackCount = 0;
+        let trainBenignCount = 0;
+        let trainCountsAvailable = trainRunIds.size > 0;
+        trainRunIds.forEach((runId) => {
+            const labels = labelsByRun.get(runId);
+            if (!labels || labels.size !== 1) {
+                trainCountsAvailable = false;
+                return;
+            }
+            if (labels.has(true)) {
+                trainAttackCount += 1;
+            } else {
+                trainBenignCount += 1;
+            }
+        });
+
+        const testRunIds = Array.isArray(split.test_attack_run_ids)
+            ? new Set(split.test_attack_run_ids.map(String))
+            : null;
+        const testCountsAvailable = testRunIds !== null &&
+            testRunIds.size === testLabels.size &&
+            Array.from(testRunIds).every((runId) =>
+                testLabels.has(runId) &&
+                testLabels.get(runId).size === 1
+            );
+        const testRunLabels = Array.from(testLabels.values())
+            .flatMap((labels) => Array.from(labels));
+        const testAttackCount = testRunLabels
+            .filter((label) => label === "attack").length;
+        const testBenignCount = testRunLabels
+            .filter((label) => label === "benign").length;
+        const testSummary = testCountsAvailable
+            ? `${testAttackCount} attack / ${testBenignCount} benign`
+            : "counts unavailable";
+        const trainSummary = trainCountsAvailable
+            ? `${trainAttackCount} attack / ${trainBenignCount} benign`
+            : "class counts unavailable";
+        return `Test: ${testSummary}; train: ${trainSummary}`;
+    };
+    const modelSource = (item) => {
+        const rule = state.rules.find(
+            (candidate) => String(candidate.id) === String(item.ai_rule_id)
+        );
+        if (!rule) return "Rule/model attribution unavailable";
+        return [
+            safeValue(rule.generated_by, "Source unavailable"),
+            rule.model_name || null
+        ].filter(Boolean).join(" · ");
+    };
+    const datasetLimitations = (item) => {
+        const details = item.evaluation_details || {};
+        const parts = [];
+        if (details.generalization_claim === false) {
+            parts.push("Exploratory; no generalization claim");
+        } else if (details.generalization_claim === true) {
+            parts.push("Generalization claim recorded");
+        } else {
+            parts.push("Generalization scope unavailable");
+        }
+        if (details.evaluation_scope) {
+            parts.push(String(details.evaluation_scope).replace(/_/g, " "));
+        }
+        if (details.actual_lab_events === true) {
+            parts.push("Actual lab events");
+        }
+        return parts.join("; ");
+    };
+    const evaluationDisplayStatus = (item) => {
+        const status = String(item.evaluation_status || "").toLowerCase();
+        if (status === "completed" && !item.evaluated_at) {
+            return statusBadge("Completion unverified");
+        }
+        if (status !== "completed") {
+            return createStatusElement(item.evaluation_status || "Unverified");
+        }
+        const metrics = item.evaluation_details?.metrics || {};
+        const hasMetric = [
+            "precision",
+            "recall",
+            "f1_score",
+            "false_positive_rate",
+            "accuracy"
+        ].some((key) =>
+            typeof metrics[key] === "number" &&
+            Number.isFinite(metrics[key])
+        );
+        const hasWindows = Array.isArray(item.evaluation_details?.windows)
+            && item.evaluation_details.windows.length > 0;
+        return statusBadge(
+            hasComputedMetrics(item) && hasMetric && hasWindows
+                ? "Exploratory metrics computed"
+                : "Metrics unavailable"
+        );
+    };
+
+    setText(
+        "evaluation-total",
+        sourceError("evaluations") ? "—" : state.evaluations.length
+    );
+    setText(
+        "evaluation-completed",
+        sourceError("evaluations") ? "—" : completed.length
+    );
+    setText(
+        "comparison-total",
+        sourceError("comparisons") ? "—" : state.comparisons.length
+    );
 
     renderTable(
         "evaluations-table",
         state.evaluations,
         [
             { key: "id" },
-            { key: "attack_run_id" },
-            { key: "ai_rule_id" },
-
-            {
-                render: (item) =>
-                    metric(item, "recall")
-            },
-
-            {
-                render: (item) =>
-                    metric(item, "false_positive_rate")
-            },
+            { render: modelSource },
+            { render: independentGroups },
 
             {
                 render: (item) => metric(item, "precision")
@@ -1194,17 +1784,11 @@ function renderEvaluations() {
             },
 
             {
-                render: (item) => metric(item, "accuracy")
+                render: (item) => metric(item, "false_positive_rate")
             },
 
             {
-                render: (item) => {
-                    if (!hasComputedMetrics(item)) return "Unverified";
-
-                    return String(
-                        item.evaluation_details.evaluation_scope || "Smoke test"
-                    ).replace(/_/g, " ");
-                }
+                render: (item) => metric(item, "accuracy")
             },
 
             {
@@ -1233,21 +1817,14 @@ function renderEvaluations() {
                 }
             },
 
-            {
-                render: (item) =>
-                    !isEvaluationCompleted(item) ||
-                    item.evaluation_details?.time_to_detect_measured !== true ||
-                    item.time_to_detect == null
-                        ? "Not measured"
-                        : `${item.time_to_detect} s`
-            },
+            { render: datasetLimitations },
 
-            {
-                render: (item) =>
-                    createStatusElement(item.evaluation_status)
-            }
+            { render: evaluationDisplayStatus }
         ],
-        "No evaluation records available."
+        emptyMessage(
+            "evaluations",
+            "No evaluation records available."
+        )
     );
 
     renderTable(
@@ -1305,7 +1882,10 @@ function renderEvaluations() {
                     formatDate(item.compared_at)
             }
         ],
-        "No baseline comparison records available."
+        emptyMessage(
+            "comparisons",
+            "No baseline comparison records available."
+        )
     );
 }
 
@@ -1328,9 +1908,18 @@ function renderResponses() {
         );
     });
 
-    setText("response-total", state.responses.length);
-    setText("response-completed", completedResponses.length);
-    setText("recovery-total", state.recoveries.length);
+    setText(
+        "response-total",
+        sourceError("responses") ? "—" : state.responses.length
+    );
+    setText(
+        "response-completed",
+        sourceError("responses") ? "—" : completedResponses.length
+    );
+    setText(
+        "recovery-total",
+        sourceError("recoveries") ? "—" : state.recoveries.length
+    );
 
     renderTable(
         "responses-table",
@@ -1343,56 +1932,58 @@ function renderResponses() {
 
             {
                 render: (item) =>
-                    formatPercentage(item.confidence_score)
+                    statusBadge(
+                        item.result_details?.approval_required === true
+                            ? "Required"
+                            : item.result_details?.approval_required === false
+                                ? "Not required"
+                                : "Unavailable",
+                        "Approval requirement recorded by the response service."
+                    )
             },
 
             {
                 render: (item) => {
                     const details = item.result_details || {};
-
-                    if (
-                        details.test_only === true &&
+                    const status = String(
+                        item.execution_status || ""
+                    ).toLowerCase();
+                    let label;
+                    if (details.test_only === true) {
+                        label = details.action_executed === true
+                            ? "Test only; action executed"
+                            : "Test only; not executed";
+                    } else if (
+                        status === "completed" &&
+                        details.action_executed === true &&
+                        item.executed_at
+                    ) {
+                        label = "Executed";
+                    } else if (
+                        status === "completed" ||
+                        details.action_executed === true
+                    ) {
+                        label = "Execution unverified";
+                    } else if (
+                        details.approval_required === true &&
                         details.action_executed !== true
                     ) {
-                        return createStatusElement(
-                            "Test-only — not executed"
-                        );
+                        label = "Pending approval";
+                    } else if (details.action_executed === false) {
+                        label = "Not executed";
+                    } else {
+                        label = formatStatus(status || "Unavailable");
                     }
-
-                    if (details.approval_required === true) {
-                        return createStatusElement(
-                            "Awaiting approval — not executed"
-                        );
-                    }
-
-                    if (details.action_executed === false) {
-                        return createStatusElement(
-                            "Not executed"
-                        );
-                    }
-
-                    if (
-                        String(item.execution_status || "").toLowerCase() === "completed" &&
-                        (
-                            details.action_executed !== true ||
-                            !item.executed_at
-                        )
-                    ) {
-                        return createStatusElement(
-                            "Execution unverified"
-                        );
-                    }
-
-                    if (details.test_only === true) {
-                        return createStatusElement(
-                            "Test-only — action executed"
-                        );
-                    }
-
-                    return createStatusElement(
-                        item.execution_status || "Unknown"
+                    return statusBadge(
+                        label,
+                        `Recorded execution status: ${safeValue(item.execution_status, "unavailable")}`
                     );
                 }
+            },
+
+            {
+                render: (item) =>
+                    formatPercentage(item.confidence_score)
             },
 
             {
@@ -1400,7 +1991,10 @@ function renderResponses() {
                     formatDate(item.executed_at)
             }
         ],
+        emptyMessage(
+        "responses",
         "No auto-response records available."
+        )
     );
 
     renderTable(
@@ -1424,10 +2018,9 @@ function renderResponses() {
                     }
 
                     if (details.snapshot_retained === false) {
-                        return createStatusElement(
-                            details.restoration_executed === true
-                                ? "Removed after verified restore"
-                                : "Not present"
+                        return statusBadge(
+                            "Removed",
+                            "The snapshot is no longer retained."
                         );
                     }
 
@@ -1458,30 +2051,34 @@ function renderResponses() {
                     }
 
                     if (
-                        String(item.recovery_status || "").toLowerCase() === "completed" &&
-                        (
-                            details.restoration_executed !== true ||
-                            !item.completed_at
-                        )
-                    ) {
-                        return createStatusElement(
-                            "Restoration unverified"
-                        );
-                    }
-
-                    if (
-                        details.test_only === true &&
                         details.restoration_executed === true &&
                         details.post_restore_verified === true &&
                         item.completed_at
                     ) {
-                        return createStatusElement(
-                            "Test restore verified"
+                        return statusBadge(
+                            "Post-restore verified",
+                            "The target state was checked after snapshot restoration."
                         );
                     }
 
-                    return createStatusElement(
-                        item.recovery_status || "Unknown"
+                    if (details.restoration_executed === true) {
+                        return statusBadge(
+                            details.post_restore_verified === false
+                                ? "Post-restore verification failed"
+                                : "Post-restore verification unavailable"
+                        );
+                    }
+
+                    if (
+                        String(item.recovery_status || "").toLowerCase()
+                        === "failed"
+                    ) {
+                        return createStatusElement("Failed");
+                    }
+
+                    return statusBadge(
+                        "Restoration unverified",
+                        `Recorded recovery status: ${safeValue(item.recovery_status, "unavailable")}`
                     );
                 }
             },
@@ -1496,7 +2093,10 @@ function renderResponses() {
                     formatDate(item.completed_at)
             }
         ],
-        "No recovery records available."
+        emptyMessage(
+            "recoveries",
+            "No recovery records available."
+        )
     );
 }
 
@@ -1506,7 +2106,10 @@ function renderResponses() {
     // --------------------------------------------------
 
     function renderLogs() {
-        setText("logs-total", state.logs.length);
+        setText(
+            "logs-total",
+            sourceError("logs") ? "—" : state.logs.length
+        );
 
         const attacksById = new Map(
             state.attacks.map((attack) => [String(attack.id), attack])
@@ -1583,7 +2186,10 @@ function renderResponses() {
                         formatDate(item.timestamp)
                 }
             ],
-            "No security log samples available."
+            emptyMessage(
+                "logs",
+                "No security log samples available."
+            )
         );
     }
 
@@ -1632,7 +2238,7 @@ function renderResponses() {
 
         if (state.errors.length === 0) {
             message.textContent = "Dashboard data loaded successfully.";
-            message.className = "dashboard-message success";
+            message.className = "dashboard-message show success";
             return;
         }
 
@@ -1649,7 +2255,7 @@ function renderResponses() {
 
         message.appendChild(heading);
         message.appendChild(details);
-        message.className = "dashboard-message error";
+        message.className = "dashboard-message show error";
     }
 
     // --------------------------------------------------
@@ -1669,11 +2275,18 @@ function renderResponses() {
         renderResponses();
         renderLogs();
 
-        window.DashboardCharts.renderAttackStatus(state.attacks);
-        window.DashboardCharts.renderFailedRunReasons(state.attacks);
+        window.DashboardCharts.renderAttackStatus(
+            state.attacks,
+            Boolean(sourceError("attacks"))
+        );
+        window.DashboardCharts.renderFailedRunReasons(
+            state.attacks,
+            Boolean(sourceError("attacks"))
+        );
 
         window.DashboardCharts.renderEvaluationMetrics(
-            state.evaluations
+            state.evaluations,
+            Boolean(sourceError("evaluations"))
         );
 
         updateConnectionStatus();
@@ -1763,7 +2376,7 @@ function renderResponses() {
 
         if (message) {
             message.textContent = "Loading dashboard data...";
-            message.className = "dashboard-message";
+            message.className = "dashboard-message show loading";
         }
 
         try {
@@ -1786,6 +2399,7 @@ function renderResponses() {
         setupNavigation();
         setupRuleSelection();
         setupSystemRegistration();
+        setupManagedVMProvision();
         setupManagedVMDestroy();
         setupControlledSimulation();
 

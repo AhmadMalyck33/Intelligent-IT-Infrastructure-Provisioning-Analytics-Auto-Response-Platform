@@ -130,6 +130,70 @@ def test_delete_system(client):
     assert get_response.status_code == 404
 
 
+def test_dashboard_vm_provisioning_starts_only_local_provisioner(
+    client,
+    monkeypatch,
+):
+    calls = []
+    monkeypatch.setattr(
+        system_routes,
+        "start_managed_vm_provisioner",
+        lambda: calls.append("started"),
+    )
+
+    response = client.post("/api/systems/virtual-machines/provision")
+
+    assert response.status_code == 202
+    assert response.get_json()["status"] == "started"
+    assert "PowerShell" in response.get_json()["message"]
+    assert calls == ["started"]
+
+
+def test_dashboard_vm_provisioning_rejects_remote_clients(
+    client,
+    monkeypatch,
+):
+    calls = []
+    monkeypatch.setattr(
+        system_routes,
+        "start_managed_vm_provisioner",
+        lambda: calls.append("started"),
+    )
+
+    response = client.post(
+        "/api/systems/virtual-machines/provision",
+        environ_base={"REMOTE_ADDR": "192.168.56.1"},
+    )
+
+    assert response.status_code == 403
+    assert calls == []
+
+
+def test_dashboard_vm_provisioning_returns_stable_error(
+    client,
+    monkeypatch,
+):
+    def fail_to_launch():
+        raise system_routes.ManagedVMError(
+            "C:\\private\\powershell.exe failed with internal details"
+        )
+
+    monkeypatch.setattr(
+        system_routes,
+        "start_managed_vm_provisioner",
+        fail_to_launch,
+    )
+
+    response = client.post("/api/systems/virtual-machines/provision")
+
+    assert response.status_code == 503
+    assert response.get_json()["error"] == "vm_provisioning_start_failed"
+    assert response.get_json()["message"] == (
+        "The local VM provisioner could not be started."
+    )
+    assert "C:\\private" not in response.get_data(as_text=True)
+
+
 def test_destroy_managed_vm_requires_exact_confirmation(client, monkeypatch):
     created = client.post("/api/systems/", json={
         "name": "Managed-Target02",

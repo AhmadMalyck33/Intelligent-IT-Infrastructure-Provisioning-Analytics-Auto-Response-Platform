@@ -23,6 +23,13 @@ from app.services.splunk_hec_service import (
 
 SCENARIO_START = "2026-12-04T12:00:00.123456Z"
 SCENARIO_END = "2026-12-04T12:00:01.654321Z"
+SCENARIO_START_DATETIME = datetime.strptime(
+    SCENARIO_START,
+    "%Y-%m-%dT%H:%M:%S.%fZ",
+).replace(tzinfo=timezone.utc)
+SCENARIO_EVENT_TIMESTAMP = str(
+    int(SCENARIO_START_DATETIME.timestamp() * 1_000_000)
+)
 
 
 def create_lab_target(client, ip_address="192.168.56.30"):
@@ -74,7 +81,13 @@ def create_managed_lab_target(
     return response.get_json()["system"]["id"]
 
 
-def install_vagrant_mock(monkeypatch, app, tmp_path, with_event=True):
+def install_vagrant_mock(
+    monkeypatch,
+    app,
+    tmp_path,
+    with_event=True,
+    audit_events=None,
+):
     app.config["VAGRANT_EXECUTABLE"] = "vagrant"
     app.config["VAGRANT_LAB_DIR"] = str(tmp_path)
     app.config["MULTI_MACHINE_VAGRANT_LAB_DIR"] = str(tmp_path)
@@ -102,12 +115,19 @@ def install_vagrant_mock(monkeypatch, app, tmp_path, with_event=True):
 
     def fake_restore(context, splunk_delivery):
         recovery = context["recovery"]
-        retained = splunk_delivery["status"] != "acknowledged"
+        retained = (
+            splunk_delivery["status"] != "acknowledged"
+            or splunk_delivery.get("evidence_verified") is False
+        )
         recovery.recovery_status = "completed"
         recovery.recovery_details = {
             "snapshot_retained": retained,
             "post_restore_verified": True,
             "splunk_delivery_status": splunk_delivery["status"],
+            "evidence_verified": splunk_delivery.get(
+                "evidence_verified",
+                True,
+            ),
         }
         db.session.commit()
         return recovery
@@ -136,6 +156,10 @@ def install_vagrant_mock(monkeypatch, app, tmp_path, with_event=True):
             for line in remote_command.splitlines():
                 if line.startswith("run_tag="):
                     marker_data["tag"] = shlex.split(
+                        line.split("=", 1)[1]
+                    )[0]
+                elif line.startswith("run_id="):
+                    marker_data["execution_id"] = shlex.split(
                         line.split("=", 1)[1]
                     )[0]
                 elif line.startswith("marker="):
@@ -172,7 +196,27 @@ def install_vagrant_mock(monkeypatch, app, tmp_path, with_event=True):
             return subprocess.CompletedProcess(
                 command,
                 0,
-                stdout=marker_data["username"] + "\n",
+                stdout=(
+                    marker_data["username"] + "\n"
+                    f"INFRASECURE_RUN_START={SCENARIO_START}\n"
+                    f"INFRASECURE_RUN_END={SCENARIO_END}\n"
+                ),
+                stderr="",
+            )
+
+        if "SYSLOG_FACILITY=22" in remote_command:
+            events = (
+                audit_events(marker_data)
+                if callable(audit_events)
+                else audit_events or []
+            )
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                stdout="".join(
+                    json.dumps(event) + "\n"
+                    for event in events
+                ),
                 stderr="",
             )
 
@@ -184,7 +228,7 @@ def install_vagrant_mock(monkeypatch, app, tmp_path, with_event=True):
                     + " from 127.0.0.1 port 41111"
                 ),
                 "SYSLOG_IDENTIFIER": "sshd",
-                "__REALTIME_TIMESTAMP": "1796250000000000",
+                "__REALTIME_TIMESTAMP": SCENARIO_EVENT_TIMESTAMP,
                 "_HOSTNAME": hostname,
                 "PRIORITY": "4",
             }
@@ -199,7 +243,7 @@ def install_vagrant_mock(monkeypatch, app, tmp_path, with_event=True):
         event = {
             "MESSAGE": marker_data["marker"],
             "SYSLOG_IDENTIFIER": marker_data["tag"],
-            "__REALTIME_TIMESTAMP": "1796250000000000",
+            "__REALTIME_TIMESTAMP": SCENARIO_EVENT_TIMESTAMP,
             "_HOSTNAME": hostname,
             "PRIORITY": "6",
         }
@@ -247,6 +291,15 @@ def test_safe_shell_simulation_records_verified_run_logs_and_splunk_ack(
     result = response.get_json()
     run = result["attack_run"]
     assert run["execution_status"] == "completed"
+    assert len(run["execution_id"]) == 32
+    assert run["evidence_status"] == "marker_only"
+    assert result["evidence"]["execution"]["status"] == "verified"
+    assert result["evidence"]["journal_evidence"]["status"] == "marker_collected"
+    assert result["evidence"]["auditd_evidence"]["status"] == "not_required"
+    assert (
+        "generic_marker_is_not_independent_action_evidence"
+        in result["evidence"]["missing_evidence_reasons"]
+    )
     assert run["technique_id"] == "T1059.004"
     assert run["test_name"] == "test_safe_shell_telemetry"
     assert run["started_at"].startswith("2026-12-04T12:00:00.123456")
@@ -267,7 +320,8 @@ def test_safe_shell_simulation_records_verified_run_logs_and_splunk_ack(
     assert forwarded_event["test_only"] is False
     recovery = result["recovery"]
     assert recovery["recovery_status"] == "completed"
-    assert recovery["recovery_details"]["snapshot_retained"] is False
+    assert recovery["recovery_details"]["snapshot_retained"] is True
+    assert recovery["recovery_details"]["evidence_verified"] is False
     assert recovery["recovery_details"]["post_restore_verified"] is True
 
     stored_log = LogSample.query.filter_by(
@@ -283,7 +337,7 @@ def test_safe_shell_simulation_records_verified_run_logs_and_splunk_ack(
     assert db.session.get(AttackRun, run["id"]).execution_status == "completed"
 
 
-def test_safe_shell_simulation_fails_without_matching_journal_evidence(
+def test_missing_marker_is_recorded_without_claiming_scenario_failure(
     app,
     client,
     monkeypatch,
@@ -302,19 +356,18 @@ def test_safe_shell_simulation_fails_without_matching_journal_evidence(
         "scenario": "safe_shell_telemetry",
     })
 
-    assert response.status_code == 502
+    assert response.status_code == 201
     result = response.get_json()
-    assert result["error"] == "simulation_failed"
-    assert result["message"] == (
-        "The controlled simulation could not be completed."
+    run = result["attack_run"]
+    assert run["execution_status"] == "completed"
+    assert run["evidence_status"] == "missing"
+    assert "journal_marker_evidence_missing" in (
+        run["evidence_details"]["missing_evidence_reasons"]
     )
-    assert "recovery_details" not in result["recovery"]
-    run = response.get_json()["attack_run"]
-    assert run["execution_status"] == "failed"
-    assert run["failure_reason"] == "evidence_error"
     assert run["started_at"] is not None
     assert run["completed_at"] is not None
-    assert response.get_json()["recovery"]["recovery_status"] == "completed"
+    assert result["recovery"]["recovery_status"] == "completed"
+    assert result["splunk_delivery"]["status"] == "not_attempted"
     assert LogSample.query.filter_by(attack_run_id=run["id"]).count() == 0
 
 
@@ -386,14 +439,14 @@ def test_single_ssh_auth_failure_is_recorded_without_false_mitre_mapping(
     stored_log = LogSample.query.filter_by(
         attack_run_id=run["id"]
     ).one()
-    assert stored_log.event_type == "authentication_failure"
+    assert stored_log.event_type == "authentication_failure_journal"
     assert stored_log.parsed_data["technique_id"] == "UNMAPPED"
     assert stored_log.parsed_data["journal_event"]["MESSAGE"].startswith(
         "Invalid user infra-"
     )
 
 
-def test_single_ssh_auth_failure_fails_without_target_auth_log_evidence(
+def test_missing_ssh_auth_log_does_not_claim_telemetry_verification(
     app,
     client,
     monkeypatch,
@@ -412,13 +465,252 @@ def test_single_ssh_auth_failure_fails_without_target_auth_log_evidence(
         "scenario": "single_ssh_auth_failure",
     })
 
-    assert response.status_code == 502
-    run = response.get_json()["attack_run"]
-    assert run["execution_status"] == "failed"
-    assert run["failure_reason"] == "evidence_error"
+    assert response.status_code == 201
+    result = response.get_json()
+    run = result["attack_run"]
+    assert run["execution_status"] == "completed"
+    assert run["evidence_status"] == "missing"
+    assert "ssh_authentication_journal_evidence_missing" in (
+        run["evidence_details"]["missing_evidence_reasons"]
+    )
+    assert result["recovery"]["recovery_status"] == "completed"
     assert run["started_at"] is not None
     assert run["completed_at"] is not None
     assert LogSample.query.filter_by(attack_run_id=run["id"]).count() == 0
+
+
+def test_action_specific_auditd_evidence_is_correlated_and_deduplicated(
+    app,
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    system_id = create_lab_target(client)
+
+    def audit_events(marker_data):
+        event = {
+            "MESSAGE": (
+                "type=EXECVE msg=audit(1796385600.123456:810): argc=3 "
+                'a0="getent" a1="passwd" a2="root" pid=4812 '
+                'ppid=4700 comm="getent" exe="/usr/bin/getent" '
+                'key="infrasecure_execve"'
+            ),
+            "SYSLOG_FACILITY": "22",
+            "_HOSTNAME": "fyp-linux-target",
+            "__REALTIME_TIMESTAMP": SCENARIO_EVENT_TIMESTAMP,
+            "__CURSOR": "audit-cursor-810",
+        }
+        assert marker_data["execution_id"]
+        return [event, dict(event)]
+
+    install_vagrant_mock(
+        monkeypatch,
+        app,
+        tmp_path,
+        audit_events=audit_events,
+    )
+    forwarded = []
+    monkeypatch.setattr(
+        SplunkHecService,
+        "send_event",
+        lambda event, host, timestamp: (
+            forwarded.append(event) or {"status": "acknowledged"}
+        ),
+    )
+
+    response = client.post("/api/attack-runs/simulate", json={
+        "system_id": system_id,
+        "scenario": "account_discovery",
+    })
+
+    assert response.status_code == 201
+    result = response.get_json()
+    run = result["attack_run"]
+    assert run["execution_status"] == "completed"
+    assert run["evidence_status"] == "verified"
+    assert len(run["execution_id"]) == 32
+    assert result["evidence"]["execution"]["status"] == "verified"
+    assert result["evidence"]["auditd_evidence"]["status"] == "action_verified"
+    assert result["evidence"]["auditd_evidence"]["matched_event_groups"] == 1
+    assert result["evidence"]["auditd_evidence"]["audit_event_ids"] == ["810"]
+    audit_log = LogSample.query.filter_by(
+        attack_run_id=run["id"],
+        event_type="controlled_simulation_auditd",
+    ).one()
+    assert audit_log.parsed_data["execution_id"] == run["execution_id"]
+    assert audit_log.parsed_data["evidence_source"] == "auditd"
+    assert audit_log.parsed_data["audit_metadata"]["audit_event_id"] == "810"
+    assert audit_log.parsed_data["audit_metadata"]["process_metadata"] == {
+        "pid": "4812",
+        "ppid": "4700",
+        "comm": "getent",
+        "exe": "/usr/bin/getent",
+    }
+    forwarded_audit = next(
+        event for event in forwarded
+        if event["evidence_source"] == "auditd"
+    )
+    assert forwarded_audit["execution_id"] == run["execution_id"]
+    assert forwarded_audit["audit_metadata"]["audit_event_id"] == "810"
+    assert result["evidence"]["splunk_delivery"]["status"] == "acknowledged"
+
+
+def test_action_audit_evidence_is_partial_when_signature_does_not_match(
+    app,
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    system_id = create_lab_target(client)
+    install_vagrant_mock(
+        monkeypatch,
+        app,
+        tmp_path,
+        audit_events=[{
+            "MESSAGE": (
+                "type=EXECVE msg=audit(1796385600.123456:811): argc=2 "
+                'a0="uname" a1="--all"'
+            ),
+            "SYSLOG_FACILITY": "22",
+            "_HOSTNAME": "fyp-linux-target",
+            "__REALTIME_TIMESTAMP": SCENARIO_EVENT_TIMESTAMP,
+        }],
+    )
+    monkeypatch.setattr(
+        SplunkHecService,
+        "send_event",
+        lambda *args, **kwargs: {"status": "acknowledged"},
+    )
+
+    response = client.post("/api/attack-runs/simulate", json={
+        "system_id": system_id,
+        "scenario": "account_discovery",
+    })
+
+    assert response.status_code == 201
+    result = response.get_json()
+    assert result["attack_run"]["execution_status"] == "completed"
+    assert result["attack_run"]["evidence_status"] == "partial"
+    assert result["evidence"]["auditd_evidence"]["candidate_event_count"] == 1
+    assert (
+        "scenario_specific_audit_signature_not_matched"
+        in result["evidence"]["missing_evidence_reasons"]
+    )
+
+
+def test_unrelated_host_audit_event_does_not_verify_scenario(
+    app,
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    system_id = create_lab_target(client)
+
+    def audit_events(marker_data):
+        return [{
+            "MESSAGE": (
+                "type=EXECVE msg=audit(1796385600.123456:812): argc=3 "
+                'a0="getent" a1="passwd" a2="root"'
+            ),
+            "SYSLOG_FACILITY": "22",
+            "_HOSTNAME": "other-lab-host",
+            "__REALTIME_TIMESTAMP": SCENARIO_EVENT_TIMESTAMP,
+        }]
+
+    install_vagrant_mock(
+        monkeypatch,
+        app,
+        tmp_path,
+        audit_events=audit_events,
+    )
+    monkeypatch.setattr(
+        SplunkHecService,
+        "send_event",
+        lambda *args, **kwargs: {"status": "acknowledged"},
+    )
+
+    response = client.post("/api/attack-runs/simulate", json={
+        "system_id": system_id,
+        "scenario": "account_discovery",
+    })
+
+    assert response.status_code == 201
+    evidence = response.get_json()["evidence"]
+    assert evidence["verification_status"] == "marker_only"
+    assert evidence["rejected_events"]["host_mismatch"] == 1
+    assert (
+        "unrelated_host_or_out_of_window_events_rejected"
+        in evidence["missing_evidence_reasons"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "expected_status"),
+    [
+        (SCENARIO_EVENT_TIMESTAMP, "verified"),
+        (
+            str(int(datetime.strptime(
+                SCENARIO_END,
+                "%Y-%m-%dT%H:%M:%S.%fZ",
+            ).replace(tzinfo=timezone.utc).timestamp() * 1_000_000)),
+            "verified",
+        ),
+        (
+            str(int(SCENARIO_START_DATETIME.timestamp() * 1_000_000) - 1),
+            "missing",
+        ),
+        (
+            str(int(datetime.strptime(
+                SCENARIO_END,
+                "%Y-%m-%dT%H:%M:%S.%fZ",
+            ).replace(tzinfo=timezone.utc).timestamp() * 1_000_000) + 1),
+            "missing",
+        ),
+    ],
+)
+def test_audit_timestamp_window_is_inclusive_and_rejects_outside_events(
+    app,
+    timestamp,
+    expected_status,
+):
+    started_at = SCENARIO_START_DATETIME
+    completed_at = datetime.strptime(
+        SCENARIO_END,
+        "%Y-%m-%dT%H:%M:%S.%fZ",
+    ).replace(tzinfo=timezone.utc)
+    event = {
+        "MESSAGE": (
+            "type=EXECVE msg=audit(1796385600.123456:813): argc=3 "
+            'a0="getent" a1="passwd" a2="root"'
+        ),
+        "SYSLOG_FACILITY": "22",
+        "_HOSTNAME": "fyp-linux-target",
+        "__REALTIME_TIMESTAMP": timestamp,
+    }
+    collection = {
+        "execution": {
+            "status": "verified",
+            "provenance": "mock target command exit and timestamps",
+        },
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "evidence_key": "marker",
+        "journal_events": [],
+        "audit_events": [event],
+        "collection_errors": [],
+    }
+
+    with app.app_context():
+        details, _ = AttackSimulationService._assess_evidence(
+            scenario="account_discovery",
+            execution_id="a" * 32,
+            expected_host="fyp-linux-target",
+            started_at=started_at,
+            completed_at=completed_at,
+            collection=collection,
+        )
+
+    assert details["verification_status"] == expected_status
 
 
 def test_hec_failure_does_not_undo_verified_simulation(
@@ -451,6 +743,8 @@ def test_hec_failure_does_not_undo_verified_simulation(
     assert result["splunk_delivery"]["status"] == "failed"
     assert result["recovery"]["recovery_status"] == "completed"
     assert result["recovery"]["recovery_details"]["snapshot_retained"] is True
+    assert result["evidence"]["splunk_delivery"]["status"] == "failed"
+    assert result["attack_run"]["evidence_status"] == "marker_only"
     assert LogSample.query.filter_by(
         attack_run_id=result["attack_run"]["id"]
     ).count() == 1
@@ -629,7 +923,8 @@ def test_technique_scenario_records_metadata_and_cleanup(
     assert run["test_name"] == test_name
     assert run["started_at"].startswith("2026-12-04T12:00:00.123456")
     assert run["completed_at"].startswith("2026-12-04T12:00:01.654321")
-    assert len(calls) == 2
+    expected_audit_query = scenario != "safe_shell_telemetry"
+    assert len(calls) == (5 if expected_audit_query else 2)
     remote_script = calls[0][0][-1]
     assert "trap cleanup EXIT HUP INT TERM" in remote_script
     assert cleanup_evidence in remote_script
@@ -637,6 +932,8 @@ def test_technique_scenario_records_metadata_and_cleanup(
 
     stored_run = db.session.get(AttackRun, run["id"])
     assert stored_run.test_name == test_name
+    assert stored_run.evidence_status == "marker_only"
+    assert stored_run.evidence_details["execution"]["status"] == "verified"
 
 
 def test_temporary_account_scenario_uses_supported_username_length():
@@ -748,6 +1045,7 @@ def test_restoration_failure_reason_is_persisted(
     run = response.get_json()["attack_run"]
     assert run["execution_status"] == "failed"
     assert run["failure_reason"] == "recovery_error"
+    assert run["evidence_details"]["restoration"]["status"] == "failed"
     assert db.session.get(AttackRun, run["id"]).failure_reason == (
         "recovery_error"
     )

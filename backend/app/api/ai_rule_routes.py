@@ -11,6 +11,17 @@ from app.services.ai_detection_service import (
     SplunkRuleValidationError,
 )
 from app.services.ollama_service import OllamaError, OllamaService
+from app.services.smollm2_classifier_service import (
+    ARTIFACT_TYPE as LORA_ARTIFACT_TYPE,
+    ARTIFACT_VERSION as LORA_ARTIFACT_VERSION,
+    CLASSIFICATION_HEAD_ARTIFACT_TYPE,
+    CLASSIFICATION_HEAD_ARTIFACT_VERSION,
+    MODEL_ID as SMOLLM2_MODEL_ID,
+    MODEL_REVISION as SMOLLM2_MODEL_REVISION,
+    NAIVE_BAYES_ARTIFACT_TYPE,
+    NAIVE_BAYES_ARTIFACT_VERSION,
+    SmolLM2ClassifierService,
+)
 
 
 ai_rule_bp = Blueprint(
@@ -44,14 +55,87 @@ def ai_rule_to_dict(ai_rule):
 @ai_rule_bp.route("/model-status", methods=["GET"])
 def get_ollama_model_status():
     try:
-        return jsonify(OllamaService.get_status()), 200
+        status = OllamaService.get_status()
+        return jsonify(_with_model_architecture(status)), 200
     except OllamaError:
         current_app.logger.exception("Could not check the local Ollama model")
-        return jsonify({
+        status = {
             "status": "unavailable",
+            "configured_model": current_app.config.get("OLLAMA_MODEL"),
+            "model_available": False,
+            "available_models": [],
             "error": "ai_service_unavailable",
             "message": "The local AI service is unavailable.",
-        }), 503
+        }
+        return jsonify(_with_model_architecture(status)), 503
+
+
+def _with_model_architecture(ollama_status):
+    configured_model = ollama_status.get(
+        "configured_model",
+        current_app.config.get("OLLAMA_MODEL"),
+    )
+    model_available = ollama_status.get("model_available") is True
+    generator_status = (
+        "available"
+        if model_available
+        else "not_installed"
+        if ollama_status.get("status") != "unavailable"
+        else "unavailable"
+    )
+    return {
+        **ollama_status,
+        "models": {
+            "operational_rule_generator": {
+                "model_name": configured_model,
+                "model_revision": None,
+                "artifact_type": "ollama_local_model",
+                "artifact_version": None,
+                "status": generator_status,
+                "role": "candidate_rule_generation",
+            },
+            "optional_advisory_classifier": {
+                **SmolLM2ClassifierService.model_status(),
+                "role": "advisory_event_classification",
+            },
+            "offline_classification_head": {
+                "model_name": SMOLLM2_MODEL_ID,
+                "model_revision": SMOLLM2_MODEL_REVISION,
+                "artifact_type": CLASSIFICATION_HEAD_ARTIFACT_TYPE,
+                "artifact_version": CLASSIFICATION_HEAD_ARTIFACT_VERSION,
+                "status": "offline_not_served",
+                "role": "research_only",
+                "architecture": (
+                    "Frozen SmolLM2 final-prompt-token features with separate "
+                    "binary and conditional-category linear heads."
+                ),
+                "feature_extraction": (
+                    "Last non-padding final-layer hidden state at the "
+                    "assistant generation prefix."
+                ),
+            },
+            "offline_naive_bayes": {
+                "model_name": "Multinomial Naive Bayes",
+                "model_revision": None,
+                "artifact_type": NAIVE_BAYES_ARTIFACT_TYPE,
+                "artifact_version": NAIVE_BAYES_ARTIFACT_VERSION,
+                "status": "offline_not_served",
+                "role": "research_baseline",
+            },
+            "offline_lora_experiment": {
+                "model_name": SMOLLM2_MODEL_ID,
+                "model_revision": SMOLLM2_MODEL_REVISION,
+                "artifact_type": LORA_ARTIFACT_TYPE,
+                "artifact_version": LORA_ARTIFACT_VERSION,
+                "status": "offline_training_experiment",
+                "role": "research_only",
+                "note": (
+                    "The optional application classifier is a PEFT LoRA "
+                    "adapter, not the separate frozen classification head."
+                ),
+            },
+        },
+    }
 
 
 @ai_rule_bp.route("/analyze-event", methods=["POST"])

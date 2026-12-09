@@ -1,4 +1,5 @@
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -9,6 +10,69 @@ from flask import current_app
 
 class ManagedVMError(RuntimeError):
     pass
+
+
+def start_managed_vm_provisioner():
+    if platform.system() != "Windows":
+        raise ManagedVMError(
+            "The dashboard provisioner must run on the Windows VirtualBox host"
+        )
+
+    script_path = (
+        Path(__file__).resolve().parents[3]
+        / "infrastructure"
+        / "multi-machine"
+        / "Invoke-InfraSecureProvision.ps1"
+    )
+    if not script_path.is_file():
+        raise ManagedVMError("The InfraSecure VM provisioner was not found")
+
+    executable = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not executable:
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        candidate = (
+            Path(system_root)
+            / "System32"
+            / "WindowsPowerShell"
+            / "v1.0"
+            / "powershell.exe"
+        )
+        if candidate.is_file():
+            executable = str(candidate)
+    if not executable:
+        raise ManagedVMError("Windows PowerShell was not found on this host")
+
+    api_key = current_app.config.get("INFRASECURE_API_KEY")
+    if not isinstance(api_key, str) or not api_key.strip():
+        raise ManagedVMError("The provisioner API key is not configured")
+
+    environment = dict(os.environ)
+    environment["INFRASECURE_API_KEY"] = api_key
+    command = [
+        executable,
+        "-NoLogo",
+        "-NoProfile",
+        "-NoExit",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(script_path),
+        "-RequestedTargetCount",
+        "1",
+        "-Provision",
+    ]
+
+    try:
+        subprocess.Popen(
+            command,
+            cwd=str(script_path.parent),
+            env=environment,
+            creationflags=subprocess.CREATE_NEW_CONSOLE,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ManagedVMError(
+            "Windows PowerShell could not open the VM provisioner"
+        ) from error
 
 
 def destroy_managed_vm(machine_name):

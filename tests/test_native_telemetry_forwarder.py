@@ -54,7 +54,13 @@ def test_build_hec_payload_labels_audit_events_separately():
             "_HOSTNAME": "fyp-linux-target",
             "SYSLOG_FACILITY": "22",
             "SYSLOG_IDENTIFIER": "audispd",
-            "MESSAGE": "type=SYSCALL msg=audit(1796237884.007:42):",
+            "MESSAGE": (
+                'type=EXECVE msg=audit(1796237884.007:42): argc=2 '
+                'a0="useradd" a1="infra_sim_abc" pid=4812 ppid=4700 '
+                'comm="useradd" exe="/usr/sbin/useradd" '
+                'key="infrasecure_execve"'
+            ),
+            "_PID": "4812",
             "PRIORITY": "6",
         },
         "fyp_security",
@@ -64,6 +70,15 @@ def test_build_hec_payload_labels_audit_events_separately():
     assert payload["event"]["event_origin"] == "native_auditd"
     assert payload["event"]["systemd_unit"] == "auditd"
     assert payload["event"]["syslog_facility"] == "22"
+    assert payload["event"]["audit_event_id"] == "42"
+    assert payload["event"]["audit_type"] == "EXECVE"
+    assert payload["event"]["audit_process"] == {
+        "pid": "4812",
+        "ppid": "4700",
+        "comm": "useradd",
+        "exe": "/usr/sbin/useradd",
+    }
+    assert payload["event"]["audit_key"] == "infrasecure_execve"
 
 
 def test_build_hec_payload_rejects_journal_entries_without_cursor():

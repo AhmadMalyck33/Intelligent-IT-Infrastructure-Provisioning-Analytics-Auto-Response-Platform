@@ -21,6 +21,7 @@ if str(BACKEND_PATH) not in sys.path:
     sys.path.insert(0, str(BACKEND_PATH))
 
 from app import create_app
+from app.core.config import get_journal_source_pair
 from app.extensions import db
 from app.models import AttackRun, System
 from app.services.simulation_target_service import (
@@ -43,6 +44,14 @@ COMMON_MARKER_WORDS = (
     "test_name",
     "run_id",
 )
+COLLECTION_PROCESS_MARKERS = (
+    "journalctl",
+    "vagrant ssh",
+    "vagrant status",
+    "vagrant.exe",
+    "export_grouped_cv_events",
+    "collection process",
+)
 TIMESTAMP_PATTERN = re.compile(
     r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
     r"(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
@@ -52,6 +61,7 @@ SYSLOG_TIMESTAMP_PATTERN = re.compile(
     r"\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\b",
     re.IGNORECASE,
 )
+AUDIT_TIMESTAMP_PATTERN = re.compile(r"\bmsg=audit\([0-9.]+:\d+\)")
 RUN_UUID_PATTERN = re.compile(
     r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
     r"[0-9a-f]{4}-[0-9a-f]{12}\b",
@@ -83,13 +93,13 @@ class RunWindow:
 
 
 def is_benign_workload_run(run):
-    return (
-        str(run.technique_id or "").upper() == "BENIGN"
-        or run.test_name == "benign_admin_workload"
-        or str(run.attack_name or "").startswith(
+    return any((
+        str(run.technique_id or "").upper() == "BENIGN",
+        run.test_name == "benign_admin_workload",
+        str(run.attack_name or "").startswith(
             "benign_admin_workload:"
-        )
-    )
+        ),
+    ))
 
 
 def provenance_label(run):
@@ -97,7 +107,18 @@ def provenance_label(run):
         return None
     if str(run.technique_id or "").upper() == "BASELINE":
         return None
-    return "benign" if is_benign_workload_run(run) else "attack"
+    benign_signals = (
+        str(run.technique_id or "").upper() == "BENIGN",
+        run.test_name == "benign_admin_workload",
+        str(run.attack_name or "").startswith(
+            "benign_admin_workload:"
+        ),
+    )
+    if any(benign_signals) and not all(benign_signals):
+        raise ExportError(
+            f"Run {run.id} has inconsistent benign-workload provenance."
+        )
+    return "benign" if all(benign_signals) else "attack"
 
 
 def as_utc(value, field_name):
@@ -113,6 +134,15 @@ def make_run_window(run, system, target):
     if label is None:
         raise ExportError(
             f"Run {run.id} is not a completed attack or benign workload run."
+        )
+    if (
+        isinstance(run.id, bool)
+        or not isinstance(run.id, int)
+        or run.id <= 0
+        or run.system_id != system.id
+    ):
+        raise ExportError(
+            f"Run {run.id} has inconsistent run/system identifiers."
         )
     if (
         str(system.environment or "").lower() != "lab"
@@ -143,6 +173,11 @@ def make_run_window(run, system, target):
 
 
 def validate_non_overlapping_windows(windows, grace_seconds):
+    if grace_seconds < 0:
+        raise ExportError("The collection grace period cannot be negative.")
+    run_ids = [window.run_id for window in windows]
+    if len(run_ids) != len(set(run_ids)):
+        raise ExportError("Duplicate run identifiers were selected.")
     grace = timedelta(seconds=grace_seconds)
     ordered = sorted(windows, key=lambda window: (window.host, window.started_at))
     for previous, following in zip(ordered, ordered[1:]):
@@ -232,16 +267,54 @@ def events_in_window(events, window, grace_seconds):
     return selected
 
 
-def build_export_record(window, event):
+def build_export_record(
+    window,
+    event,
+    *,
+    hostnames=None,
+    marker_catalog=None,
+):
     message = event.get("MESSAGE")
     raw_event_text = message if isinstance(message, str) else ""
+    pair = get_journal_source_pair(event)
+    source = pair[1] if pair else None
+    unit = event.get("_SYSTEMD_UNIT")
+    facility = event.get("SYSLOG_FACILITY")
+    scenario_markers = sorted(marker_values(window))
+    host_catalog = sorted(hostnames or {window.host})
+    scenario_marker_catalog = sorted(
+        marker_catalog
+        if marker_catalog is not None
+        else scenario_markers
+    )
+    leakage_flags = scan_event_text(
+        raw_event_text,
+        window,
+        host_catalog,
+        marker_catalog=scenario_marker_catalog,
+    )
     return {
         "window_id": window.window_id,
         "group_id": window.run_id,
+        "run_id": window.run_id,
         "host": window.host,
-        "source": f"journald:{window.host}",
+        "event_host": event.get("_HOSTNAME"),
+        "source": source,
+        "journal_unit": unit if isinstance(unit, str) else "",
+        "journal_facility": str(facility) if facility is not None else "",
+        "event_id": event.get("__CURSOR"),
         "raw_event_text": raw_event_text,
         "label": window.label,
+        "provenance": (
+            "attack_run" if window.label == "attack"
+            else "benign_workload_run"
+        ),
+        "scenario_markers": scenario_markers,
+        "host_catalog": host_catalog,
+        "scenario_marker_catalog": scenario_marker_catalog,
+        "window_started_at": format_systemd_time(window.started_at),
+        "window_completed_at": format_systemd_time(window.completed_at),
+        "leakage_flags": sorted(leakage_flags),
     }
 
 
@@ -263,7 +336,6 @@ def scan_event_text(
     window,
     hostnames,
     marker_catalog=(),
-    run_ids=(),
 ):
     folded = text.casefold()
     flags = set()
@@ -274,25 +346,35 @@ def scan_event_text(
         flags.add("technique_or_scenario")
     if any(word in folded for word in COMMON_MARKER_WORDS):
         flags.add("marker_word")
-    known_run_ids = {str(window.run_id)}
-    known_run_ids.update(str(run_id) for run_id in run_ids)
+    if any(marker in folded for marker in COLLECTION_PROCESS_MARKERS):
+        flags.add("collection_process")
     if (
-        re.search(r"\brun[_ -]?id\s*=", folded)
-        or RUN_UUID_PATTERN.search(text)
-        or any(
-            re.search(rf"(?<!\d){re.escape(run_id)}(?!\d)", text)
-            for run_id in known_run_ids
+        re.search(
+            r"\b(?:run|group|attack[_ -]?run|execution)[_ -]?id\s*"
+            r"[:=]\s*[A-Za-z0-9-]+",
+            folded,
         )
+        or re.search(
+            r"\b(?:run|group|attack[_ -]?run|execution)\s+"
+            r"[A-Za-z0-9-]+\b",
+            folded,
+        )
+        or RUN_UUID_PATTERN.search(text)
     ):
         flags.add("run_id")
     if any(
-        hostname and hostname.casefold() in folded
+        hostname and re.search(
+            rf"(?<![A-Za-z0-9._-]){re.escape(hostname.casefold())}"
+            rf"(?![A-Za-z0-9._-])",
+            folded,
+        )
         for hostname in hostnames
     ):
         flags.add("hostname")
     if (
         TIMESTAMP_PATTERN.search(text)
         or SYSLOG_TIMESTAMP_PATTERN.search(text)
+        or AUDIT_TIMESTAMP_PATTERN.search(text)
     ):
         flags.add("timestamp")
     for value in (window.started_at, window.completed_at):
@@ -310,7 +392,6 @@ def summarize_leaks(records, windows, hostnames):
     marker_catalog = set().union(
         *(marker_values(window) for window in windows)
     )
-    run_ids = {window.run_id for window in windows}
     counts = {
         label: {
             "events": 0,
@@ -329,7 +410,6 @@ def summarize_leaks(records, windows, hostnames):
             window,
             hostnames,
             marker_catalog=marker_catalog,
-            run_ids=run_ids,
         )
         if flags:
             entry["events_with_flags"] += 1
@@ -363,16 +443,24 @@ def source_check(events_by_label, host_mismatches):
     per_label = {}
     mismatches = list(host_mismatches)
     fields_by_label = {}
+    event_sources_by_label = {}
     for label in ("attack", "benign"):
         events = events_by_label[label]
         missing = Counter()
         observed_fields = set()
+        event_sources = Counter()
         for event in events:
             observed_fields.update(event)
             for field in REQUIRED_JOURNAL_FIELDS:
                 if field not in event or event[field] in (None, ""):
                     missing[field] += 1
+            pair = get_journal_source_pair(event)
+            if pair is None:
+                missing["supported_event_source"] += 1
+            else:
+                event_sources[pair[1]] += 1
         fields_by_label[label] = observed_fields
+        event_sources_by_label[label] = event_sources
         per_label[label] = {
             "events": len(events),
             "missing_required_field_counts": dict(missing),
@@ -403,6 +491,16 @@ def source_check(events_by_label, host_mismatches):
         mismatches.append(
             "attack and benign events have different observed journald fields"
         )
+    source_sets_match = (
+        set(event_sources_by_label["attack"])
+        == set(event_sources_by_label["benign"])
+        if both_labels_present
+        else False
+    )
+    if both_labels_present and not source_sets_match:
+        mismatches.append(
+            "attack and benign events have different supported event sources"
+        )
 
     empirical_status = (
         "matched"
@@ -425,6 +523,11 @@ def source_check(events_by_label, host_mismatches):
         "per_label": per_label,
         "fields_only_in_attack": fields_only_in_attack,
         "fields_only_in_benign": fields_only_in_benign,
+        "event_sources_by_label": {
+            label: dict(counts)
+            for label, counts in event_sources_by_label.items()
+        },
+        "event_source_sets_match": source_sets_match,
         "empirical_status": empirical_status,
         "mismatches": sorted(set(mismatches)),
     }
@@ -734,12 +837,10 @@ def main(argv=None):
             events_by_label = {"attack": [], "benign": []}
             records = []
             host_mismatches = []
-            all_hostnames = {
-                system.hostname
-                for system in System.query.all()
-                if system.hostname
-            }
-            all_hostnames.update(window.host for window in windows)
+            all_hostnames = {window.host for window in windows}
+            marker_catalog = set().union(
+                *(marker_values(window) for window in windows)
+            )
             for window in windows:
                 events = _fetch_window_events(
                     executable,
@@ -755,7 +856,12 @@ def main(argv=None):
                             f"run {window.run_id}: expected host "
                             f"{window.host}, observed {event_host!r}"
                         )
-                    records.append(build_export_record(window, event))
+                    records.append(build_export_record(
+                        window,
+                        event,
+                        hostnames=all_hostnames,
+                        marker_catalog=marker_catalog,
+                    ))
 
             if args.pilot:
                 _print_summary(build_pilot_report(
@@ -777,6 +883,17 @@ def main(argv=None):
                 events_by_label,
                 host_mismatches,
             )
+            if host_mismatches:
+                raise ExportError(
+                    "Observed journal hosts do not match their run targets; "
+                    "use --pilot to inspect the mismatch."
+                )
+            if source_report["empirical_status"] != "matched":
+                raise ExportError(
+                    "Attack and benign events have inconsistent journald "
+                    "fields or event sources, or one label has no events; "
+                    "use --pilot to inspect parity."
+                )
             readiness = build_readiness(
                 windows,
                 records,

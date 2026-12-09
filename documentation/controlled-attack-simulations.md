@@ -24,9 +24,43 @@ Destroyed or unverified managed VMs are not eligible.
 Each scenario script installs an exit cleanup trap before changing state.
 The target prints UTC start and end times with microsecond precision; the end
 time is taken after cleanup. Both are stored in the `AttackRun` record with
-the technique ID and stable test name. A run is `completed` only after the
-target returns both timestamps and matching journal evidence is collected.
+the technique ID and stable test name. A unique execution ID is generated for
+each run and included in the target marker, scenario-specific temporary
+artifacts, and evidence records. Execution status is based on the fixed target
+command and target-reported timestamps; it is separate from evidence status.
 If cleanup fails, the run is failed rather than reported as successful.
+
+### Execution and evidence status
+
+The API and persisted `AttackRun` distinguish whether the scenario ran from
+whether independent evidence verified its action:
+
+| `evidence_status` | Meaning |
+|---|---|
+| `pending` | Evidence assessment has not completed yet. |
+| `verified` | Scenario-specific action evidence passed its signature and correlation checks. SSH-auth failure uses a matching username-specific SSH journal event. |
+| `partial` | Relevant audit records were collected, but they did not satisfy the scenario-specific signature. |
+| `marker_only` | The unique generic logger marker was collected, but no independent action evidence was established. |
+| `missing` | No usable action evidence or generic marker was collected. |
+| `execution_unverified` | The target command or its start/end timestamps did not establish execution. |
+| `legacy_unverified` | Existing database record created before evidence-status tracking. |
+
+`execution_status=completed` does not imply `evidence_status=verified`.
+Generic logger markers are explicitly not action evidence. Auditd candidates
+are grouped by audit event serial and checked against the scenario signature;
+records are constrained to the expected host and inclusive execution time
+window. Where the event carries the execution ID it is used directly;
+otherwise correlation uses host, time, audit event ID, and process metadata.
+The evidence details preserve provenance, event references, process metadata,
+rejected-event counts, and missing-evidence reasons.
+
+Journal evidence, auditd evidence, and Splunk HEC acknowledgement are reported
+separately. HEC acknowledgement confirms delivery only; it does not verify the
+scenario action. Automatic snapshot restoration proceeds even if evidence
+collection or HEC delivery fails. A baseline snapshot is deleted only after
+restoration and original power-state verification, full HEC acknowledgement,
+and `evidence_status=verified`; otherwise it remains available with a recorded
+retention reason.
 
 These scenarios and cleanup paths have mocked unit-test coverage. The
 repository records a live `target03` attempt of `temporary_local_account` that
@@ -44,16 +78,16 @@ Before each simulation, the host verifies the registered target identity and
 its VirtualBox UUID and records the original power state. A running VM is
 gracefully shut down before a run-specific cold snapshot is taken; a powered-off
 VM is snapshotted without starting it. The host then boots the guest without
-provisioning, verifies its identity, runs the fixed scenario, collects the
-matching journal event, and attempts HEC delivery. It restores and verifies the
-snapshot and returns the VM to its original powered-on/off state. If HEC is
-failed or not configured, restoration still proceeds and the snapshot is
-retained; the dashboard reports the delivery outcome. If HEC acknowledges all
-events, snapshot deletion is attempted only after restoration and original
-power-state verification. If deletion fails, the VM remains restored and the
-snapshot is retained with the cleanup error recorded. A failed restoration
-leaves the recovery record and snapshot available for manual recovery and marks
-the run failed.
+provisioning, verifies its identity, runs the fixed scenario, collects
+journal/audit evidence, and attempts HEC delivery. It restores and verifies the
+snapshot and returns the VM to its original powered-on/off state. If evidence
+is unverified or HEC fails/is not configured, restoration still proceeds and
+the snapshot is retained; the dashboard reports the outcomes separately. If
+evidence is verified and HEC acknowledges all events, snapshot deletion is
+attempted only after restoration and original power-state verification. If
+deletion fails, the VM remains restored and the snapshot is retained with the
+cleanup error recorded. A failed restoration leaves the recovery record and
+snapshot available for manual recovery and marks the run failed.
 
 The lifecycle is implemented in
 `AttackSimulationService._run_scenario` and
@@ -271,7 +305,8 @@ To run the one-attempt SSH authentication scenario instead, set
   Duplicate Splunk event IDs are persisted once.
 - The callback has been verified in dry-run mode. It created a pending
   `TEMPORARY_SSH_BLOCK` response record linked to the Splunk event. The
-  dashboard reports it as **Awaiting approval — not executed**.
+  dashboard reports the approval requirement and execution status in separate
+  columns; a pending dry-run is not displayed as an executed response.
 - The generic `/api/auto-responses/` CRUD API is logging-only: it cannot set
   an executed status, execution timestamps, or `action_executed=true`.
   Execution state is written only by the fixed response executor after its

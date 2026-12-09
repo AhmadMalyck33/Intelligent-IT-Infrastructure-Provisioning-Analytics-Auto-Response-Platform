@@ -34,6 +34,9 @@ def attack_run_to_dict(attack_run):
         "test_name": attack_run.test_name,
         "execution_status": attack_run.execution_status,
         "failure_reason": attack_run.failure_reason,
+        "execution_id": attack_run.execution_id,
+        "evidence_status": attack_run.evidence_status,
+        "evidence_details": attack_run.evidence_details,
         "started_at": (
             attack_run.started_at.isoformat()
             if attack_run.started_at else None
@@ -263,10 +266,13 @@ def run_controlled_simulation():
 
     recovery = result["recovery"]
     return jsonify({
-        "message": "Controlled simulation completed and the VM was restored",
+        "message": (
+            "Scenario execution completed and automatic restoration finished."
+        ),
         "attack_run": attack_run_to_dict(result["attack_run"]),
         "logs_collected": len(result["log_samples"]),
         "splunk_delivery": result["splunk_delivery"],
+        "evidence": result["evidence_details"],
         "recovery": recovery_to_dict(recovery),
     }), 201
 

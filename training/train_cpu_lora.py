@@ -13,6 +13,8 @@ from typing import Any
 
 MODEL_ID = "HuggingFaceTB/SmolLM2-135M-Instruct"
 MODEL_REVISION = "12fd25f77366fa6b3b4b768ec3050bf629380bac"
+ARTIFACT_TYPE = "peft_lora_adapter"
+ARTIFACT_VERSION = "1"
 DEFAULT_DATA_DIR = Path.home() / "Downloads" / "infrasecure_training_data_200"
 DEFAULT_OUTPUT_ROOT = Path(__file__).resolve().parent / "outputs"
 EXPECTED_MESSAGES = ("system", "user", "assistant")
@@ -36,6 +38,24 @@ VALID_CATEGORIES = {
     "Unauthorized Access",
     "None",
 }
+
+
+def artifact_metadata() -> dict[str, Any]:
+    return {
+        "artifact_type": ARTIFACT_TYPE,
+        "artifact_version": ARTIFACT_VERSION,
+        "architecture": "causal_language_model_with_peft_lora",
+        "base_model": MODEL_ID,
+        "base_model_revision": MODEL_REVISION,
+        "tokenizer": {
+            "model": MODEL_ID,
+            "revision": MODEL_REVISION,
+            "saved_with_adapter": True,
+            "prompt_format": (
+                "Tokenizer chat template; system and user prompt at inference."
+            ),
+        },
+    }
 SYSTEM_PROMPT = (
     "You are a defensive cybersecurity event classifier. Classify only from "
     "the supplied event evidence. Return exactly one JSON object with exactly "
@@ -976,6 +996,7 @@ def main() -> None:
     )
 
     metadata = {
+        "artifact": artifact_metadata(),
         "base_model": MODEL_ID,
         "base_model_revision": MODEL_REVISION,
         "method": "CPU LoRA, float32; no QLoRA or CUDA",

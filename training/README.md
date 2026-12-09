@@ -226,8 +226,10 @@ and
 [`evaluation.json`](./outputs/smollm2_135m_hierarchical_classifier_20261208_final/evaluation.json).
 The prior LoRA adapter remains unchanged at
 [`adapter_model.safetensors`](./outputs/smollm2_135m_cpu_lora_20261208_104406_softbalance_valf1_complete/adapter/adapter_model.safetensors).
-Neither candidate is integrated into the application or allowed to trigger
-infrastructure changes.
+The optional application classifier loads only the PEFT LoRA adapter and is
+disabled by default. The separate frozen classification head and Naive Bayes
+baseline remain offline and are not loaded by the backend. None of these
+predictions can trigger blocking, recovery, or infrastructure changes.
 
 ### Reproduce the follow-up
 
@@ -260,8 +262,16 @@ a replacement PEFT adapter. The labels are preserved from the source dataset
 and were not independently verified; the dataset is generic cybersecurity
 prose rather than collected InfraSecure Ubuntu journal evidence. InfraSecure's
 existing Ollama integration uses a different response schema and remains
-configured for its existing model. Model serving/backend integration must be
-handled separately and must not overwrite `llama3.2:3b`.
+configured for its existing model. The frozen head has no backend inference
+service and must not replace or overwrite `llama3.2:3b`.
+
+The optional application advisory uses the PEFT LoRA adapter only; it does not
+load `classifier_head.safetensors`. New LoRA evaluation manifests identify the
+artifact as `peft_lora_adapter`; new frozen-head manifests identify it as
+`frozen_smollm2_linear_head` and record the pinned base revision, tokenizer
+source, architecture, and final-prompt-token feature extraction. These artifact
+types are not interchangeable. Existing run directories are preserved; reruns
+must use a new output directory.
 
 ## Grouped cross-validation
 
@@ -279,17 +289,35 @@ It compares a fold-trained Multinomial Naive Bayes baseline, a binary linear
 head trained on frozen SmolLM2 features, and a fresh binary LoRA adapter for
 each fold. Runs (`group_id`) are kept wholly within a fold. Thresholds and
 checkpoints are selected using inner training-run validation groups only.
-The report includes fold mean and standard deviation for precision, recall,
-F1, and false-positive rate; pooled out-of-fold metrics; stratified
-run-group bootstrap 95% confidence intervals; and paired bootstrap F1
-differences. Invalid LoRA output is retained as invalid and is not treated as
-a positive prediction.
+The loader rejects inconsistent run/window IDs, mixed run provenance, host
+mismatches, unsupported or label-confounded event sources, scenario and
+collection-process shortcuts, duplicate event cursors, and cross-run exact or
+near-duplicate event text (normalized character similarity at least 0.95).
+Each label must have at least five independent run groups, and attack and
+benign data must cover the same hosts and event sources.
 
 The input labels are used exactly as assigned by run provenance; this
 experiment does not independently verify them. It is binary, so it cannot
-report attack-category metrics. It also cannot remove markers or scenario
-shortcuts that recur across different runs. Predictions are for evaluation
-only and must not trigger infrastructure actions.
+report attack-category metrics. Every report is explicitly marked
+**exploratory**: fewer than ten independent groups in either class is flagged
+as a size limitation, and provenance labels are not independently validated.
+Predictions are for evaluation only and must not trigger infrastructure
+actions.
+
+Fold reports include mean ± standard deviation for precision, recall, F1,
+specificity, balanced accuracy, false-positive rate, and invalid-output rate.
+Pooled out-of-fold metrics are reported separately. Percentile 95% confidence
+intervals resample complete run groups within label, and paired F1 comparisons
+use the same resampled groups for every model. All models use identical outer
+test groups and events; decision thresholds and checkpoints use inner
+validation groups only. Invalid LoRA attack outputs count as false negatives;
+invalid benign outputs count as true negatives, while both contribute to the
+separate invalid-output rate.
+
+The report stores the JSONL SHA-256, pinned model revision, fold/group
+assignments, random-seed schedule, software versions, and training settings.
+These records support repeatability but do not validate labels or make small
+datasets representative.
 
 Run only after a grouped JSONL export exists and contains at least five
 independent run groups for **each** label (the default five folds also reserve

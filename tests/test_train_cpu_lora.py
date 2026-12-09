@@ -6,6 +6,7 @@ from training.train_cpu_lora import (
     ModelPrediction,
     SYSTEM_PROMPT,
     VALID_CATEGORIES,
+    artifact_metadata,
     detection_class_weights,
     format_prompt_messages,
     load_splits,
@@ -13,6 +14,20 @@ from training.train_cpu_lora import (
     prediction_from_text,
     score_predictions,
 )
+
+
+def test_lora_artifact_metadata_identifies_adapter_and_pinned_tokenizer() -> None:
+    metadata = artifact_metadata()
+
+    assert metadata["artifact_type"] == "peft_lora_adapter"
+    assert metadata["artifact_version"] == "1"
+    assert metadata["architecture"] == "causal_language_model_with_peft_lora"
+    assert metadata["base_model_revision"] == (
+        "12fd25f77366fa6b3b4b768ec3050bf629380bac"
+    )
+    assert metadata["tokenizer"]["revision"] == metadata[
+        "base_model_revision"
+    ]
 
 
 def _row(detected: bool, category: str) -> dict:

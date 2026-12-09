@@ -1,6 +1,11 @@
 
+import re
+
 import requests
 from flask import current_app
+
+
+SEARCH_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$")
 
 
 class SplunkService:
@@ -127,7 +132,10 @@ class SplunkService:
     def get_search_job(cls, sid):
         """Retrieve the status of an existing search job."""
 
-        if not sid or not isinstance(sid, str):
+        if (
+            not isinstance(sid, str)
+            or SEARCH_ID_PATTERN.fullmatch(sid) is None
+        ):
             raise ValueError("A valid Splunk search ID is required.")
 
         session = cls._get_session()
@@ -164,7 +172,10 @@ class SplunkService:
     def get_search_results(cls, sid, count=100):
         """Retrieve completed search results in JSON format."""
 
-        if not sid or not isinstance(sid, str):
+        if (
+            not isinstance(sid, str)
+            or SEARCH_ID_PATTERN.fullmatch(sid) is None
+        ):
             raise ValueError("A valid Splunk search ID is required.")
 
         if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= 1000:

@@ -43,6 +43,8 @@ def test_audit_rules_cover_requested_events_without_recursive_log_watch():
     assert "-S execve -F auid>=1000 -F auid!=unset" in rules
     assert "arch=b64" in rules
     assert "arch=b32" in rules
+    assert "-w /etc/passwd -p wa -k infrasecure_accounts" in rules
+    assert "-w /etc/shadow -p wa -k infrasecure_accounts" in rules
     assert "infra_authorized_keys_directory.stat.exists" in rules
     assert "infra_authorized_keys_file.stat.exists" in rules
     assert "/var/log -p wa -k infrasecure_var_log" in rules

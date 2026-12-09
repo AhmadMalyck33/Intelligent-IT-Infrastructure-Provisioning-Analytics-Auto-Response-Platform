@@ -128,12 +128,45 @@ def test_journal_timestamp_preserves_microsecond_precision():
     assert timestamp.microsecond == 123456
 
 
+def test_window_includes_exact_grace_boundaries_only():
+    window = make_window()
+    lower = window.started_at - timedelta(seconds=5)
+    upper = window.completed_at + timedelta(seconds=5)
+    before = lower - timedelta(microseconds=1)
+    after = upper + timedelta(microseconds=1)
+
+    def event_at(timestamp):
+        return {
+            "__REALTIME_TIMESTAMP": str(
+                int(timestamp.timestamp() * 1_000_000)
+            ),
+        }
+
+    selected = EXPORT.events_in_window(
+        [
+            event_at(before),
+            event_at(lower),
+            event_at(upper),
+            event_at(after),
+        ],
+        window,
+        grace_seconds=5,
+    )
+
+    assert selected == [event_at(lower), event_at(upper)]
+
+
 def test_export_records_keep_raw_text_and_provenance_label():
     window = make_window()
     event = {
+        "__CURSOR": "cursor-41",
         "__REALTIME_TIMESTAMP": "1796724000000000",
         "_HOSTNAME": "fyp-linux-target",
-        "MESSAGE": "InfraSecure scenario=safe_shell_telemetry run_id=abc",
+        "_SYSTEMD_UNIT": "ssh.service",
+        "MESSAGE": (
+            "InfraSecure scenario=safe_shell_telemetry "
+            "test_safe_shell_telemetry run_id=abc"
+        ),
     }
 
     record = EXPORT.build_export_record(window, event)
@@ -141,10 +174,36 @@ def test_export_records_keep_raw_text_and_provenance_label():
     assert record == {
         "window_id": "window-41",
         "group_id": 41,
+        "run_id": 41,
         "host": "fyp-linux-target",
-        "source": "journald:fyp-linux-target",
+        "event_host": "fyp-linux-target",
+        "source": "systemd:journal:ssh",
+        "journal_unit": "ssh.service",
+        "journal_facility": "",
+        "event_id": "cursor-41",
         "raw_event_text": event["MESSAGE"],
         "label": "attack",
+        "provenance": "attack_run",
+        "scenario_markers": [
+            "safe shell command telemetry",
+            "t1059.004",
+            "test_safe_shell_telemetry",
+            "unix shell",
+        ],
+        "host_catalog": ["fyp-linux-target"],
+        "scenario_marker_catalog": [
+            "safe shell command telemetry",
+            "t1059.004",
+            "test_safe_shell_telemetry",
+            "unix shell",
+        ],
+        "window_started_at": "2026-12-08T10:00:00.000000Z",
+        "window_completed_at": "2026-12-08T10:01:00.000000Z",
+        "leakage_flags": [
+            "marker_word",
+            "run_id",
+            "technique_or_scenario",
+        ],
     }
 
 
@@ -244,6 +303,7 @@ def test_source_check_reports_missing_fields_and_missing_class_data():
         "__CURSOR": "cursor",
         "__REALTIME_TIMESTAMP": "1796724000000000",
         "_HOSTNAME": "fyp-linux-target",
+        "_SYSTEMD_UNIT": "ssh.service",
     }
 
     report = EXPORT.source_check(
@@ -267,6 +327,7 @@ def test_source_check_reports_field_mismatch_when_both_labels_are_present():
         "__REALTIME_TIMESTAMP": "1796724000000000",
         "_HOSTNAME": "fyp-linux-target",
         "MESSAGE": "event",
+        "_SYSTEMD_UNIT": "ssh.service",
     }
     benign_event = dict(complete_event)
     benign_event.pop("MESSAGE")
@@ -292,12 +353,14 @@ def test_source_check_reports_optional_field_parity_mismatch():
         "_HOSTNAME": "fyp-linux-target",
         "MESSAGE": "attack",
         "SYSLOG_IDENTIFIER": "audit",
+        "_SYSTEMD_UNIT": "ssh.service",
     }
     benign_event = {
         "__CURSOR": "benign-cursor",
         "__REALTIME_TIMESTAMP": "1796724000000000",
         "_HOSTNAME": "fyp-linux-target",
         "MESSAGE": "benign",
+        "_SYSTEMD_UNIT": "ssh.service",
     }
 
     report = EXPORT.source_check(
@@ -427,9 +490,7 @@ def test_pilot_mode_reports_both_labels_without_writing_an_export(
             "_HOSTNAME": window.host,
             "MESSAGE": message,
             "_SYSTEMD_UNIT": (
-                "systemd.service"
-                if window.label == "attack"
-                else "ssh.service"
+                "ssh.service"
             ),
         }]
 

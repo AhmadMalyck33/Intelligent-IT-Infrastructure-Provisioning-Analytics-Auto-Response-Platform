@@ -1,9 +1,27 @@
 # Local AI detection workflow
 
-InfraSecure can analyze a collected SSH journal log with Ollama on the same
+InfraSecure can analyze eligible collected journal logs with Ollama on the same
 computer. It does not send log content to a remote model service, train or
-execute remediation. An optional fine-tuned classifier can run locally as an
-advisory step; it is disabled by default and cannot create or activate rules.
+execute remediation. The optional local classifier is an advisory PEFT LoRA
+model, disabled by default; it cannot create or activate rules.
+
+## Separate model architectures
+
+| Component | Architecture and purpose | Serving status |
+|---|---|---|
+| Operational rule generation | Local Ollama `llama3.2:3b` proposes the candidate analysis. The backend validates the response and builds restricted SPL. The local Ollama tag is not an immutable revision, so the status API reports its revision as `null`. | Operational, subject to local Ollama availability and human review. |
+| Optional application classifier | SmolLM2-135M-Instruct with a PEFT LoRA adapter; it generates a structured classification advisory. This is a causal-language-model adapter, **not** a frozen classification head. Its base revision is `12fd25f77366fa6b3b4b768ec3050bf629380bac`. | CPU-only, lazy-loaded, disabled by default, human-review-only. |
+| Frozen SmolLM2 classification head | The pinned base model and tokenizer are frozen. The feature extractor applies the tokenizer chat template with an assistant generation prefix, then takes the final-layer hidden state at the last non-padding prompt token. Training-split mean/scale normalization feeds separate linear detection and conditional-category heads. Output is typed class scores, not generated explanatory text. | Offline research only; no backend inference service loads `classifier_head.safetensors`. |
+| Naive Bayes baseline | Two-stage Multinomial Naive Bayes over lowercased word unigrams and adjacent bigrams, with the shared instruction prefix removed. Vocabulary is fit on training data only. | Offline research only. |
+
+`GET /api/ai-rules/model-status` preserves the Ollama status fields and adds a
+`models` inventory. Each entry reports `model_name`, `model_revision`,
+`artifact_type`, `artifact_version`, and `status`. The inventory explicitly
+labels the frozen head and Naive Bayes as `offline_not_served`; it does not
+suggest that the LoRA adapter is that head. `null` revisions/versions mean the
+runtime does not expose an immutable value for that field. For the offline
+head, `artifact_version` is the format version emitted by future training runs;
+it does not assert that older saved run directories contain the newer metadata.
 
 ## Configuration and endpoints
 
@@ -64,13 +82,14 @@ whether it matched the source event, and leaves the rule as a candidate. It
 does not enable the rule as an alert.
 
 When enabled, the classifier's validated `detected`, category, severity, and
-explanation are stored under `analysis_result.classifier`, together with the
-model revision and `requires_human_review: true`. Invalid model output or
-unavailable local files are recorded with a status/error code, not treated as
-a clean classification. This result is advisory only: the classifier does not
-construct SPL, create an `AIRule`, or change a rule's status. An `AIRule` is
-still created only by the existing Ollama analysis after its independent
-phrase and query validation, and remains a candidate for human review.
+explanation are stored under `analysis_result.classifier`, together with its
+model name, pinned revision, PEFT artifact type/version, status, and
+`requires_human_review: true`. Invalid model output or unavailable local files
+are recorded with a status/error code, not treated as a clean classification.
+This result is advisory only: the classifier does not construct SPL, create
+an `AIRule`, or change a rule's status. An `AIRule` is still created only by
+the existing Ollama analysis after its independent phrase and query
+validation, and remains a candidate for human review.
 The adapter does not provide a calibrated probability, so no numeric
 confidence score is synthesized.
 
@@ -131,3 +150,7 @@ uncalibrated confidence values, and must not trigger automated response. The
 frozen-head and Naive Bayes outputs remain separate from the Ollama workflow.
 See the
 [benign-detection follow-up report](../training/README.md#benign-detection-and-category-follow-up).
+The head artifact metadata records its exact base revision, tokenizer source,
+hidden size, feature extraction/pooling method, categories, and weights file.
+New training runs also record an artifact type and version. Existing output
+directories and weights are not rewritten to retrofit that metadata.

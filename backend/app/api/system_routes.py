@@ -10,7 +10,11 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from app.api.errors import api_error
 from app.extensions import db
 from app.models import ProvisioningLog, System
-from app.services.managed_vm_service import ManagedVMError, destroy_managed_vm
+from app.services.managed_vm_service import (
+    ManagedVMError,
+    destroy_managed_vm,
+    start_managed_vm_provisioner,
+)
 from app.services.system_monitor_service import refresh_registered_systems
 
 
@@ -329,6 +333,39 @@ def delete_system(system_id):
                 "or recovery records and cannot be deleted."
             )
         }), 409
+
+
+@system_bp.route("/virtual-machines/provision", methods=["POST"])
+def provision_managed_virtual_machine():
+    try:
+        requester = ipaddress.ip_address(request.remote_addr or "")
+    except ValueError:
+        return jsonify({
+            "error": "VM provisioning is available only locally"
+        }), 403
+    if not requester.is_loopback:
+        return jsonify({
+            "error": "VM provisioning is available only locally"
+        }), 403
+
+    try:
+        start_managed_vm_provisioner()
+    except ManagedVMError:
+        current_app.logger.exception("Managed VM provisioning could not start")
+        return api_error(
+            "vm_provisioning_start_failed",
+            "The local VM provisioner could not be started.",
+            503,
+        )
+
+    return jsonify({
+        "status": "started",
+        "message": (
+            "The guarded provisioner opened in PowerShell. Complete its "
+            "password prompt there; after it verifies and registers the VM, "
+            "refresh this dashboard."
+        ),
+    }), 202
 
 
 @system_bp.route("/<int:system_id>/virtual-machine", methods=["DELETE"])

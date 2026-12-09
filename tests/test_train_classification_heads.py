@@ -1,14 +1,41 @@
 import math
 
 from training.train_classification_heads import (
+    HEAD_ARTIFACT_TYPE,
+    HEAD_ARTIFACT_VERSION,
     MultinomialNaiveBayes,
     add_valid_specificity_metrics,
     classification_metrics,
+    classification_head_artifact_metadata,
     comparison_confusion_matrices,
     event_features,
     predictions_from_probabilities,
     threshold_for_macro_f1,
 )
+
+
+def test_head_artifact_metadata_pins_its_feature_extractor_contract() -> None:
+    metadata = classification_head_artifact_metadata(
+        576,
+        ["SSH Brute Force"],
+        512,
+    )
+
+    assert metadata["artifact_type"] == HEAD_ARTIFACT_TYPE
+    assert metadata["artifact_version"] == HEAD_ARTIFACT_VERSION
+    assert metadata["artifact_type"] != "peft_lora_adapter"
+    assert metadata["base_model_revision"] == (
+        "12fd25f77366fa6b3b4b768ec3050bf629380bac"
+    )
+    assert metadata["tokenizer"]["revision"] == metadata[
+        "base_model_revision"
+    ]
+    assert metadata["feature_extraction"]["pooling"] == (
+        "last_non_padding_hidden_state"
+    )
+    assert "assistant-generation-prefix" in metadata[
+        "feature_extraction"
+    ]["method"]
 
 
 def test_event_features_remove_shared_instruction_and_include_bigrams() -> None:

@@ -102,7 +102,7 @@ window.DashboardCharts = (() => {
      *
      * @param {Array} attackRuns - Backend attack records
      */
-    function renderAttackStatus(attackRuns = []) {
+    function renderAttackStatus(attackRuns = [], unavailable = false) {
         const canvas = document.getElementById(
             "attack-status-chart"
         );
@@ -110,6 +110,11 @@ window.DashboardCharts = (() => {
         destroyChart("attackStatus");
 
         if (!canvas) return;
+
+        if (unavailable) {
+            showEmptyMessage(canvas, "Attack-run data could not be loaded.");
+            return;
+        }
 
         if (!Array.isArray(attackRuns) || attackRuns.length === 0) {
             showEmptyMessage(
@@ -185,7 +190,7 @@ window.DashboardCharts = (() => {
      *
      * @param {Array} attackRuns - Backend attack records
      */
-    function renderFailedRunReasons(attackRuns = []) {
+    function renderFailedRunReasons(attackRuns = [], unavailable = false) {
         const canvas = document.getElementById(
             "attack-failure-reasons-chart"
         );
@@ -193,6 +198,11 @@ window.DashboardCharts = (() => {
         destroyChart("failedRunReasons");
 
         if (!canvas) return;
+
+        if (unavailable) {
+            showEmptyMessage(canvas, "Attack-run data could not be loaded.");
+            return;
+        }
 
         const failedRuns = Array.isArray(attackRuns)
             ? attackRuns.filter(
@@ -298,7 +308,7 @@ window.DashboardCharts = (() => {
      *
      * @param {Array} evaluations - Backend evaluation records
      */
-    function renderEvaluationMetrics(evaluations = []) {
+    function renderEvaluationMetrics(evaluations = [], unavailable = false) {
         const canvas = document.getElementById(
             "evaluation-chart"
         );
@@ -306,6 +316,11 @@ window.DashboardCharts = (() => {
         destroyChart("evaluationMetrics");
 
         if (!canvas) return;
+
+        if (unavailable) {
+            showEmptyMessage(canvas, "Evaluation data could not be loaded.");
+            return;
+        }
 
         const completedEvaluations = Array.isArray(evaluations)
             ? evaluations.filter(
@@ -354,7 +369,9 @@ window.DashboardCharts = (() => {
                         const value = details.metrics?.[metric.key];
                         return (
                             details.evaluation_method ===
-                                "validated_spl_filter_replayed_on_labeled_journal_samples" &&
+                               "splunk_rest_attack_run_window_holdout" &&
+                           details.evaluation_scope ===
+                               "attack_run_grouped_train_test" &&
                             details.generalization_claim === false &&
                             typeof value === "number" &&
                             Number.isFinite(value)

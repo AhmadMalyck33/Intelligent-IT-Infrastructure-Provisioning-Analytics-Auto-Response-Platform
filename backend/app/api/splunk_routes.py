@@ -1,5 +1,6 @@
 
 import ipaddress
+import hmac
 import requests
 from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy.exc import SQLAlchemyError
@@ -228,6 +229,27 @@ def handle_ssh_invalid_user_alert():
         return jsonify({
             "error": "Alert callbacks are available only locally"
         }), 403
+
+    expected_token = current_app.config.get("SPLUNK_WEBHOOK_TOKEN")
+    if not isinstance(expected_token, str) or len(expected_token) < 32:
+        return api_error(
+            "webhook_auth_unavailable",
+            "Webhook authentication is not configured.",
+            503,
+        )
+    provided_token = request.headers.get(
+        "X-InfraSecure-Webhook-Token",
+        "",
+    )
+    if not hmac.compare_digest(
+        provided_token.encode("utf-8"),
+        expected_token.encode("utf-8"),
+    ):
+        return api_error(
+            "unauthorized",
+            "A valid webhook authentication header is required.",
+            401,
+        )
 
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):

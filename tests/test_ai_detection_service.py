@@ -1,5 +1,7 @@
 import json
+import sys
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
@@ -228,13 +230,198 @@ def test_mocked_classifier_is_stored_as_advisory_candidate(
         assert created is True
         assert result["detected"] is False
         assert result["classifier"]["status"] == "scored"
+        assert result["classifier"]["model_name"] == (
+            "HuggingFaceTB/SmolLM2-135M-Instruct"
+        )
         assert result["classifier"]["model_revision"] == MODEL_REVISION
+        assert result["classifier"]["artifact_type"] == "peft_lora_adapter"
+        assert result["classifier"]["artifact_version"] == "1"
         assert result["classifier"]["requires_human_review"] is True
         assert result["classifier"]["prediction"]["detected"] is True
         assert rule.status == "candidate"
         assert rule.generated_by == "Ollama"
         assert rule.analysis_result["classifier"] == result["classifier"]
         assert model.generation_options["max_new_tokens"] == 96
+
+
+def test_classifier_mocked_inference_is_deterministic(
+    app,
+    monkeypatch,
+    tmp_path,
+):
+    sample = create_ssh_log_sample()
+    app.config["AI_CLASSIFIER_ENABLED"] = True
+    app.config["AI_CLASSIFIER_ADAPTER_DIR"] = str(tmp_path)
+    prediction = {
+        "detected": True,
+        "category": "SSH Brute Force",
+        "severity": "high",
+        "explanation": "Review the authentication event.",
+    }
+    tokenizer = FakeClassifierTokenizer(prediction)
+    model = FakeClassifierModel()
+    monkeypatch.setattr(
+        SmolLM2ClassifierService,
+        "_load_runtime",
+        classmethod(
+            lambda cls, adapter_dir: (
+                FakeClassifierTorch,
+                model,
+                tokenizer,
+            )
+        ),
+    )
+
+    with app.app_context():
+        first = SmolLM2ClassifierService.score_log_sample(
+            sample,
+            "Invalid user demo-user from 192.168.56.31",
+        )
+        first_options = dict(model.generation_options)
+        second = SmolLM2ClassifierService.score_log_sample(
+            sample,
+            "Invalid user demo-user from 192.168.56.31",
+        )
+
+    assert first == second
+    assert first["prediction"] == prediction
+    assert first["requires_human_review"] is True
+    assert first_options["do_sample"] is False
+    assert first_options["max_new_tokens"] == 96
+
+
+def test_classifier_loader_pins_tokenizer_and_base_model_revision(
+    app,
+    monkeypatch,
+    tmp_path,
+):
+    adapter_dir = tmp_path / "adapter"
+    adapter_dir.mkdir()
+    calls = []
+
+    class FakeTokenizerFactory:
+        @staticmethod
+        def from_pretrained(model_name, **kwargs):
+            calls.append(("tokenizer", model_name, kwargs))
+            return object()
+
+    class FakeBaseModel:
+        def to(self, device):
+            assert device == "cpu"
+            return self
+
+        def eval(self):
+            return self
+
+    class FakeModelFactory:
+        @staticmethod
+        def from_pretrained(model_name, **kwargs):
+            calls.append(("base_model", model_name, kwargs))
+            return FakeBaseModel()
+
+    class FakePeftModel:
+        @staticmethod
+        def from_pretrained(base_model, path, *, is_trainable):
+            assert isinstance(base_model, FakeBaseModel)
+            assert path == str(adapter_dir)
+            assert is_trainable is False
+            return FakeBaseModel()
+
+    fake_torch = SimpleNamespace(float32=object())
+    fake_transformers = SimpleNamespace(
+        AutoTokenizer=FakeTokenizerFactory,
+        AutoModelForCausalLM=FakeModelFactory,
+    )
+    fake_peft = SimpleNamespace(PeftModel=FakePeftModel)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+    monkeypatch.setattr(SmolLM2ClassifierService, "_runtime", None)
+    monkeypatch.setattr(SmolLM2ClassifierService, "_runtime_key", None)
+
+    with app.app_context():
+        _, model, _ = SmolLM2ClassifierService._load_runtime(adapter_dir)
+
+    assert model is not None
+    assert [call[:2] for call in calls] == [
+        ("tokenizer", "HuggingFaceTB/SmolLM2-135M-Instruct"),
+        ("base_model", "HuggingFaceTB/SmolLM2-135M-Instruct"),
+    ]
+    assert all(
+        call[2]["revision"] == MODEL_REVISION
+        and call[2]["local_files_only"] is True
+        for call in calls
+    )
+    assert calls[1][2]["torch_dtype"] is fake_torch.float32
+
+
+@pytest.mark.parametrize(
+    ("event_text", "expected_error"),
+    [
+        ("", "empty_event_text"),
+        (None, "event_text_must_be_string"),
+    ],
+)
+def test_classifier_rejects_invalid_event_text_without_loading(
+    app,
+    monkeypatch,
+    event_text,
+    expected_error,
+):
+    sample = create_ssh_log_sample()
+    app.config["AI_CLASSIFIER_ENABLED"] = True
+    monkeypatch.setattr(
+        SmolLM2ClassifierService,
+        "_load_runtime",
+        classmethod(
+            lambda cls, adapter_dir: pytest.fail(
+                "Invalid event text reached model loading"
+            )
+        ),
+    )
+
+    with app.app_context():
+        result = SmolLM2ClassifierService.score_log_sample(
+            sample,
+            event_text,
+        )
+
+    assert result["status"] == "invalid_input"
+    assert result["error_code"] == expected_error
+    assert result["requires_human_review"] is True
+
+
+def test_classifier_rejects_prompt_over_token_limit(
+    app,
+    monkeypatch,
+    tmp_path,
+):
+    sample = create_ssh_log_sample()
+    app.config["AI_CLASSIFIER_ENABLED"] = True
+    app.config["AI_CLASSIFIER_ADAPTER_DIR"] = str(tmp_path)
+    app.config["AI_CLASSIFIER_MAX_INPUT_TOKENS"] = 3
+    model = FakeClassifierModel()
+    monkeypatch.setattr(
+        SmolLM2ClassifierService,
+        "_load_runtime",
+        classmethod(
+            lambda cls, adapter_dir: (
+                FakeClassifierTorch,
+                model,
+                FakeClassifierTokenizer({}),
+            )
+        ),
+    )
+
+    with app.app_context():
+        result = SmolLM2ClassifierService.score_log_sample(
+            sample,
+            "routine event",
+        )
+
+    assert result["status"] == "invalid_input"
+    assert result["error_code"] == "input_exceeds_token_limit"
+    assert model.generation_options is None
 
 
 def test_missing_classifier_adapter_does_not_block_ollama_candidate(
@@ -422,6 +609,7 @@ def test_analyze_event_api_returns_persisted_structured_result(
 
 
 def test_ollama_status_api_reports_selected_model(client, monkeypatch):
+    client.application.config["AI_CLASSIFIER_ENABLED"] = False
     monkeypatch.setattr(
         OllamaService,
         "get_status",
@@ -438,6 +626,31 @@ def test_ollama_status_api_reports_selected_model(client, monkeypatch):
     assert response.status_code == 200
     assert response.get_json()["model_available"] is True
     assert response.get_json()["configured_model"] == "llama3.2:3b"
+    models = response.get_json()["models"]
+    assert models["operational_rule_generator"]["model_name"] == "llama3.2:3b"
+    assert models["operational_rule_generator"]["model_revision"] is None
+    assert models["operational_rule_generator"]["status"] == "available"
+    assert models["optional_advisory_classifier"]["status"] == "disabled"
+    assert models["optional_advisory_classifier"]["artifact_type"] == (
+        "peft_lora_adapter"
+    )
+    assert models["optional_advisory_classifier"]["model_name"] == (
+        "HuggingFaceTB/SmolLM2-135M-Instruct"
+    )
+    assert models["optional_advisory_classifier"]["model_revision"] == (
+        MODEL_REVISION
+    )
+    assert models["optional_advisory_classifier"]["artifact_version"] == "1"
+    assert models["offline_classification_head"]["status"] == (
+        "offline_not_served"
+    )
+    assert models["offline_classification_head"]["artifact_type"] == (
+        "frozen_smollm2_linear_head"
+    )
+    assert models["offline_classification_head"]["model_revision"] == (
+        MODEL_REVISION
+    )
+    assert models["offline_classification_head"]["artifact_version"] == "1"
 
 
 def test_generated_rule_is_checked_by_splunk_and_matches_source_event(

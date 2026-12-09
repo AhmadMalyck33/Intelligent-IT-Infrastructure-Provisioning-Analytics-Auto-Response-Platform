@@ -8,6 +8,19 @@ from app.services.splunk_response_service import SplunkSshResponseService
 ALERT_URL = "/api/splunk/alerts/ssh-invalid-user"
 
 
+def post_alert(client, payload, **kwargs):
+    headers = dict(kwargs.pop("headers", {}) or {})
+    token = client.application.config.get("SPLUNK_WEBHOOK_TOKEN")
+    if token:
+        headers.setdefault("X-InfraSecure-Webhook-Token", token)
+    return client.post(
+        ALERT_URL,
+        json=payload,
+        headers=headers,
+        **kwargs,
+    )
+
+
 def create_lab_target():
     system = System(
         name="Splunk response target",
@@ -57,7 +70,7 @@ def test_local_alert_is_logged_pending_without_executing_firewall(
         unexpected_execution,
     )
 
-    response = client.post(ALERT_URL, json=valid_webhook_payload())
+    response = post_alert(client, valid_webhook_payload())
 
     assert response.status_code == 202
     data = response.get_json()
@@ -88,8 +101,8 @@ def test_duplicate_splunk_event_is_idempotent(app, client, monkeypatch):
         unexpected_execution,
     )
 
-    first = client.post(ALERT_URL, json=valid_webhook_payload())
-    second = client.post(ALERT_URL, json=valid_webhook_payload())
+    first = post_alert(client, valid_webhook_payload())
+    second = post_alert(client, valid_webhook_payload())
 
     assert first.status_code == 202
     assert second.status_code == 200
@@ -113,20 +126,52 @@ def test_unsafe_or_unverified_event_is_rejected(client, field, value):
     payload = valid_webhook_payload()
     payload["result"][field] = value
 
-    response = client.post(ALERT_URL, json=payload)
+    response = post_alert(client, payload)
 
     assert response.status_code == 400
     assert AutoResponseLog.query.count() == 0
 
 
 def test_alert_callback_rejects_non_loopback_clients(client):
-    response = client.post(
-        ALERT_URL,
-        json=valid_webhook_payload(),
+    response = post_alert(
+        client,
+        valid_webhook_payload(),
         environ_base={"REMOTE_ADDR": "192.168.56.31"},
     )
 
     assert response.status_code == 403
+    assert AutoResponseLog.query.count() == 0
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"X-InfraSecure-Webhook-Token": "wrong-token"},
+    ],
+)
+def test_alert_callback_requires_its_separate_token(client, headers):
+    response = client.post(
+        ALERT_URL,
+        json=valid_webhook_payload(),
+        headers=headers,
+    )
+
+    assert response.status_code == 401
+    assert response.get_json()["error"] == "unauthorized"
+    assert AutoResponseLog.query.count() == 0
+
+
+def test_alert_callback_stays_unavailable_without_webhook_configuration(
+    app,
+    client,
+):
+    app.config["SPLUNK_WEBHOOK_TOKEN"] = None
+
+    response = post_alert(client, valid_webhook_payload())
+
+    assert response.status_code == 503
+    assert response.get_json()["error"] == "webhook_auth_unavailable"
     assert AutoResponseLog.query.count() == 0
 
 
@@ -155,7 +200,7 @@ def test_enabled_response_records_verified_execution(
         apply_block,
     )
 
-    response = client.post(ALERT_URL, json=valid_webhook_payload())
+    response = post_alert(client, valid_webhook_payload())
 
     assert response.status_code == 200
     data = response.get_json()

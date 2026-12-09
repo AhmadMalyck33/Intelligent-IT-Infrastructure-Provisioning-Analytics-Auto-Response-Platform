@@ -3,14 +3,17 @@
 
 import argparse
 import collections
+import difflib
 import hashlib
 import json
 import math
 import os
 import random
+import re
 import statistics
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +21,65 @@ from typing import Any
 MODEL_ID = "HuggingFaceTB/SmolLM2-135M-Instruct"
 MODEL_REVISION = "12fd25f77366fa6b3b4b768ec3050bf629380bac"
 LABELS = frozenset({"attack", "benign"})
+MIN_GROUPS_PER_LABEL = 5
+EXPLORATORY_GROUPS_PER_LABEL = 10
+NEAR_DUPLICATE_SIMILARITY_THRESHOLD = 0.95
+SUPPORTED_SOURCES = {
+    "ssh.service": "systemd:journal:ssh",
+    "auditd": "systemd:journal:auditd",
+}
+EXPORT_FIELDS = {
+    "window_id",
+    "group_id",
+    "run_id",
+    "host",
+    "event_host",
+    "source",
+    "journal_unit",
+    "journal_facility",
+    "event_id",
+    "raw_event_text",
+    "label",
+    "provenance",
+    "scenario_markers",
+    "host_catalog",
+    "scenario_marker_catalog",
+    "window_started_at",
+    "window_completed_at",
+    "leakage_flags",
+}
+COMMON_MARKER_WORDS = (
+    "canary",
+    "infrasecure",
+    "scenario=",
+    "test_name",
+    "run_id",
+)
+COLLECTION_PROCESS_MARKERS = (
+    "journalctl",
+    "vagrant ssh",
+    "vagrant status",
+    "vagrant.exe",
+    "export_grouped_cv_events",
+    "collection process",
+)
+TIMESTAMP_PATTERN = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
+    r"(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b",
+)
+SYSLOG_TIMESTAMP_PATTERN = re.compile(
+    r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+    r"\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\b",
+    re.IGNORECASE,
+)
+AUDIT_TIMESTAMP_PATTERN = re.compile(r"\bmsg=audit\([0-9.]+:\d+\)")
+RUN_UUID_PATTERN = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+    r"[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
+)
+IPV4_PATTERN = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+VOLATILE_NUMBER_PATTERN = re.compile(r"\b\d+(?:\.\d+)?\b")
 SYSTEM_PROMPT = (
     "Classify the supplied system event using only its evidence. Return "
     'exactly one JSON object with one field: {"label":"attack"} or '
@@ -63,18 +125,14 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def load_export(path: Path) -> list[dict[str, Any]]:
+def load_export(
+    path: Path,
+    *,
+    include_audit: bool = False,
+) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], dict[str, Any]]:
     if not path.is_file():
         raise FileNotFoundError(f"Grouped CV export not found: {path}")
 
-    required = {
-        "window_id",
-        "group_id",
-        "host",
-        "source",
-        "raw_event_text",
-        "label",
-    }
     rows = []
     with path.open(encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, 1):
@@ -86,7 +144,7 @@ def load_export(path: Path) -> list[dict[str, Any]]:
                 raise ValueError(
                     f"Invalid export JSON at line {line_number}"
                 ) from error
-            if not isinstance(row, dict) or set(row) != required:
+            if not isinstance(row, dict) or set(row) != EXPORT_FIELDS:
                 raise ValueError(
                     f"Unexpected grouped export schema at line {line_number}"
                 )
@@ -103,19 +161,6 @@ def load_export(path: Path) -> list[dict[str, Any]]:
                 raise ValueError(
                     f"Invalid provenance label at export line {line_number}"
                 )
-            if (
-                not isinstance(row["window_id"], str)
-                or not row["window_id"]
-                or not isinstance(row["host"], str)
-                or not row["host"]
-                or not isinstance(row["source"], str)
-                or not row["source"]
-                or not isinstance(row["raw_event_text"], str)
-                or not row["raw_event_text"].strip()
-            ):
-                raise ValueError(
-                    f"Incomplete grouped export record at line {line_number}"
-                )
             rows.append({
                 **row,
                 "group_id": str(group_id),
@@ -123,13 +168,486 @@ def load_export(path: Path) -> list[dict[str, Any]]:
             })
     if not rows:
         raise ValueError("Grouped CV export contains no events")
-    return rows
+    audit = validate_export_rows(rows)
+    return (rows, audit) if include_audit else rows
+
+
+def _expected_source(journal_unit: str, journal_facility: str) -> str | None:
+    normalized_unit = (
+        "auditd" if journal_facility == "22" else journal_unit
+    )
+    return SUPPORTED_SOURCES.get(normalized_unit)
+
+
+def _parse_aware_timestamp(value: Any, field: str, record_index: int):
+    if not isinstance(value, str) or not value:
+        raise ValueError(
+            f"Missing {field} for export record {record_index}"
+        )
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise ValueError(
+            f"Invalid {field} for export record {record_index}"
+        ) from error
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(
+            f"{field} must include a timezone for export record {record_index}"
+        )
+    return parsed
+
+
+def _shortcut_flags(
+    row: dict[str, Any],
+    *,
+    hostnames: set[str],
+    scenario_markers: set[str],
+) -> set[str]:
+    text = row["raw_event_text"]
+    folded = text.casefold()
+    flags = set()
+    if any(marker and marker in folded for marker in scenario_markers):
+        flags.add("technique_or_scenario")
+    if any(marker in folded for marker in COMMON_MARKER_WORDS):
+        flags.add("marker_word")
+    if any(marker in folded for marker in COLLECTION_PROCESS_MARKERS):
+        flags.add("collection_process")
+    explicit_run_id = re.search(
+        r"\b(?:run|group|attack[_ -]?run|execution)[_ -]?id\s*[:=]\s*"
+        r"[A-Za-z0-9-]+",
+        folded,
+    )
+    run_number = re.search(
+        r"\b(?:run|group|attack[_ -]?run|execution)\s+"
+        r"[A-Za-z0-9-]+\b",
+        folded,
+    )
+    if (
+        explicit_run_id
+        or run_number
+        or RUN_UUID_PATTERN.search(text)
+    ):
+        flags.add("run_id")
+    if any(
+        host
+        and re.search(
+            rf"(?<![A-Za-z0-9._-]){re.escape(host.casefold())}"
+            rf"(?![A-Za-z0-9._-])",
+            folded,
+        )
+        for host in hostnames
+    ):
+        flags.add("hostname")
+    if (
+        TIMESTAMP_PATTERN.search(text)
+        or SYSLOG_TIMESTAMP_PATTERN.search(text)
+        or AUDIT_TIMESTAMP_PATTERN.search(text)
+    ):
+        flags.add("timestamp")
+    for field in ("window_started_at", "window_completed_at"):
+        timestamp = row[field].casefold()
+        if timestamp in folded or timestamp.replace("+00:00", "z") in folded:
+            flags.add("timestamp")
+    return flags
+
+
+def _normalize_event_text(text: str, *, normalize_volatile: bool) -> str:
+    normalized = " ".join(text.casefold().split())
+    if normalize_volatile:
+        normalized = RUN_UUID_PATTERN.sub("<uuid>", normalized)
+        normalized = TIMESTAMP_PATTERN.sub("<timestamp>", normalized)
+        normalized = SYSLOG_TIMESTAMP_PATTERN.sub("<timestamp>", normalized)
+        normalized = AUDIT_TIMESTAMP_PATTERN.sub("<audit-id>", normalized)
+        normalized = IPV4_PATTERN.sub("<ip>", normalized)
+        normalized = VOLATILE_NUMBER_PATTERN.sub("<number>", normalized)
+    return normalized
+
+
+def cross_run_duplicate_audit(
+    rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    event_ids_seen: dict[tuple[str, str], tuple[int, str]] = {}
+    event_text_seen: dict[str, tuple[int, str]] = {}
+    normalized_rows = []
+    exact_duplicates = []
+    for index, row in enumerate(rows):
+        group_id = str(row["group_id"])
+        host = row["host"]
+        event_id = row["event_id"]
+        event_key = (host, event_id)
+        previous_event = event_ids_seen.get(event_key)
+        if previous_event and previous_event[1] != group_id:
+            exact_duplicates.append({
+                "kind": "duplicate_event_id",
+                "host": host,
+                "event_id": event_id,
+                "groups": [previous_event[1], group_id],
+            })
+        else:
+            event_ids_seen[event_key] = (index, group_id)
+
+        text = _normalize_event_text(
+            row["raw_event_text"],
+            normalize_volatile=False,
+        )
+        normalized_rows.append((group_id, text))
+        previous = event_text_seen.get(text)
+        if previous and previous[1] != group_id:
+            exact_duplicates.append({
+                "kind": "exact_event_text",
+                "groups": [previous[1], group_id],
+            })
+        else:
+            event_text_seen[text] = (index, group_id)
+
+    if exact_duplicates:
+        return {
+            "exact_cross_run_duplicates": len(exact_duplicates),
+            "near_duplicate_pairs": 0,
+            "similarity_threshold": NEAR_DUPLICATE_SIMILARITY_THRESHOLD,
+            "examples": exact_duplicates[:10],
+        }
+
+    near_seen: dict[str, set[int]] = collections.defaultdict(set)
+    near_duplicate_pairs = []
+    for index, row in enumerate(rows):
+        group_id, normalized = normalized_rows[index]
+        normalized = _normalize_event_text(
+            normalized,
+            normalize_volatile=True,
+        )
+        shingles = (
+            {normalized}
+            if len(normalized) < 5
+            else {
+                normalized[offset:offset + 5]
+                for offset in range(len(normalized) - 4)
+            }
+        )
+        candidates = set().union(
+            *(near_seen[shingle] for shingle in shingles)
+        ) if shingles else set()
+        for candidate in candidates:
+            candidate_group, candidate_text = normalized_rows[candidate]
+            if candidate_group == group_id:
+                continue
+            candidate_text = _normalize_event_text(
+                candidate_text,
+                normalize_volatile=True,
+            )
+            similarity = difflib.SequenceMatcher(
+                None,
+                normalized,
+                candidate_text,
+                autojunk=False,
+            ).ratio()
+            if similarity >= NEAR_DUPLICATE_SIMILARITY_THRESHOLD:
+                near_duplicate_pairs.append({
+                    "groups": [candidate_group, group_id],
+                    "similarity": round(similarity, 6),
+                })
+                break
+        for shingle in shingles:
+            near_seen[shingle].add(index)
+
+    return {
+        "exact_cross_run_duplicates": 0,
+        "near_duplicate_pairs": len(near_duplicate_pairs),
+        "similarity_threshold": NEAR_DUPLICATE_SIMILARITY_THRESHOLD,
+        "examples": near_duplicate_pairs[:10],
+    }
+
+
+def validate_export_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    if not rows:
+        raise ValueError("Grouped CV export contains no events")
+
+    for index, row in enumerate(rows):
+        if (
+            not isinstance(row, dict)
+            or set(row) not in (
+                EXPORT_FIELDS,
+                EXPORT_FIELDS | {"record_index"},
+            )
+        ):
+            raise ValueError(
+                f"Unexpected grouped export schema at record {index}"
+            )
+        if (
+            not isinstance(row["host"], str)
+            or not row["host"].strip()
+            or not isinstance(row["raw_event_text"], str)
+            or not isinstance(row["scenario_markers"], list)
+            or not all(
+                isinstance(marker, str)
+                for marker in row["scenario_markers"]
+            )
+            or not isinstance(row["host_catalog"], list)
+            or not all(
+                isinstance(host, str) and host.strip()
+                for host in row["host_catalog"]
+            )
+            or not isinstance(row["scenario_marker_catalog"], list)
+            or not all(
+                isinstance(marker, str) and marker.strip()
+                for marker in row["scenario_marker_catalog"]
+            )
+            or not isinstance(row["leakage_flags"], list)
+            or not all(
+                isinstance(flag, str)
+                for flag in row["leakage_flags"]
+            )
+        ):
+            raise ValueError(
+                f"Invalid host, text, or shortcut catalogs at record {index}"
+            )
+        for field in (
+            "host_catalog",
+            "scenario_markers",
+            "scenario_marker_catalog",
+            "leakage_flags",
+        ):
+            values = row[field]
+            if values != sorted(set(values)):
+                raise ValueError(
+                    f"{field} must be sorted and unique at record {index}"
+                )
+
+    group_identity = {}
+    window_groups = {}
+    run_windows = {}
+    hosts_by_label = {label: set() for label in LABELS}
+    sources_by_label = {label: set() for label in LABELS}
+    event_source_counts = {
+        label: collections.Counter()
+        for label in LABELS
+    }
+    host_catalogs = {tuple(row["host_catalog"]) for row in rows}
+    marker_catalogs = {
+        tuple(row["scenario_marker_catalog"])
+        for row in rows
+    }
+    if len(host_catalogs) != 1 or len(marker_catalogs) != 1:
+        raise ValueError(
+            "Shortcut catalogs must be identical across export records"
+        )
+    hostnames = set(next(iter(host_catalogs)))
+    scenario_markers = {
+        marker.casefold()
+        for marker in next(iter(marker_catalogs))
+    }
+    if any(row["host"] not in hostnames for row in rows):
+        raise ValueError("A run host is missing from the host catalog")
+    if any(
+        not set(row["scenario_markers"]).issubset(scenario_markers)
+        for row in rows
+    ):
+        raise ValueError(
+            "A run's scenario markers are missing from the marker catalog"
+        )
+    shortcut_counts = collections.Counter()
+
+    for index, row in enumerate(rows):
+        run_id = row["run_id"]
+        if (
+            isinstance(run_id, bool)
+            or not isinstance(run_id, int)
+            or run_id <= 0
+        ):
+            raise ValueError(f"Invalid run_id at export record {index}")
+        group_id = str(row["group_id"])
+        if group_id != str(run_id):
+            raise ValueError(
+                f"group_id and run_id disagree at export record {index}"
+            )
+        expected_window_id = f"window-{run_id}"
+        if row["window_id"] != expected_window_id:
+            raise ValueError(
+                f"window_id and run_id disagree at export record {index}"
+            )
+        for field in ("host", "event_host", "source", "event_id"):
+            if not isinstance(row[field], str) or not row[field].strip():
+                raise ValueError(
+                    f"Missing {field} at export record {index}"
+                )
+        if row["event_host"] != row["host"]:
+            raise ValueError(
+                f"Observed host disagrees with run host at export record {index}"
+            )
+        if not isinstance(row["journal_unit"], str) or not isinstance(
+            row["journal_facility"],
+            str,
+        ):
+            raise ValueError(
+                f"Invalid journal source metadata at export record {index}"
+            )
+        expected_source = _expected_source(
+            row["journal_unit"],
+            row["journal_facility"],
+        )
+        if expected_source is None or row["source"] != expected_source:
+            raise ValueError(
+                f"Event source disagrees with journal metadata at "
+                f"export record {index}"
+            )
+        if row["label"] not in LABELS:
+            raise ValueError(f"Invalid label at export record {index}")
+        expected_provenance = (
+            "attack_run" if row["label"] == "attack"
+            else "benign_workload_run"
+        )
+        if row["provenance"] != expected_provenance:
+            raise ValueError(
+                f"Provenance and label disagree at export record {index}"
+            )
+        if (
+            not isinstance(row["raw_event_text"], str)
+            or not row["raw_event_text"].strip()
+        ):
+            raise ValueError(
+                f"Empty event text at export record {index}"
+            )
+        if (
+            not isinstance(row["scenario_markers"], list)
+            or not all(
+                isinstance(marker, str) and marker.strip()
+                for marker in row["scenario_markers"]
+            )
+        ):
+            raise ValueError(
+                f"Invalid scenario markers at export record {index}"
+            )
+        if (
+            not isinstance(row["leakage_flags"], list)
+            or not all(isinstance(flag, str) for flag in row["leakage_flags"])
+        ):
+            raise ValueError(
+                f"Invalid shortcut flags at export record {index}"
+            )
+        started = _parse_aware_timestamp(
+            row["window_started_at"],
+            "window_started_at",
+            index,
+        )
+        completed = _parse_aware_timestamp(
+            row["window_completed_at"],
+            "window_completed_at",
+            index,
+        )
+        if completed <= started:
+            raise ValueError(
+                f"Invalid run window at export record {index}"
+            )
+        identity = (
+            run_id,
+            row["window_id"],
+            row["host"],
+            row["label"],
+            row["provenance"],
+            row["window_started_at"],
+            row["window_completed_at"],
+            tuple(row["scenario_markers"]),
+        )
+        previous = group_identity.setdefault(group_id, identity)
+        if previous != identity:
+            raise ValueError(
+                f"Run {group_id} has inconsistent host, provenance, "
+                "window, or scenario metadata"
+            )
+        previous_group = window_groups.setdefault(row["window_id"], group_id)
+        if previous_group != group_id:
+            raise ValueError(
+                f"Window {row['window_id']} maps to multiple run identifiers"
+            )
+        previous_window = run_windows.setdefault(run_id, row["window_id"])
+        if previous_window != row["window_id"]:
+            raise ValueError(f"Duplicate run identifier: {run_id}")
+
+        hosts_by_label[row["label"]].add(row["host"])
+        sources_by_label[row["label"]].add(row["source"])
+        event_source_counts[row["label"]][row["source"]] += 1
+        computed_flags = _shortcut_flags(
+            row,
+            hostnames=hostnames,
+            scenario_markers=scenario_markers,
+        )
+        shortcut_counts.update(computed_flags)
+        exported_flags = set(row["leakage_flags"])
+        if exported_flags != computed_flags:
+            raise ValueError(
+                f"Shortcut audit does not match event text at export record {index}"
+            )
+
+    labels = group_labels(rows)
+    group_counts = collections.Counter(labels.values())
+    missing_groups = LABELS - set(group_counts)
+    if missing_groups:
+        raise ValueError(
+            "Grouped CV export is missing independent groups for label(s): "
+            + ", ".join(sorted(missing_groups))
+        )
+    for label, count in group_counts.items():
+        if count < MIN_GROUPS_PER_LABEL:
+            raise ValueError(
+                f"Need at least {MIN_GROUPS_PER_LABEL} independent "
+                f"{label} run groups; found {count}."
+            )
+    if hosts_by_label["attack"] != hosts_by_label["benign"]:
+        raise ValueError(
+            "Attack and benign runs must cover the same hosts; "
+            "host provenance is confounded with the label."
+        )
+    if sources_by_label["attack"] != sources_by_label["benign"]:
+        raise ValueError(
+            "Attack and benign runs must cover the same event sources; "
+            "event source is confounded with the label."
+        )
+    if shortcut_counts:
+        raise ValueError(
+            "Event text contains scenario, run, host, timestamp, or "
+            "collection-process shortcuts: "
+            + ", ".join(
+                f"{flag}={count}"
+                for flag, count in sorted(shortcut_counts.items())
+            )
+        )
+
+    duplicate_audit = cross_run_duplicate_audit(rows)
+    if duplicate_audit["exact_cross_run_duplicates"]:
+        raise ValueError(
+            "Cross-run duplicate event IDs or normalized event text found: "
+            f"{duplicate_audit['examples'][:3]}"
+        )
+    if duplicate_audit["near_duplicate_pairs"]:
+        raise ValueError(
+            "Cross-run near-duplicate event text found at similarity "
+            f">={NEAR_DUPLICATE_SIMILARITY_THRESHOLD}: "
+            f"{duplicate_audit['examples'][:3]}"
+        )
+
+    return {
+        "status": "passed",
+        "independent_run_groups": dict(group_counts),
+        "hosts_by_label": {
+            label: sorted(hosts)
+            for label, hosts in hosts_by_label.items()
+        },
+        "event_sources_by_label": {
+            label: dict(counts)
+            for label, counts in event_source_counts.items()
+        },
+        "cross_run_duplicate_audit": duplicate_audit,
+        "shortcut_audit": {
+            "status": "passed",
+            "flag_counts": dict(shortcut_counts),
+        },
+    }
 
 
 def group_labels(rows: list[dict[str, Any]]) -> dict[str, str]:
     labels: dict[str, set[str]] = collections.defaultdict(set)
     for row in rows:
-        labels[row["group_id"]].add(row["label"])
+        labels[str(row["group_id"])].add(row["label"])
     mixed = sorted(group for group, values in labels.items() if len(values) != 1)
     if mixed:
         raise ValueError(
@@ -158,10 +676,11 @@ def make_grouped_folds(
         )
         for label in sorted(LABELS)
     }
+    minimum_groups = max(n_splits, MIN_GROUPS_PER_LABEL)
     insufficient = {
         label: len(groups)
         for label, groups in groups_by_label.items()
-        if len(groups) < n_splits
+        if len(groups) < minimum_groups
     }
     if insufficient:
         counts = ", ".join(
@@ -169,8 +688,8 @@ def make_grouped_folds(
             for label, groups in sorted(groups_by_label.items())
         )
         raise ValueError(
-            f"Need at least {n_splits} independent run groups per label; "
-            f"found {counts}. No model was trained."
+            f"Need at least {minimum_groups} independent run groups per "
+            f"label; found {counts}. No model was trained."
         )
 
     rng = random.Random(seed)
@@ -227,7 +746,7 @@ def indices_for_groups(
     return [
         index
         for index, row in enumerate(rows)
-        if row["group_id"] in groups
+        if str(row["group_id"]) in groups
     ]
 
 
@@ -250,7 +769,7 @@ def binary_metrics(
                 false_negative += 1
         elif prediction == "attack":
             false_positive += 1
-        elif prediction == "benign":
+        else:
             true_negative += 1
 
     precision = (
@@ -269,10 +788,19 @@ def binary_metrics(
         else 0.0
     )
     benign_count = sum(row["label"] == "benign" for row in rows)
+    specificity = (
+        true_negative / benign_count if benign_count else None
+    )
     return {
         "precision": precision,
         "recall": recall,
         "f1": f1,
+        "specificity": specificity,
+        "balanced_accuracy": (
+            (recall + specificity) / 2
+            if specificity is not None
+            else None
+        ),
         "false_positive_rate": (
             false_positive / benign_count if benign_count else None
         ),
@@ -342,7 +870,7 @@ def _group_counts(
         }
     )
     for row, prediction in zip(rows, predictions):
-        entry = counts[row["group_id"]]
+        entry = counts[str(row["group_id"])]
         if row["label"] == "attack":
             entry["positive"] += 1
             if prediction == "attack":
@@ -353,7 +881,7 @@ def _group_counts(
             entry["negative"] += 1
             if prediction == "attack":
                 entry["fp"] += 1
-            elif prediction == "benign":
+            else:
                 entry["tn"] += 1
         if prediction is None:
             entry["invalid"] += 1
@@ -365,10 +893,15 @@ def _metrics_from_counts(counts: dict[str, int]) -> dict[str, float]:
     precision = tp / (tp + fp) if tp + fp else 0.0
     recall = tp / (tp + fn) if tp + fn else 0.0
     f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    specificity = (
+        counts["tn"] / counts["negative"] if counts["negative"] else 0.0
+    )
     return {
         "precision": precision,
         "recall": recall,
         "f1": f1,
+        "specificity": specificity,
+        "balanced_accuracy": (recall + specificity) / 2,
         "false_positive_rate": (
             fp / counts["negative"] if counts["negative"] else 0.0
         ),
@@ -915,7 +1448,7 @@ def main() -> None:
         raise ValueError("Grouped CV options are out of range")
 
     input_path = args.input.resolve()
-    rows = load_export(input_path)
+    rows, integrity_audit = load_export(input_path, include_audit=True)
     folds = make_grouped_folds(rows, args.folds, args.seed)
     output_dir = args.output_dir.resolve()
     if output_dir.exists():
@@ -967,16 +1500,22 @@ def main() -> None:
     }
     out_of_fold_filled = {name: set() for name in model_names}
     fold_results = []
+    fold_by_record = {}
 
     for fold_number, (train_groups, test_groups) in enumerate(folds, 1):
+        inner_seed = args.seed + fold_number
         fit_groups, validation_groups = split_training_groups(
             rows,
             train_groups,
-            args.seed + fold_number,
+            inner_seed,
         )
         fit_indices = indices_for_groups(rows, fit_groups)
         validation_indices = indices_for_groups(rows, validation_groups)
         test_indices = indices_for_groups(rows, test_groups)
+        fold_by_record.update({
+            index: fold_number
+            for index in test_indices
+        })
         fit_rows = [rows[index] for index in fit_indices]
         validation_rows = [rows[index] for index in validation_indices]
         test_rows = [rows[index] for index in test_indices]
@@ -1049,6 +1588,11 @@ def main() -> None:
         }
         fold_metrics = {}
         for model_name, predictions in fold_predictions.items():
+            if len(predictions) != len(test_indices):
+                raise RuntimeError(
+                    f"{model_name} returned {len(predictions)} predictions "
+                    f"for {len(test_indices)} shared test events"
+                )
             for index, prediction in zip(test_indices, predictions):
                 out_of_fold[model_name][index] = prediction
                 out_of_fold_filled[model_name].add(index)
@@ -1058,10 +1602,16 @@ def main() -> None:
             )
         fold_results.append({
             "fold": fold_number,
+            "outer_split_seed": args.seed,
+            "inner_validation_seed": inner_seed,
             "fit_group_count": len(fit_groups),
             "validation_group_count": len(validation_groups),
             "test_group_count": len(test_groups),
             "test_event_count": len(test_rows),
+            "fit_groups": sorted(fit_groups),
+            "validation_groups": sorted(validation_groups),
+            "test_groups": sorted(test_groups),
+            "test_record_indices": test_indices,
             "metrics": fold_metrics,
             "training": {
                 "naive_bayes": {
@@ -1082,9 +1632,18 @@ def main() -> None:
             )
 
     fold_summary = {}
+    metric_names = (
+        "precision",
+        "recall",
+        "f1",
+        "specificity",
+        "balanced_accuracy",
+        "false_positive_rate",
+        "invalid_rate",
+    )
     for model_name in model_names:
         fold_summary[model_name] = {}
-        for metric in ("precision", "recall", "f1", "false_positive_rate"):
+        for metric in metric_names:
             fold_summary[model_name][metric] = _mean_std([
                 result["metrics"][model_name][metric]
                 for result in fold_results
@@ -1103,10 +1662,39 @@ def main() -> None:
     group_counts = collections.Counter(
         group_labels(rows).values()
     )
+    independent_group_counts = {
+        label: sum(
+            group_label == label
+            for group_label in group_labels(rows).values()
+        )
+        for label in sorted(LABELS)
+    }
+    exploratory_reasons = [
+        "Labels are derived from run provenance and have not been "
+        "independently verified.",
+    ]
+    if any(
+        count < EXPLORATORY_GROUPS_PER_LABEL
+        for count in independent_group_counts.values()
+    ):
+        exploratory_reasons.append(
+            "At least one class has fewer than "
+            f"{EXPLORATORY_GROUPS_PER_LABEL} independent run groups."
+        )
     report = {
         "method": "Stratified grouped k-fold CV by attack-run group_id",
+        "result_status": "exploratory",
+        "exploratory_assessment": {
+            "status": "exploratory",
+            "reasons": exploratory_reasons,
+            "minimum_groups_required_per_label": MIN_GROUPS_PER_LABEL,
+            "groups_per_label_for_size_assessment": (
+                EXPLORATORY_GROUPS_PER_LABEL
+            ),
+        },
         "input_sha256": sha256_file(input_path),
         "input_file": str(input_path),
+        "dataset_integrity_audit": integrity_audit,
         "label_provenance": (
             "Labels are consumed as exported from attack-run/benign-run "
             "provenance; this script does not relabel or independently verify "
@@ -1116,6 +1704,7 @@ def main() -> None:
         "groups": {
             "total": len(group_labels(rows)),
             "by_label": dict(group_counts),
+            "independent_run_groups_by_label": independent_group_counts,
         },
         "events": len(rows),
         "fold_count": args.folds,
@@ -1132,6 +1721,23 @@ def main() -> None:
             "replicates": args.bootstrap_replicates,
             "seed": args.seed,
             "interval": "percentile 2.5th to 97.5th",
+            "paired_comparison_design": (
+                "Each bootstrap replicate samples the same complete run "
+                "groups for every model."
+            ),
+        },
+        "randomness": {
+            "base_seed": args.seed,
+            "outer_fold_seed": args.seed,
+            "inner_validation_seed_by_fold": {
+                str(fold_number): args.seed + fold_number
+                for fold_number in range(1, args.folds + 1)
+            },
+            "training_seed_by_fold": {
+                str(fold_number): args.seed + fold_number
+                for fold_number in range(1, args.folds + 1)
+            },
+            "lora_epoch_order": "seed + epoch within each fold",
         },
         "models": {
             "naive_bayes": (
@@ -1150,6 +1756,31 @@ def main() -> None:
         },
         "base_model": MODEL_ID,
         "base_model_revision": MODEL_REVISION,
+        "training_configuration": {
+            "folds": args.folds,
+            "seed": args.seed,
+            "bootstrap_replicates": args.bootstrap_replicates,
+            "max_length": args.max_length,
+            "feature_batch_size": args.batch_size,
+            "torch_threads": args.threads,
+            "frozen_head": {
+                "epochs": args.head_epochs,
+                "patience": args.head_patience,
+                "weight_decay": 0.05,
+                "learning_rate": args.learning_rate,
+            },
+            "lora_adapter": {
+                "epochs": args.lora_epochs,
+                "patience": args.lora_patience,
+                "rank": 8,
+                "alpha": 16,
+                "dropout": 0.05,
+                "gradient_accumulation_steps": 4,
+                "max_new_tokens": 16,
+                "learning_rate": args.learning_rate,
+            },
+            "naive_bayes": {"alpha": args.nb_alpha},
+        },
         "software": {
             "python": sys.version.split()[0],
             "torch": torch.__version__,
@@ -1177,13 +1808,22 @@ def main() -> None:
         },
         "metric_policy": {
             "invalid_lora_outputs": (
-                "Invalid attack events count as false negatives; invalid "
-                "outputs do not count as positive predictions. Report "
-                "invalid_rate separately."
+                "Invalid attack outputs count as false negatives; invalid "
+                "benign outputs count as true negatives. Invalid outputs "
+                "never count as positive predictions and are reported "
+                "separately."
             ),
             "false_positive_rate": (
                 "False positives divided by all benign events, including "
-                "benign events with invalid LoRA outputs."
+                "benign events with invalid LoRA outputs, which are counted "
+                "as true negatives."
+            ),
+            "specificity": (
+                "True negatives divided by all benign events; invalid benign "
+                "outputs count as true negatives."
+            ),
+            "balanced_accuracy": (
+                "Arithmetic mean of attack recall and benign specificity."
             ),
             "weighting": (
                 "Event-level metrics; confidence intervals resample complete "
@@ -1208,8 +1848,13 @@ def main() -> None:
         for index, row in enumerate(rows):
             item = {
                 "record_index": index,
+                "fold": fold_by_record[index],
                 "window_id": row["window_id"],
                 "group_id": row["group_id"],
+                "run_id": row["run_id"],
+                "host": row["host"],
+                "source": row["source"],
+                "event_id": row["event_id"],
                 "label": row["label"],
                 **{
                     model_name: out_of_fold[model_name][index]

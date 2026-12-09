@@ -8,6 +8,12 @@ from flask import current_app
 
 MODEL_ID = "HuggingFaceTB/SmolLM2-135M-Instruct"
 MODEL_REVISION = "12fd25f77366fa6b3b4b768ec3050bf629380bac"
+ARTIFACT_TYPE = "peft_lora_adapter"
+ARTIFACT_VERSION = "1"
+CLASSIFICATION_HEAD_ARTIFACT_TYPE = "frozen_smollm2_linear_head"
+CLASSIFICATION_HEAD_ARTIFACT_VERSION = "1"
+NAIVE_BAYES_ARTIFACT_TYPE = "word_ngram_multinomial_naive_bayes"
+NAIVE_BAYES_ARTIFACT_VERSION = "1"
 VALID_CATEGORIES = frozenset({
     "Brute Force Attack",
     "Command Injection",
@@ -64,8 +70,31 @@ class SmolLM2ClassifierService:
             "enabled": enabled,
             "status": status,
             "model": MODEL_ID,
+            "model_name": MODEL_ID,
             "model_revision": MODEL_REVISION,
+            "artifact_type": ARTIFACT_TYPE,
+            "artifact_version": ARTIFACT_VERSION,
             "requires_human_review": True,
+        }
+
+    @classmethod
+    def model_status(cls) -> dict[str, Any]:
+        enabled = bool(current_app.config.get("AI_CLASSIFIER_ENABLED", False))
+        adapter_value = current_app.config.get("AI_CLASSIFIER_ADAPTER_DIR")
+        adapter_dir = (
+            Path(adapter_value)
+            if isinstance(adapter_value, str) and adapter_value.strip()
+            else None
+        )
+        if not enabled:
+            status = "disabled"
+        elif adapter_dir is None or not adapter_dir.is_dir():
+            status = "unavailable"
+        else:
+            status = "configured_not_loaded"
+        return {
+            **cls._result_base(enabled, status),
+            "runtime": "local_cpu",
         }
 
     @classmethod
@@ -96,7 +125,7 @@ class SmolLM2ClassifierService:
 
             try:
                 tokenizer = AutoTokenizer.from_pretrained(
-                    str(adapter_dir),
+                    MODEL_ID,
                     revision=MODEL_REVISION,
                     local_files_only=True,
                 )
@@ -181,7 +210,11 @@ class SmolLM2ClassifierService:
         if not enabled:
             return cls._result_base(False, "disabled")
 
-        if not isinstance(event_text, str) or not event_text.strip():
+        if not isinstance(event_text, str):
+            result = cls._result_base(True, "invalid_input")
+            result["error_code"] = "event_text_must_be_string"
+            return result
+        if not event_text.strip():
             result = cls._result_base(True, "invalid_input")
             result["error_code"] = "empty_event_text"
             return result

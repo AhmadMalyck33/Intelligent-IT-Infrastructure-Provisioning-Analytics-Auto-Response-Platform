@@ -2,6 +2,10 @@
 -a always,exit -F arch=b64 -S execve -F auid>=1000 -F auid!=unset -k infrasecure_execve
 -a always,exit -F arch=b32 -S execve -F auid>=1000 -F auid!=unset -k infrasecure_execve
 
+# Track local-account database changes for temporary-account scenarios.
+-w /etc/passwd -p wa -k infrasecure_accounts
+-w /etc/shadow -p wa -k infrasecure_accounts
+
 # Watch cron configuration and the target's SSH key directory.
 {% for path_result in infra_cron_watch_paths.results %}
 {% if path_result.stat.exists %}

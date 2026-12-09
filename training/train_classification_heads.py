@@ -15,6 +15,10 @@ from typing import Any
 
 MODEL_ID = "HuggingFaceTB/SmolLM2-135M-Instruct"
 MODEL_REVISION = "12fd25f77366fa6b3b4b768ec3050bf629380bac"
+HEAD_ARTIFACT_TYPE = "frozen_smollm2_linear_head"
+HEAD_ARTIFACT_VERSION = "1"
+NAIVE_BAYES_ARTIFACT_TYPE = "word_ngram_multinomial_naive_bayes"
+NAIVE_BAYES_ARTIFACT_VERSION = "1"
 DEFAULT_DATA_DIR = Path.home() / "Downloads" / "infrasecure_training_data_200"
 DEFAULT_OUTPUT_ROOT = Path(__file__).resolve().parent / "outputs"
 EVENT_PREFIX = re.compile(
@@ -22,6 +26,11 @@ EVENT_PREFIX = re.compile(
     flags=re.IGNORECASE,
 )
 WORD_PATTERN = re.compile(r"[a-z0-9]+")
+FEATURE_EXTRACTION_METHOD = (
+    "Frozen base model final-layer hidden state at the last non-padding "
+    "assistant-generation-prefix token; features are standardized using "
+    "training-split mean and scale."
+)
 
 if __package__:
     from .train_cpu_lora import (
@@ -39,6 +48,37 @@ else:
         load_splits,
         sha256_file,
     )
+
+
+def classification_head_artifact_metadata(
+    hidden_size: int,
+    categories: list[str],
+    max_length: int,
+) -> dict[str, Any]:
+    return {
+        "artifact_type": HEAD_ARTIFACT_TYPE,
+        "artifact_version": HEAD_ARTIFACT_VERSION,
+        "base_model": MODEL_ID,
+        "base_model_revision": MODEL_REVISION,
+        "tokenizer": {
+            "model": MODEL_ID,
+            "revision": MODEL_REVISION,
+            "source": "base_model_chat_template",
+        },
+        "architecture": (
+            "Frozen SmolLM2 final-prompt-token representation; separate "
+            "binary detection and conditional attack-category linear heads."
+        ),
+        "feature_extraction": {
+            "method": FEATURE_EXTRACTION_METHOD,
+            "pooling": "last_non_padding_hidden_state",
+            "hidden_size": hidden_size,
+            "max_length": max_length,
+        },
+        "categories": categories,
+        "weights_file": "classifier_head.safetensors",
+        "metadata_file": "classifier_head.json",
+    }
 
 
 def parse_args() -> argparse.Namespace:
@@ -1022,18 +1062,15 @@ def main() -> None:
         raise RuntimeError(
             "Reloaded classification-head weights do not reproduce predictions"
         )
+    head_artifact = classification_head_artifact_metadata(
+        hidden_size,
+        categories,
+        args.max_length,
+    )
     (output_dir / "classifier_head.json").write_text(
         json.dumps(
             {
-                "base_model": MODEL_ID,
-                "base_model_revision": MODEL_REVISION,
-                "architecture": (
-                    "Frozen SmolLM2 final-prompt-token representation; "
-                    "separate binary detection and conditional attack-category "
-                    "linear heads."
-                ),
-                "hidden_size": hidden_size,
-                "categories": categories,
+                **head_artifact,
                 "selected_epoch": best_epoch,
                 "decision_threshold": head_threshold,
                 "training_class_weights": {
@@ -1063,6 +1100,8 @@ def main() -> None:
     (output_dir / "multinomial_nb.json").write_text(
         json.dumps(
             {
+                "artifact_type": NAIVE_BAYES_ARTIFACT_TYPE,
+                "artifact_version": NAIVE_BAYES_ARTIFACT_VERSION,
                 "binary_model": binary_nb.to_dict(),
                 "conditional_category_model": category_nb.to_dict(),
                 "alpha": args.nb_alpha,
@@ -1089,6 +1128,17 @@ def main() -> None:
     report = {
         "base_model": MODEL_ID,
         "base_model_revision": MODEL_REVISION,
+        "artifacts": {
+            "classification_head": head_artifact,
+            "naive_bayes": {
+                "artifact_type": NAIVE_BAYES_ARTIFACT_TYPE,
+                "artifact_version": NAIVE_BAYES_ARTIFACT_VERSION,
+                "feature_extraction": (
+                    "Lowercase word unigrams and adjacent bigrams; common "
+                    "instruction prefix removed; vocabulary learned on train only."
+                ),
+            },
+        },
         "offline": True,
         "device": "cpu",
         "dataset_sha256": dataset_hashes,
@@ -1100,6 +1150,7 @@ def main() -> None:
         "reference_evaluation_directory": str(reference_dir),
         "feature_extraction": {
             "model": MODEL_ID,
+            "method": FEATURE_EXTRACTION_METHOD,
             "pooling": "last non-padding hidden state at assistant generation prefix",
             "base_model_trainable": False,
             "classifier_head_trainable_parameters": hidden_size * 17 + 17,

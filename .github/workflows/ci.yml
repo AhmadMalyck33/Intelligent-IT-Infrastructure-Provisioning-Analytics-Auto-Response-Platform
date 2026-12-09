@@ -30,7 +30,7 @@ jobs:
 
       - name: Run tests
         env:
-          PYTHONPATH: backend
+          PYTHONPATH: backend:.
         run: pytest tests -q
 
       - name: Run pyflakes

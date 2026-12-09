@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      PYTHONPATH: backend
+      PYTHONPATH: backend:.
       SECRET_KEY: ci-only-secret-not-for-deployment
       INFRASECURE_API_KEY: ci-only-api-key-not-for-deployment
       SPLUNK_WEBHOOK_TOKEN: ci-only-webhook-token-not-for-deployment-32
@@ -121,9 +121,11 @@ jobs:
             (Resolve-Path "tests/pester/ProvisioningHelpers.Tests.ps1").Path
           )
           $results = @(
-            Invoke-ScriptAnalyzer `
-              -Path $scriptPaths `
-              -Severity Error
+            foreach ($scriptPath in $scriptPaths) {
+              Invoke-ScriptAnalyzer `
+                -Path $scriptPath `
+                -Severity Error
+            }
           )
           if ($results.Count -gt 0) {
             $results | Format-List
@@ -176,7 +178,7 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     env:
-      PYTHONPATH: backend
+      PYTHONPATH: backend:.
       CI_REPORT_DIR: reports
       SECRET_KEY: ci-only-secret-not-for-deployment
       INFRASECURE_API_KEY: ci-only-api-key-not-for-deployment

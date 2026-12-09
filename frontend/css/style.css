@@ -672,6 +672,12 @@ td {
     vertical-align: middle;
 }
 
+.failure-reason[title] {
+    cursor: help;
+    text-decoration: underline dotted;
+    text-underline-offset: 2px;
+}
+
 tbody tr:hover {
     background: rgba(255, 255, 255, 0.025);
 }

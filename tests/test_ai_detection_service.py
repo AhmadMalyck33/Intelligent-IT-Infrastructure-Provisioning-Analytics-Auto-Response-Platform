@@ -1,3 +1,6 @@
+import json
+from contextlib import nullcontext
+
 import pytest
 
 from app.extensions import db
@@ -7,6 +10,10 @@ from app.services.ai_detection_service import (
     InvalidAnalysisEvent,
 )
 from app.services.ollama_service import OllamaError, OllamaService
+from app.services.smollm2_classifier_service import (
+    MODEL_REVISION,
+    SmolLM2ClassifierService,
+)
 from app.services.splunk_service import SplunkService
 
 
@@ -55,6 +62,24 @@ def create_ssh_log_sample(test_only=False, system_ip="192.168.56.30"):
     return sample
 
 
+def create_auditd_log_sample():
+    sample = create_ssh_log_sample()
+    sample.event_type = "audit_execve"
+    sample.raw_log = "type=EXECVE a0=useradd"
+    sample.parsed_data = {
+        "simulation_type": "audit_execve",
+        "test_only": False,
+        "journal_event": {
+            "_HOSTNAME": "fyp-linux-target",
+            "SYSLOG_FACILITY": "22",
+            "SYSLOG_IDENTIFIER": "audispd",
+            "MESSAGE": "type=EXECVE a0=useradd",
+        },
+    }
+    db.session.commit()
+    return sample
+
+
 def valid_model_result(**overrides):
     result = {
         "detected": True,
@@ -73,6 +98,56 @@ def valid_model_result(**overrides):
     }
     result.update(overrides)
     return result
+
+
+class FakePromptTensor:
+    shape = (1, 4)
+    device = "cpu"
+
+    def to(self, device):
+        assert device == "cpu"
+        return self
+
+
+class FakeGeneratedTensor:
+    def __getitem__(self, key):
+        assert key == (0, slice(4, None))
+        return [5, 6]
+
+
+class FakeClassifierTorch:
+    @staticmethod
+    def inference_mode():
+        return nullcontext()
+
+
+class FakeClassifierTokenizer:
+    eos_token_id = 2
+
+    def __init__(self, output):
+        self.output = output
+        self.messages = None
+
+    def apply_chat_template(self, messages, **kwargs):
+        self.messages = messages
+        assert kwargs["return_tensors"] == "pt"
+        return FakePromptTensor()
+
+    def decode(self, token_ids, **kwargs):
+        assert token_ids == [5, 6]
+        assert kwargs["skip_special_tokens"] is True
+        return json.dumps(self.output)
+
+
+class FakeClassifierModel:
+    def __init__(self):
+        self.generation_options = None
+
+    def generate(self, **kwargs):
+        self.generation_options = kwargs
+        assert kwargs["input_ids"].device == "cpu"
+        assert kwargs["do_sample"] is False
+        return FakeGeneratedTensor()
 
 
 def test_analysis_persists_candidate_rule_and_is_idempotent(app, monkeypatch):
@@ -113,6 +188,111 @@ def test_analysis_persists_candidate_rule_and_is_idempotent(app, monkeypatch):
         assert len(calls) == 1
 
 
+def test_mocked_classifier_is_stored_as_advisory_candidate(
+    app, monkeypatch, tmp_path
+):
+    sample = create_ssh_log_sample()
+    app.config["AI_CLASSIFIER_ENABLED"] = True
+    app.config["AI_CLASSIFIER_ADAPTER_DIR"] = str(tmp_path)
+    tokenizer = FakeClassifierTokenizer({
+        "detected": True,
+        "category": "SSH Brute Force",
+        "severity": "high",
+        "explanation": "A model-only advisory for the event.",
+    })
+    model = FakeClassifierModel()
+    monkeypatch.setattr(
+        OllamaService,
+        "analyze_event",
+        lambda evidence: (
+            valid_model_result(detected=False),
+            "llama3.2:3b",
+        ),
+    )
+    monkeypatch.setattr(
+        SmolLM2ClassifierService,
+        "_load_runtime",
+        classmethod(
+            lambda cls, adapter_dir: (
+                FakeClassifierTorch,
+                model,
+                tokenizer,
+            )
+        ),
+    )
+
+    with app.app_context():
+        result, created = AIAnalysisService.analyze_log_sample(sample.id)
+        rule = AIRule.query.filter_by(source_log_sample_id=sample.id).one()
+
+        assert created is True
+        assert result["detected"] is False
+        assert result["classifier"]["status"] == "scored"
+        assert result["classifier"]["model_revision"] == MODEL_REVISION
+        assert result["classifier"]["requires_human_review"] is True
+        assert result["classifier"]["prediction"]["detected"] is True
+        assert rule.status == "candidate"
+        assert rule.generated_by == "Ollama"
+        assert rule.analysis_result["classifier"] == result["classifier"]
+        assert model.generation_options["max_new_tokens"] == 96
+
+
+def test_missing_classifier_adapter_does_not_block_ollama_candidate(
+    app, monkeypatch, tmp_path
+):
+    sample = create_ssh_log_sample()
+    app.config["AI_CLASSIFIER_ENABLED"] = True
+    app.config["AI_CLASSIFIER_ADAPTER_DIR"] = str(tmp_path / "missing")
+    monkeypatch.setattr(
+        OllamaService,
+        "analyze_event",
+        lambda evidence: (valid_model_result(), "llama3.2:3b"),
+    )
+
+    with app.app_context():
+        result, created = AIAnalysisService.analyze_log_sample(sample.id)
+        rule = AIRule.query.filter_by(source_log_sample_id=sample.id).one()
+
+        assert created is True
+        assert result["classifier"]["status"] == "unavailable"
+        assert result["classifier"]["error_code"] == "adapter_not_found"
+        assert result["classifier"]["requires_human_review"] is True
+        assert rule.status == "candidate"
+
+
+def test_classifier_does_not_create_rule_when_ollama_phrase_is_rejected(
+    app, monkeypatch, tmp_path
+):
+    sample = create_ssh_log_sample()
+    app.config["AI_CLASSIFIER_ENABLED"] = True
+    app.config["AI_CLASSIFIER_ADAPTER_DIR"] = str(tmp_path)
+    monkeypatch.setattr(
+        OllamaService,
+        "analyze_event",
+        lambda evidence: (
+            valid_model_result(rule_message_contains="Not in event"),
+            "llama3.2:3b",
+        ),
+    )
+    monkeypatch.setattr(
+        SmolLM2ClassifierService,
+        "score_log_sample",
+        lambda sample, event_text: {
+            "status": "scored",
+            "prediction": {"detected": True},
+            "requires_human_review": True,
+        },
+    )
+
+    with app.app_context():
+        result, created = AIAnalysisService.analyze_log_sample(sample.id)
+
+        assert created is False
+        assert result["rule_validation"]["valid"] is False
+        assert "classifier" not in result
+        assert AIRule.query.filter_by(source_log_sample_id=sample.id).count() == 0
+
+
 def test_analysis_rejects_test_only_event_before_inference(app, monkeypatch):
     sample = create_ssh_log_sample(test_only=True)
     monkeypatch.setattr(
@@ -123,6 +303,27 @@ def test_analysis_rejects_test_only_event_before_inference(app, monkeypatch):
 
     with app.app_context():
         with pytest.raises(InvalidAnalysisEvent, match="Test-only"):
+            AIAnalysisService.analyze_log_sample(sample.id)
+
+
+def test_analysis_rejects_unallowlisted_journal_unit(app, monkeypatch):
+    sample = create_ssh_log_sample()
+    sample.parsed_data = {
+        **sample.parsed_data,
+        "journal_event": {
+            **sample.parsed_data["journal_event"],
+            "_SYSTEMD_UNIT": "untrusted.service",
+        },
+    }
+    db.session.commit()
+    monkeypatch.setattr(
+        OllamaService,
+        "analyze_event",
+        lambda evidence: pytest.fail("Unsupported event reached Ollama"),
+    )
+
+    with app.app_context():
+        with pytest.raises(InvalidAnalysisEvent, match="supported SSH and audit"):
             AIAnalysisService.analyze_log_sample(sample.id)
 
 
@@ -289,6 +490,78 @@ def test_generated_rule_is_checked_by_splunk_and_matches_source_event(
     assert validation["splunk_syntax_verified"] is True
     assert validation["sample_event_matched"] is True
     assert validation["matching_event_count"] == 1
+
+
+def test_auditd_rule_uses_backend_source_and_matches_mocked_splunk_event(
+    app, monkeypatch
+):
+    sample = create_auditd_log_sample()
+    evidence_seen = []
+
+    def fake_inference(evidence):
+        evidence_seen.append(evidence)
+        return (
+            valid_model_result(
+                title="Audit useradd execution",
+                rule_name="Audit Useradd",
+                rule_message_contains="useradd",
+            ),
+            "llama3.2:3b",
+        )
+
+    monkeypatch.setattr(
+        OllamaService,
+        "analyze_event",
+        fake_inference,
+    )
+    splunk_queries = []
+
+    def fake_create_search_job(query):
+        splunk_queries.append(query)
+        return {"sid": "auditd-search"}
+
+    monkeypatch.setattr(
+        SplunkService,
+        "create_search_job",
+        fake_create_search_job,
+    )
+    monkeypatch.setattr(
+        SplunkService,
+        "get_search_job",
+        lambda sid: {
+            "sid": sid,
+            "dispatch_state": "DONE",
+            "is_done": True,
+            "result_count": 1,
+        },
+    )
+    monkeypatch.setattr(
+        SplunkService,
+        "get_search_results",
+        lambda sid, count: [{
+            "host": "fyp-linux-target",
+            "_raw": '{"MESSAGE":"type=EXECVE a0=useradd"}',
+        }],
+    )
+
+    with app.app_context():
+        result, created = AIAnalysisService.analyze_log_sample(sample.id)
+        assert created is True
+        assert evidence_seen[0]["systemd_unit"] == "auditd"
+        assert evidence_seen[0]["splunk_source"] == "systemd:journal:auditd"
+        expected_query = (
+            'search index=fyp_security sourcetype=_json '
+            'source="systemd:journal:auditd" host="fyp-linux-target" '
+            'earliest=-7d "useradd"'
+        )
+        assert result["rule_validation"]["query"] == expected_query
+
+        rule = AIRule.query.filter_by(source_log_sample_id=sample.id).one()
+        assert rule.detection_query == expected_query
+        validation = AIAnalysisService.validate_saved_rule(rule.id)
+        assert splunk_queries == [expected_query]
+        assert validation["rule_validation"]["splunk_syntax_verified"] is True
+        assert validation["rule_validation"]["sample_event_matched"] is True
 
 
 def test_manual_rule_cannot_use_generated_rule_validation(client):

@@ -14,6 +14,7 @@ from typing import Any
 
 
 MODEL_ID = "HuggingFaceTB/SmolLM2-135M-Instruct"
+MODEL_REVISION = "12fd25f77366fa6b3b4b768ec3050bf629380bac"
 DEFAULT_DATA_DIR = Path.home() / "Downloads" / "infrasecure_training_data_200"
 DEFAULT_OUTPUT_ROOT = Path(__file__).resolve().parent / "outputs"
 EVENT_PREFIX = re.compile(
@@ -818,10 +819,12 @@ def main() -> None:
     print(f"Loading cached {MODEL_ID} locally for frozen feature extraction.")
     tokenizer = AutoTokenizer.from_pretrained(
         MODEL_ID,
+        revision=MODEL_REVISION,
         local_files_only=True,
     )
     model = AutoModelForCausalLM.from_pretrained(
         MODEL_ID,
+        revision=MODEL_REVISION,
         torch_dtype=torch.float32,
         low_cpu_mem_usage=True,
         local_files_only=True,
@@ -1023,6 +1026,7 @@ def main() -> None:
         json.dumps(
             {
                 "base_model": MODEL_ID,
+                "base_model_revision": MODEL_REVISION,
                 "architecture": (
                     "Frozen SmolLM2 final-prompt-token representation; "
                     "separate binary detection and conditional attack-category "
@@ -1084,6 +1088,7 @@ def main() -> None:
     }
     report = {
         "base_model": MODEL_ID,
+        "base_model_revision": MODEL_REVISION,
         "offline": True,
         "device": "cpu",
         "dataset_sha256": dataset_hashes,

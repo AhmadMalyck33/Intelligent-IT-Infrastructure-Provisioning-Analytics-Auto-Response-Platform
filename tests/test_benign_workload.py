@@ -226,6 +226,7 @@ def test_builds_bounded_workload_with_private_apt_guard_and_cleanup():
     assert "/etc/cron.d" in command
     assert "admin-notes.txt" in command
     assert "trap cleanup EXIT HUP INT TERM" in command
+    assert 'work_dir=$(mktemp -d -- "$HOME/infrasecure-benign-' in command
     assert "rmdir -- \"$work_dir\"" in command
     assert "rm -rf" not in command
     assert "archive.ubuntu.com" not in command

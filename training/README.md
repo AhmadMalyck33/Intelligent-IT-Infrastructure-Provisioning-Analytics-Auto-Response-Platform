@@ -11,7 +11,7 @@ From the repository root in PowerShell:
 ```powershell
 & '.\backend\.venv\Scripts\python.exe' -m venv '.\training\.venv'
 & '.\training\.venv\Scripts\python.exe' -m pip install --upgrade pip
-& '.\training\.venv\Scripts\python.exe' -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+& '.\training\.venv\Scripts\python.exe' -m pip install 'torch==2.15.0+cpu' --index-url https://download.pytorch.org/whl/cpu
 & '.\training\.venv\Scripts\python.exe' -m pip install -r '.\training\requirements-cpu.txt'
 ```
 
@@ -21,9 +21,9 @@ Use the prepared sanitized splits:
 
 ```powershell
 & '.\training\.venv\Scripts\python.exe' '.\training\train_cpu_lora.py' `
-  --train 'C:\Users\Ahmad\Downloads\infrasecure_training_data_200\train.jsonl' `
-  --validation 'C:\Users\Ahmad\Downloads\infrasecure_training_data_200\validation.jsonl' `
-  --test 'C:\Users\Ahmad\Downloads\infrasecure_training_data_200\test.jsonl' `
+  --train '<DATA_DIR>\train.jsonl' `
+  --validation '<DATA_DIR>\validation.jsonl' `
+  --test '<DATA_DIR>\test.jsonl' `
   --epochs 8 --learning-rate 0.0001 --lora-rank 8 --lora-alpha 16 `
   --lora-dropout 0.05 --gradient-accumulation-steps 4 `
   --class-balance-power 0.5 `
@@ -31,7 +31,17 @@ Use the prepared sanitized splits:
   --early-stopping-patience 2 --early-stopping-min-delta 0.001
 ```
 
-Training and evaluation require the public base checkpoint to already be present in the local Hugging Face cache. These commands do not access the network. Training runs on CPU and may take over an hour on this laptop. The trainer uses single-example microbatches with gradient accumulation of four (effective batch size 4), exposes a normalized class-balance power, checks duplicate IDs and event text across splits, rejects truncation, and selects a checkpoint by all-example validation detection macro-F1 with early stopping. It records validation loss and task metrics for each epoch. Its output parser accepts only the exact JSON schema, known categories, supported severities, and consistent detection/category labels. It evaluates the base model and selected adapter on the same held-out test split and saves:
+Replace `<DATA_DIR>` in the commands with the directory containing the prepared
+`train.jsonl`, `validation.jsonl`, and `test.jsonl` files.
+
+The CPU dependency versions are pinned in `requirements-cpu.txt`; the
+PyTorch line is the CPU-only wheel. The base checkpoint is pinned to Hugging
+Face revision `12fd25f77366fa6b3b4b768ec3050bf629380bac`. Training and
+evaluation use `local_files_only=True`, so this exact revision must already be
+present in the local Hugging Face cache and commands do not download model
+files. Each generated `evaluation.json` records `base_model_revision`.
+
+Training runs on CPU and may take over an hour on this laptop. The trainer uses single-example microbatches with gradient accumulation of four (effective batch size 4), exposes a normalized class-balance power, checks duplicate IDs and event text across splits, rejects truncation, and selects a checkpoint by all-example validation detection macro-F1 with early stopping. It records validation loss and task metrics for each epoch. Its output parser accepts only the exact JSON schema, known categories, supported severities, and consistent detection/category labels. It evaluates the base model and selected adapter on the same held-out test split and saves:
 
 - `adapter/`: best-validation LoRA adapter and tokenizer files
 - `evaluation.json`: reproducibility metadata, all-example and valid-only metrics, per-class results, confusion matrices, and invalid-output diagnostics
@@ -58,9 +68,9 @@ After training, evaluate a saved adapter against the same split without retraini
 ```powershell
 & '.\training\.venv\Scripts\python.exe' '.\training\evaluate_cpu_lora.py' `
   --adapter-dir '.\training\outputs\<run-folder>\adapter' `
-  --train 'C:\Users\Ahmad\Downloads\infrasecure_training_data_200\train.jsonl' `
-  --validation 'C:\Users\Ahmad\Downloads\infrasecure_training_data_200\validation.jsonl' `
-  --test 'C:\Users\Ahmad\Downloads\infrasecure_training_data_200\test.jsonl'
+  --train '<DATA_DIR>\train.jsonl' `
+  --validation '<DATA_DIR>\validation.jsonl' `
+  --test '<DATA_DIR>\test.jsonl'
 ```
 
 The evaluator checks split disjointness, loads the base checkpoint and adapter from local disk, and evaluates both models on exactly the same test rows. It creates a new `evaluation_<timestamp>` folder with `evaluation.json` and `test_predictions.jsonl`; it refuses to overwrite an existing folder. The JSON report includes the all-example and valid-only confusion matrices, per-class results, and invalid raw outputs.
@@ -226,9 +236,9 @@ Choose an output path that does not already exist:
 
 ```powershell
 & '.\training\.venv\Scripts\python.exe' '.\training\train_classification_heads.py' `
-  --train 'C:\Users\Ahmad\Downloads\infrasecure_training_data_200\train.jsonl' `
-  --validation 'C:\Users\Ahmad\Downloads\infrasecure_training_data_200\validation.jsonl' `
-  --test 'C:\Users\Ahmad\Downloads\infrasecure_training_data_200\test.jsonl' `
+  --train '<DATA_DIR>\train.jsonl' `
+  --validation '<DATA_DIR>\validation.jsonl' `
+  --test '<DATA_DIR>\test.jsonl' `
   --reference-evaluation-dir '.\training\outputs\smollm2_135m_cpu_lora_20261208_104406_softbalance_valf1_complete\evaluation_verified' `
   --output-dir '.\training\outputs\<new-run-folder>' `
   --epochs 100 --patience 10 --learning-rate 0.01 --weight-decay 0.05 `
@@ -252,3 +262,59 @@ prose rather than collected InfraSecure Ubuntu journal evidence. InfraSecure's
 existing Ollama integration uses a different response schema and remains
 configured for its existing model. Model serving/backend integration must be
 handled separately and must not overwrite `llama3.2:3b`.
+
+## Grouped cross-validation
+
+The historical 20-row holdout has only five benign records, and the source
+labels have not been independently verified. Its metrics—including the
+100% detection accuracy reported for the frozen head—are exploratory, highly
+uncertain estimates, not evidence of production performance. The run-grouped
+experiment below is an additional evaluation; it does not replace or revise
+any historical results.
+
+[`grouped_cross_validation.py`](./grouped_cross_validation.py) consumes the
+provenance-labeled JSONL from
+[`export_grouped_cv_events.py`](../backend/scripts/export_grouped_cv_events.py).
+It compares a fold-trained Multinomial Naive Bayes baseline, a binary linear
+head trained on frozen SmolLM2 features, and a fresh binary LoRA adapter for
+each fold. Runs (`group_id`) are kept wholly within a fold. Thresholds and
+checkpoints are selected using inner training-run validation groups only.
+The report includes fold mean and standard deviation for precision, recall,
+F1, and false-positive rate; pooled out-of-fold metrics; stratified
+run-group bootstrap 95% confidence intervals; and paired bootstrap F1
+differences. Invalid LoRA output is retained as invalid and is not treated as
+a positive prediction.
+
+The input labels are used exactly as assigned by run provenance; this
+experiment does not independently verify them. It is binary, so it cannot
+report attack-category metrics. It also cannot remove markers or scenario
+shortcuts that recur across different runs. Predictions are for evaluation
+only and must not trigger infrastructure actions.
+
+Run only after a grouped JSONL export exists and contains at least five
+independent run groups for **each** label (the default five folds also reserve
+inner validation groups). The pinned SmolLM2 revision must already be in the
+local Hugging Face cache; the script sets offline mode and does not download
+model files:
+
+```powershell
+& '.\training\.venv\Scripts\python.exe' '.\training\grouped_cross_validation.py' `
+  --input '<DATA_DIR>\grouped-cv-events.jsonl' `
+  --output-dir '.\training\outputs\<new-cv-run-folder>' `
+  --folds 5 --bootstrap-replicates 2000 --seed 42
+```
+
+The output directory must not already exist. The script writes
+`grouped_cv_report.json` and `out_of_fold_predictions.jsonl` only after a
+successful run.
+
+### Current data readiness
+
+No cross-validation metrics are reported here: the latest recorded audit
+found 16 completed attack-provenance windows, zero benign workload windows,
+and no grouped JSONL export. That dataset cannot satisfy the minimum number
+of independent run groups for both labels, so the experiment has not been
+run. See the [consolidated requirements audit](../documentation/consolidated-requirements-audit.md)
+for the recorded collection status. New results should be added alongside
+the historical holdout results only after the export passes the group-count
+checks and all three models complete successfully.

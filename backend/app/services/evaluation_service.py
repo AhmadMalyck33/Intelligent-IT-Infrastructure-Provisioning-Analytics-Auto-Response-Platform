@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import requests
 from flask import current_app
 
+from app.core.config import get_journal_source_pair
 from app.extensions import db
 from app.models import (
     AIRule,
@@ -32,6 +33,10 @@ class EvaluationWorkflowService:
     SAFE_HOST = re.compile(r"^[A-Za-z0-9._-]{1,253}$")
     TRAIN_FRACTION = 0.7
     TEST_FRACTION = 0.3
+    CONFIDENCE_RECALL_WEIGHT = 0.5
+    CONFIDENCE_SPECIFICITY_WEIGHT = 0.3
+    CONFIDENCE_SPEED_WEIGHT = 0.2
+    SPEED_REFERENCE_SECONDS = 60.0
 
     @classmethod
     def _metrics(cls, true_positive, false_positive, true_negative, false_negative):
@@ -109,6 +114,11 @@ class EvaluationWorkflowService:
             raise InvalidEvaluationDataset(
                 f"Log sample {sample_id} has no journal event"
             )
+        source_pair = get_journal_source_pair(journal)
+        if source_pair is None:
+            raise InvalidEvaluationDataset(
+                f"Log sample {sample_id} has an unsupported journal unit/source pair"
+            )
 
         run = db.session.get(AttackRun, sample.attack_run_id)
         if run is None:
@@ -155,7 +165,8 @@ class EvaluationWorkflowService:
             "journal": journal,
             "message": message,
             "host": host,
-            "systemd_unit": journal.get("_SYSTEMD_UNIT"),
+            "systemd_unit": source_pair[0],
+            "splunk_source": source_pair[1],
             "timestamp": sample.timestamp,
             "run": run,
             "system": system,
@@ -212,7 +223,7 @@ class EvaluationWorkflowService:
             raise InvalidEvaluationDataset("The configured Splunk index is invalid")
         expected_query = (
             f'search index={index_name} sourcetype=_json '
-            'source="systemd:journal:ssh" '
+            f'source="{source["splunk_source"]}" '
             f'host="{source["host"]}" earliest=-7d "{phrase}"'
         )
         if rule.detection_query != expected_query:
@@ -307,7 +318,7 @@ class EvaluationWorkflowService:
         return sorted(train_run_ids), sorted(test_run_ids)
 
     @classmethod
-    def _build_run_queries(cls, index_name, host, phrase, run):
+    def _build_run_queries(cls, index_name, host, phrase, run, splunk_source):
         started_at = cls._as_utc(run.started_at, "Attack run start")
         completed_at = cls._as_utc(run.completed_at, "Attack run end")
         if completed_at <= started_at:
@@ -323,7 +334,7 @@ class EvaluationWorkflowService:
         )
         search_base = (
             f"search index={index_name} sourcetype=_json "
-            'source="systemd:journal:ssh" '
+            f'source="{splunk_source}" '
             f'host="{host}" earliest={math.floor(start_epoch)} '
             f"latest={math.floor(end_epoch) + 1}"
         )
@@ -334,10 +345,20 @@ class EvaluationWorkflowService:
             f'{search_base} "{phrase}" {time_bounds} '
             "| stats count AS hit_count"
         )
-        return started_at, completed_at, total_query, detection_query
+        time_to_detect_query = (
+            f'{search_base} "{phrase}" {time_bounds} '
+            "| stats min(_time) AS first_detection_time"
+        )
+        return (
+            started_at,
+            completed_at,
+            total_query,
+            detection_query,
+            time_to_detect_query,
+        )
 
     @classmethod
-    def _execute_count_query(cls, query, result_field):
+    def _execute_single_result_query(cls, query):
         try:
             job = SplunkService.create_search_job(query)
             sid = job.get("sid") if isinstance(job, dict) else None
@@ -395,11 +416,26 @@ class EvaluationWorkflowService:
                 "Splunk could not execute an evaluation search"
             ) from error
 
-        if not isinstance(results, list) or len(results) != 1:
+        if not isinstance(results, list):
+            raise SplunkEvaluationError(
+                "Splunk returned an invalid result for evaluation"
+            )
+        if not results:
+            return None
+        if len(results) != 1 or not isinstance(results[0], dict):
+            raise SplunkEvaluationError(
+                "Splunk returned an invalid result for evaluation"
+            )
+        return results[0]
+
+    @classmethod
+    def _execute_count_query(cls, query, result_field):
+        result = cls._execute_single_result_query(query)
+        if result is None:
             raise SplunkEvaluationError(
                 "Splunk returned an invalid count result for evaluation"
             )
-        value = results[0].get(result_field) if isinstance(results[0], dict) else None
+        value = result.get(result_field)
         if isinstance(value, bool):
             raise SplunkEvaluationError(
                 "Splunk returned a non-integer evaluation count"
@@ -417,6 +453,33 @@ class EvaluationWorkflowService:
                 "Splunk returned a negative evaluation count"
             )
         return count
+
+    @classmethod
+    def _execute_min_time_query(cls, query):
+        result = cls._execute_single_result_query(query)
+        if result is None:
+            return None
+
+        value = result.get("first_detection_time")
+        if value is None or (
+            isinstance(value, str) and not value.strip()
+        ):
+            return None
+        if isinstance(value, bool):
+            raise SplunkEvaluationError(
+                "Splunk returned an invalid first-detection timestamp"
+            )
+        try:
+            timestamp = float(value)
+        except (TypeError, ValueError) as error:
+            raise SplunkEvaluationError(
+                "Splunk returned an invalid first-detection timestamp"
+            ) from error
+        if not math.isfinite(timestamp):
+            raise SplunkEvaluationError(
+                "Splunk returned a non-finite first-detection timestamp"
+            )
+        return timestamp
 
     @classmethod
     def evaluate_labeled_rule(cls, rule_id, labeled_events):
@@ -479,9 +542,16 @@ class EvaluationWorkflowService:
                 raise InvalidEvaluationDataset(
                     "All evaluation runs must use the rule's validated host"
                 )
-            if event["systemd_unit"] != "ssh.service":
+            if (
+                event["systemd_unit"],
+                event["splunk_source"],
+            ) != (
+                source["systemd_unit"],
+                source["splunk_source"],
+            ):
                 raise InvalidEvaluationDataset(
-                    "Splunk evaluation is limited to SSH journal events"
+                    "All evaluation samples must use the same supported "
+                    "journal unit/source pair as the rule"
                 )
             run = event["run"]
             if (
@@ -576,17 +646,24 @@ class EvaluationWorkflowService:
             )
 
         true_positive = false_positive = true_negative = false_negative = 0
+        time_to_detect_values = []
+        time_to_detect_missing_windows = []
         test_windows = []
         for run_id in test_run_ids:
             group = groups[run_id]
             run = group["run"]
-            started_at, completed_at, total_query, detection_query = (
-                cls._build_run_queries(
-                    index_name,
-                    source["host"],
-                    phrase,
-                    run,
-                )
+            (
+                started_at,
+                completed_at,
+                total_query,
+                detection_query,
+                time_to_detect_query,
+            ) = cls._build_run_queries(
+                index_name,
+                source["host"],
+                phrase,
+                run,
+                source["splunk_source"],
             )
             total_count = cls._execute_count_query(
                 total_query,
@@ -598,7 +675,7 @@ class EvaluationWorkflowService:
             )
             if total_count == 0:
                 raise InvalidEvaluationDataset(
-                    f"Splunk returned no SSH events for test attack run {run_id}"
+                    f"Splunk returned no journal events for test attack run {run_id}"
                 )
             if hit_count > total_count:
                 raise SplunkEvaluationError(
@@ -613,7 +690,7 @@ class EvaluationWorkflowService:
                 false_positive += hit_count
                 true_negative += missed_count
 
-            test_windows.append({
+            test_window = {
                 "attack_run_id": run_id,
                 "label": "attack" if group["is_positive"] else "benign",
                 "started_at": started_at.isoformat(),
@@ -623,7 +700,54 @@ class EvaluationWorkflowService:
                 "event_count": total_count,
                 "hit_count": hit_count,
                 "miss_count": missed_count,
-            })
+            }
+            if group["is_positive"]:
+                first_detection_epoch = cls._execute_min_time_query(
+                    time_to_detect_query,
+                )
+                if first_detection_epoch is None:
+                    time_to_detect_seconds = None
+                    if hit_count == 0:
+                        reason = (
+                            "No event matched the rule phrase in this "
+                            "attack window."
+                        )
+                    else:
+                        reason = (
+                            "Splunk reported rule hits but returned no "
+                            "minimum event timestamp."
+                        )
+                    time_to_detect_missing_windows.append({
+                        "attack_run_id": run_id,
+                        "reason": reason,
+                    })
+                    first_detection_timestamp = None
+                else:
+                    start_epoch = started_at.timestamp()
+                    end_epoch = completed_at.timestamp()
+                    if not start_epoch <= first_detection_epoch <= end_epoch:
+                        raise SplunkEvaluationError(
+                            "Splunk returned a first-detection timestamp "
+                            "outside the attack-run window"
+                        )
+                    time_to_detect_seconds = (
+                        first_detection_epoch - start_epoch
+                    )
+                    time_to_detect_values.append(time_to_detect_seconds)
+                    first_detection_timestamp = datetime.fromtimestamp(
+                        first_detection_epoch,
+                        tz=timezone.utc,
+                    ).isoformat()
+
+                test_window.update({
+                    "time_to_detect_query": time_to_detect_query,
+                    "first_detection_timestamp": first_detection_timestamp,
+                    "time_to_detect_seconds": time_to_detect_seconds,
+                    "time_to_detect_unavailable_reason": reason
+                    if first_detection_epoch is None
+                    else None,
+                })
+            test_windows.append(test_window)
 
         positive_count = true_positive + false_negative
         negative_count = false_positive + true_negative
@@ -632,11 +756,56 @@ class EvaluationWorkflowService:
                 "The held-out attack-run split must contain attack and benign events"
             )
 
+        attack_test_window_count = sum(
+            1
+            for run_id in test_run_ids
+            if groups[run_id]["is_positive"]
+        )
+        mean_time_to_detect = (
+            sum(time_to_detect_values) / len(time_to_detect_values)
+            if time_to_detect_values
+            else None
+        )
+        speed_score = (
+            max(
+                0.0,
+                1.0 - mean_time_to_detect / cls.SPEED_REFERENCE_SECONDS,
+            )
+            if mean_time_to_detect is not None
+            else None
+        )
         metrics = cls._metrics(
             true_positive,
             false_positive,
             true_negative,
             false_negative,
+        )
+        confidence_score = None
+        if (
+            speed_score is not None
+            and metrics["recall"] is not None
+            and metrics["false_positive_rate"] is not None
+        ):
+            confidence_score = (
+                cls.CONFIDENCE_RECALL_WEIGHT * metrics["recall"]
+                + cls.CONFIDENCE_SPECIFICITY_WEIGHT
+                * (1.0 - metrics["false_positive_rate"])
+                + cls.CONFIDENCE_SPEED_WEIGHT * speed_score
+            )
+        time_to_detect_unavailable_reason = None
+        if mean_time_to_detect is None:
+            time_to_detect_unavailable_reason = (
+                "No attack test window returned a matching event timestamp."
+                if attack_test_window_count
+                else "There were no attack test windows."
+            )
+        confidence_unavailable_reason = (
+            None
+            if confidence_score is not None
+            else (
+                "The weighted score requires recall, false-positive rate, "
+                "and at least one attack-window detection timestamp."
+            )
         )
         baseline_metrics = cls._metrics(
             0,
@@ -698,8 +867,35 @@ class EvaluationWorkflowService:
             "labels": labels,
             "confusion_matrix": confusion_matrix,
             "metrics": metrics,
-            "confidence_score_measured": False,
-            "time_to_detect_measured": False,
+            "time_to_detect": {
+                "mean_seconds": mean_time_to_detect,
+                "attack_test_windows": attack_test_window_count,
+                "measured_attack_windows": len(time_to_detect_values),
+                "unmeasured_windows": time_to_detect_missing_windows,
+                "unavailable_reason": time_to_detect_unavailable_reason,
+            },
+            "time_to_detect_measured": mean_time_to_detect is not None,
+            "confidence_score": {
+                "value": confidence_score,
+                "formula": (
+                    "0.5 * recall + 0.3 * (1 - false_positive_rate) "
+                    "+ 0.2 * speed_score"
+                ),
+                "weights": {
+                    "recall": cls.CONFIDENCE_RECALL_WEIGHT,
+                    "specificity": cls.CONFIDENCE_SPECIFICITY_WEIGHT,
+                    "speed": cls.CONFIDENCE_SPEED_WEIGHT,
+                },
+                "speed_score": speed_score,
+                "speed_reference_seconds": cls.SPEED_REFERENCE_SECONDS,
+                "inputs": {
+                    "recall": metrics["recall"],
+                    "false_positive_rate": metrics["false_positive_rate"],
+                    "mean_time_to_detect_seconds": mean_time_to_detect,
+                },
+                "unavailable_reason": confidence_unavailable_reason,
+            },
+            "confidence_score_measured": confidence_score is not None,
             "baseline": {
                 "name": "No-alert baseline (always negative)",
                 "confusion_matrix": baseline_confusion,
@@ -714,8 +910,8 @@ class EvaluationWorkflowService:
             detection_success=true_positive > 0,
             detection_rate=metrics["recall"] or 0.0,
             false_positive_rate=metrics["false_positive_rate"] or 0.0,
-            time_to_detect=None,
-            confidence_score=0.0,
+            time_to_detect=mean_time_to_detect,
+            confidence_score=confidence_score,
             evaluation_status="completed",
             evaluation_details=details,
             evaluated_at=evaluated_at,
@@ -748,7 +944,8 @@ class EvaluationWorkflowService:
                 "baseline_confusion_matrix": baseline_confusion,
                 "baseline_metrics": baseline_metrics,
                 "train_test_split": details["train_test_split"],
-                "confidence_score_measured": False,
+                "evaluated_confidence_score": confidence_score,
+                "confidence_score_measured": confidence_score is not None,
             },
             compared_at=evaluated_at,
         )

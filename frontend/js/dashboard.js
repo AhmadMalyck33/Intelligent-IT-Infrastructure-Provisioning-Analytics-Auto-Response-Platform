@@ -212,6 +212,47 @@ window.Dashboard = (() => {
         return badge;
     }
 
+    function createFailureReasonElement(value) {
+        const element = document.createElement("span");
+        element.className = "failure-reason";
+
+        const codes = [...new Set(
+            typeof value === "string"
+                ? value.split(";").map((code) => code.trim()).filter(Boolean)
+                : []
+        )];
+
+        if (codes.length === 0) {
+            element.textContent = "—";
+            return element;
+        }
+
+        const reasons = codes.map((code) => {
+            const reasonMap = window.ATTACK_FAILURE_REASONS || {};
+            const knownReason = Object.prototype.hasOwnProperty.call(
+                reasonMap,
+                code
+            )
+                ? reasonMap[code]
+                : null;
+            return knownReason || {
+                label: `Unknown failure (${code})`,
+                description: `No explanation is configured for failure code "${code}".`
+            };
+        });
+        const tooltip = reasons.map((reason) =>
+            `${reason.label}: ${reason.description}`
+        ).join("\n");
+
+        element.textContent = reasons
+            .map((reason) => reason.label)
+            .join("; ");
+        element.title = tooltip;
+        element.setAttribute("aria-label", tooltip);
+
+        return element;
+    }
+
     // --------------------------------------------------
     // API response extraction
     // --------------------------------------------------
@@ -670,6 +711,11 @@ window.Dashboard = (() => {
                 {
                     render: (item) =>
                         createStatusElement(item.execution_status)
+                },
+
+                {
+                    render: (item) =>
+                        createFailureReasonElement(item.failure_reason)
                 },
 
                 {
@@ -1462,6 +1508,9 @@ function renderResponses() {
     function renderLogs() {
         setText("logs-total", state.logs.length);
 
+        const attacksById = new Map(
+            state.attacks.map((attack) => [String(attack.id), attack])
+        );
         const recentLogs = [...state.logs]
             .sort((a, b) => {
                 return new Date(b.timestamp || b.created_at || 0)
@@ -1511,6 +1560,17 @@ function renderResponses() {
                 {
                     render: (item) =>
                         getLogProvenance(item)
+                },
+
+                {
+                    render: (item) => {
+                        const attack = attacksById.get(
+                            String(item.attack_run_id)
+                        );
+                        return createFailureReasonElement(
+                            attack?.failure_reason
+                        );
+                    }
                 },
 
                 {
@@ -1610,6 +1670,7 @@ function renderResponses() {
         renderLogs();
 
         window.DashboardCharts.renderAttackStatus(state.attacks);
+        window.DashboardCharts.renderFailedRunReasons(state.attacks);
 
         window.DashboardCharts.renderEvaluationMetrics(
             state.evaluations

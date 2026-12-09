@@ -28,12 +28,17 @@ the technique ID and stable test name. A run is `completed` only after the
 target returns both timestamps and matching journal evidence is collected.
 If cleanup fails, the run is failed rather than reported as successful.
 
-These scenarios and cleanup paths have mocked unit-test coverage. A live
-`target03` attempt of `temporary_local_account` failed before matching journal
-evidence was collected; its snapshot restoration was verified. The generated
-account name was 42 characters, so the scenario now limits it to 32. The
-failure's original command output was unavailable; live verification of this
-fix and Splunk indexing remains pending.
+These scenarios and cleanup paths have mocked unit-test coverage. The
+repository records a live `target03` attempt of `temporary_local_account` that
+failed before matching journal evidence was collected. The available audit
+does not establish that this attempt's recovery record corresponds to a
+successful per-run restore verification; live verification of the
+per-simulation snapshot/restore path remains pending. The generated account
+name was 42 characters, so the scenario now limits it to 32. The failure's
+original command output was unavailable; live verification of this fix and
+Splunk indexing remains pending.
+
+### Per-simulation snapshot/restore: implemented and unit-tested
 
 Before each simulation, the host verifies the registered target identity and
 its VirtualBox UUID and records the original power state. A running VM is
@@ -49,6 +54,16 @@ power-state verification. If deletion fails, the VM remains restored and the
 snapshot is retained with the cleanup error recorded. A failed restoration
 leaves the recovery record and snapshot available for manual recovery and marks
 the run failed.
+
+The lifecycle is implemented in
+`AttackSimulationService._run_scenario` and
+`AttackRunSnapshotService.begin_for_attack` / `restore_after_attack`.
+`tests/test_attack_run_snapshot_service.py` uses mocked Vagrant and VirtualBox
+operations to cover snapshot setup, restore and original power-state checks,
+snapshot retention/deletion conditions, and restoration failures. These tests
+do not establish live VM behavior. The separately documented approved
+`target02` manual restore is live-verified, but it is not a live verification
+of this per-simulation automation. No fallback reprovisioning is implemented.
 
 Cold snapshots avoid saving guest memory but require a shutdown and boot, so a
 complete run can take several minutes. Older retained snapshots that include
@@ -302,9 +317,9 @@ To run the one-attempt SSH authentication scenario instead, set
   user-approved response action was verified at the network layer, but
   automatic execution from a Splunk alert remains disabled and unverified.
   Detection evaluation is a two-sample in-sample smoke test only. Per-run
-  snapshot restoration is covered by mocked tests but has not yet been
-  exercised against a live VM in this code revision. The separate manual
-  recovery workflow remains specific to `target02`.
+  snapshot/restore is implemented and covered by mocked unit tests, but has
+  not been exercised against a live VM in this code revision. The separate
+  manual recovery workflow remains specific to `target02`.
 
 ## FYP presentation explanation
 

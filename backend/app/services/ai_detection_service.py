@@ -8,9 +8,14 @@ from flask import current_app
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.core.config import get_journal_source_pair
 from app.extensions import db
 from app.models import AIRule, AttackRun, LogSample, System
 from app.services.ollama_service import OllamaError, OllamaService
+from app.services.smollm2_classifier_service import (
+    ClassifierError,
+    SmolLM2ClassifierService,
+)
 from app.services.splunk_service import SplunkService
 
 
@@ -77,13 +82,14 @@ class AIAnalysisService:
             )
 
         message = journal_event.get("MESSAGE")
-        systemd_unit = journal_event.get("_SYSTEMD_UNIT")
+        source_pair = get_journal_source_pair(journal_event)
         if not isinstance(message, str) or not message.strip():
             raise InvalidAnalysisEvent("The journal event has no message")
-        if systemd_unit != "ssh.service":
+        if source_pair is None:
             raise InvalidAnalysisEvent(
-                "AI analysis is currently limited to SSH journal events"
+                "AI analysis is limited to supported SSH and audit journal events"
             )
+        systemd_unit, splunk_source = source_pair
 
         if str(system.environment).lower() != "lab":
             raise InvalidAnalysisEvent("The system is not registered as a lab host")
@@ -115,6 +121,7 @@ class AIAnalysisService:
                 parsed.get("event_origin") or "native_systemd_journal"
             ),
             "systemd_unit": systemd_unit,
+            "splunk_source": splunk_source,
             "process": journal_event.get("_EXE"),
             "message": message[:2000],
         }
@@ -205,7 +212,8 @@ class AIAnalysisService:
         if not rule_errors:
             query = (
                 f'search index={index_name} sourcetype=_json '
-                f'source="systemd:journal:ssh" host="{host}" earliest=-7d '
+                f'source="{evidence["splunk_source"]}" host="{host}" '
+                f'earliest=-7d '
                 f'"{pattern}"'
             )
             if any(token in query for token in ("|", ";", "`", "\n", "\r")):
@@ -281,6 +289,20 @@ class AIAnalysisService:
         if not analysis["rule_validation"]["valid"]:
             return analysis, False
 
+        try:
+            analysis["classifier"] = SmolLM2ClassifierService.score_log_sample(
+                sample,
+                evidence["message"],
+            )
+        except ClassifierError as error:
+            current_app.logger.exception(
+                "Optional local classifier failed with code %s",
+                error.code,
+            )
+            analysis["classifier"] = (
+                SmolLM2ClassifierService.unavailable_result(error.code)
+            )
+
         rule = AIRule(
             attack_run_id=sample.attack_run_id,
             source_log_sample_id=sample.id,
@@ -354,7 +376,7 @@ class AIAnalysisService:
 
         expected_query = (
             f'search index={index_name} '
-            'sourcetype=_json source="systemd:journal:ssh" '
+            f'sourcetype=_json source="{evidence["splunk_source"]}" '
             f'host="{evidence["host"]}" earliest=-7d "{phrase}"'
         )
         if rule.detection_query != expected_query:

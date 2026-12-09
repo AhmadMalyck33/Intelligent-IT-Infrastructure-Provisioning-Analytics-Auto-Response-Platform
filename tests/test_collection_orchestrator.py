@@ -2,7 +2,6 @@ import csv
 import importlib.util
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from urllib.request import ProxyHandler
 
 import pytest
@@ -31,8 +30,9 @@ class MemoryOutcomeLog:
 
 
 class FakeApi:
-    def __init__(self, responses):
+    def __init__(self, responses, system_id=4):
         self.responses = responses
+        self.system_id = system_id
         self.calls = []
 
     def request(self, method, path, payload=None):
@@ -44,10 +44,10 @@ class FakeApi:
         return queued.pop(0)
 
 
-def success_run_response():
+def success_run_response(system_id=4):
     run = {
         "id": 91,
-        "system_id": 4,
+        "system_id": system_id,
         "execution_status": "completed",
         "failure_reason": None,
         "started_at": "2026-12-08T10:00:00+00:00",
@@ -59,10 +59,10 @@ def success_run_response():
     }
 
 
-def system_response():
+def system_response(system_id=4):
     return 200, {
         "system": {
-            "id": 4,
+            "id": system_id,
             "environment": "lab",
             "status": "active",
             "ip_address": "192.168.56.32",
@@ -84,7 +84,10 @@ def test_api_url_is_strictly_loopback():
     assert COLLECTOR.validate_api_base_url("http://[::1]:5001") == (
         "http://[::1]:5001"
     )
-    client = COLLECTOR.LoopbackApiClient()
+    client = COLLECTOR.LoopbackApiClient(
+        system_id=4,
+        api_key="test-api-key",
+    )
     assert not any(
         isinstance(handler, ProxyHandler)
         for handler in client.opener.handlers
@@ -94,8 +97,19 @@ def test_api_url_is_strictly_loopback():
     ) is None
 
 
-def test_http_client_allows_only_system_four_lab_simulation(monkeypatch):
-    client = COLLECTOR.LoopbackApiClient()
+def test_http_client_requires_an_api_key():
+    with pytest.raises(
+        COLLECTOR.CollectionError,
+        match="api_key_not_configured",
+    ):
+        COLLECTOR.LoopbackApiClient(system_id=4, api_key="")
+
+
+def test_http_client_allows_only_selected_system_lab_simulation(monkeypatch):
+    client = COLLECTOR.LoopbackApiClient(
+        system_id=14,
+        api_key="test-api-key",
+    )
     captured = []
 
     class Response:
@@ -119,15 +133,16 @@ def test_http_client_allows_only_system_four_lab_simulation(monkeypatch):
         "POST",
         "/api/attack-runs/simulate",
         {
-            "system_id": 4,
+            "system_id": 14,
             "scenario": "safe_shell_telemetry",
         },
     )
 
     assert status == 201
     assert data == {"ok": True}
+    assert captured[0].get_header("X-api-key") == "test-api-key"
     assert json.loads(captured[0].data) == {
-        "system_id": 4,
+        "system_id": 14,
         "scenario": "safe_shell_telemetry",
     }
 
@@ -138,7 +153,7 @@ def test_http_client_allows_only_system_four_lab_simulation(monkeypatch):
         client.request(
             "POST",
             "/api/attack-runs/simulate",
-            {"system_id": 5, "scenario": "safe_shell_telemetry"},
+            {"system_id": 15, "scenario": "safe_shell_telemetry"},
         )
     with pytest.raises(
         COLLECTOR.CollectionError,
@@ -147,8 +162,26 @@ def test_http_client_allows_only_system_four_lab_simulation(monkeypatch):
         client.request(
             "POST",
             "/api/attack-runs/simulate",
-            {"system_id": 4, "scenario": "not_a_scenario"},
+            {"system_id": 14, "scenario": "not_a_scenario"},
         )
+
+
+def test_collection_cli_requires_a_positive_system_id():
+    parser = COLLECTOR.build_parser()
+    required_args = [
+        "--plan",
+        "safe_shell_telemetry=1",
+        "--csv-log",
+        "outcomes.csv",
+    ]
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(required_args)
+    with pytest.raises(SystemExit):
+        parser.parse_args(required_args + ["--system-id", "0"])
+
+    args = parser.parse_args(required_args + ["--system-id", "14"])
+    assert args.system_id == 14
 
 
 def test_parse_plan_preserves_order_and_rejects_bad_counts():
@@ -248,10 +281,13 @@ def test_non_lab_system_is_rejected_before_simulation():
 
 
 def test_plan_retries_only_recovery_lock_and_logs_both_attempts():
-    successful = success_run_response()
+    system_id = 27
+    successful = success_run_response(system_id)
     api = FakeApi({
-        ("GET", "/api/systems/4"): [system_response()],
-        ("GET", "/api/recovery/system/4"): [
+        ("GET", f"/api/systems/{system_id}"): [
+            system_response(system_id),
+        ],
+        ("GET", f"/api/recovery/system/{system_id}"): [
             (200, {"recoveries": []}),
             (200, {"recoveries": []}),
         ],
@@ -268,7 +304,7 @@ def test_plan_retries_only_recovery_lock_and_logs_both_attempts():
         ("GET", "/api/recovery/33"): [
             (200, {"id": 33, "recovery_status": "completed"}),
         ],
-    })
+    }, system_id=system_id)
     log = MemoryOutcomeLog()
 
     assert COLLECTOR.run_plan(
@@ -284,6 +320,7 @@ def test_plan_retries_only_recovery_lock_and_logs_both_attempts():
         if call[:2] == ("POST", "/api/attack-runs/simulate")
     ]
     assert len(posts) == 2
+    assert posts[0][2]["system_id"] == system_id
     assert [row["outcome"] for row in log.rows] == [
         "retrying_after_recovery_lock",
         "completed",
@@ -293,6 +330,7 @@ def test_plan_retries_only_recovery_lock_and_logs_both_attempts():
         "true",
     ]
     assert log.rows[-1]["log_count"] == 1
+    assert log.rows[-1]["system_id"] == system_id
 
 
 def test_plan_stops_without_retry_on_scenario_failure():
@@ -425,6 +463,7 @@ def test_csv_outcome_log_creates_new_csv_and_writes_timestamp(tmp_path):
     log = COLLECTOR.CsvOutcomeLog(path)
     COLLECTOR._write_outcome(
         log,
+        4,
         scenario="safe_shell_telemetry",
         run_number=1,
         attempt=1,

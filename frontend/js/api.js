@@ -10,6 +10,22 @@ window.API = (() => {
     const BASE_URL = window.APP_CONFIG.API_BASE_URL;
     const TIMEOUT = window.APP_CONFIG.API_TIMEOUT;
 
+    function getApiKey() {
+        const storageKey = window.APP_CONFIG.API_KEY_SESSION_STORAGE_KEY;
+        let apiKey = window.sessionStorage.getItem(storageKey);
+
+        if (!apiKey) {
+            apiKey = window.prompt("Enter the InfraSecure API key:");
+            if (!apiKey || !apiKey.trim()) {
+                throw new Error("An InfraSecure API key is required.");
+            }
+            apiKey = apiKey.trim();
+            window.sessionStorage.setItem(storageKey, apiKey);
+        }
+
+        return apiKey;
+    }
+
     /**
      * Sends an HTTP request to the Flask backend.
      *
@@ -26,12 +42,16 @@ window.API = (() => {
         }, timeout);
 
         try {
+            const apiHeaders = endpoint.startsWith("/api/")
+                ? { "X-API-Key": getApiKey() }
+                : {};
             const response = await fetch(`${BASE_URL}${endpoint}`, {
                 ...options,
                 signal: controller.signal,
                 headers: {
                     "Content-Type": "application/json",
-                    ...options.headers
+                    ...options.headers,
+                    ...apiHeaders
                 }
             });
 

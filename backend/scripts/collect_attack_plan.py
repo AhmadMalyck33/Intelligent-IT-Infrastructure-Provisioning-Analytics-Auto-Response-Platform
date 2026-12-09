@@ -5,6 +5,7 @@ import argparse
 import csv
 import ipaddress
 import json
+import os
 import re
 import sys
 import time
@@ -18,10 +19,11 @@ from urllib.request import (
     Request,
     build_opener,
 )
+from dotenv import load_dotenv
 
 
-SYSTEM_ID = 4
 LAB_NETWORK = ipaddress.ip_network("192.168.56.0/24")
+ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_API_URL = "http://127.0.0.1:5001"
 SAFE_FAILURE_REASONS = frozenset({
     "recovery_lock",
@@ -122,8 +124,29 @@ class _NoRedirectHandler(HTTPRedirectHandler):
 
 
 class LoopbackApiClient:
-    def __init__(self, base_url=DEFAULT_API_URL, timeout=30):
+    def __init__(
+        self,
+        base_url=DEFAULT_API_URL,
+        *,
+        system_id,
+        api_key,
+        timeout=30,
+    ):
+        if (
+            isinstance(system_id, bool)
+            or not isinstance(system_id, int)
+            or system_id < 1
+        ):
+            raise CollectionError("invalid_system_id")
+        if (
+            not isinstance(api_key, str)
+            or not api_key.strip()
+            or api_key != api_key.strip()
+        ):
+            raise CollectionError("api_key_not_configured")
         self.base_url = validate_api_base_url(base_url)
+        self.system_id = system_id
+        self.api_key = api_key
         self.timeout = timeout
         self.opener = build_opener(
             ProxyHandler({}),
@@ -133,8 +156,8 @@ class LoopbackApiClient:
     def request(self, method, path, payload=None):
         if method == "GET":
             if payload is not None or not (
-                path == f"/api/systems/{SYSTEM_ID}"
-                or path == f"/api/recovery/system/{SYSTEM_ID}"
+                path == f"/api/systems/{self.system_id}"
+                or path == f"/api/recovery/system/{self.system_id}"
                 or re.fullmatch(r"/api/recovery/\d+", path)
                 or re.fullmatch(r"/api/attack-runs/\d+", path)
                 or re.fullmatch(
@@ -148,7 +171,7 @@ class LoopbackApiClient:
             if (
                 path != "/api/attack-runs/simulate"
                 or not isinstance(payload, dict)
-                or payload.get("system_id") != SYSTEM_ID
+                or payload.get("system_id") != self.system_id
                 or payload.get("scenario") not in SCENARIO_TEST_NAMES
             ):
                 raise CollectionError("simulation_request_not_allowlisted")
@@ -158,7 +181,10 @@ class LoopbackApiClient:
         request = Request(
             self.base_url + quote(path, safe="/"),
             data=encoded,
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "X-API-Key": self.api_key,
+            },
             method=method,
         )
         try:
@@ -231,12 +257,13 @@ def _request_ok(client, method, path, payload=None):
     return data
 
 
-def validate_system_4(client):
-    response = _request_ok(client, "GET", f"/api/systems/{SYSTEM_ID}")
+def validate_system(client):
+    system_id = client.system_id
+    response = _request_ok(client, "GET", f"/api/systems/{system_id}")
     system = response.get("system")
     if not isinstance(system, dict):
         raise CollectionError("invalid_system_response")
-    if system.get("id") != SYSTEM_ID:
+    if system.get("id") != system_id:
         raise CollectionError("wrong_target_system")
     if str(system.get("environment", "")).casefold() != "lab":
         raise CollectionError("target_is_not_lab")
@@ -254,7 +281,7 @@ def _running_recoveries(client):
     response = _request_ok(
         client,
         "GET",
-        f"/api/recovery/system/{SYSTEM_ID}",
+        f"/api/recovery/system/{client.system_id}",
     )
     recoveries = response.get("recoveries")
     if not isinstance(recoveries, list):
@@ -516,6 +543,7 @@ def _embedded_summary(response):
 
 def _write_outcome(
     logger,
+    system_id,
     scenario,
     run_number,
     attempt,
@@ -528,7 +556,7 @@ def _write_outcome(
     values = summary or {}
     logger.write(
         logged_at_utc=datetime.now(timezone.utc).isoformat(),
-        system_id=SYSTEM_ID,
+        system_id=system_id,
         scenario=scenario,
         run_number=run_number,
         attempt=attempt,
@@ -567,6 +595,7 @@ def run_one(
         except CollectionError as error:
             _write_outcome(
                 logger,
+                client.system_id,
                 scenario,
                 run_number,
                 attempt,
@@ -581,11 +610,12 @@ def run_one(
             status, response = client.request(
                 "POST",
                 "/api/attack-runs/simulate",
-                {"system_id": SYSTEM_ID, "scenario": scenario},
+                {"system_id": client.system_id, "scenario": scenario},
             )
         except CollectionError as error:
             _write_outcome(
                 logger,
+                client.system_id,
                 scenario,
                 run_number,
                 attempt,
@@ -600,6 +630,7 @@ def run_one(
             should_retry = attempt == 1
             _write_outcome(
                 logger,
+                client.system_id,
                 scenario,
                 run_number,
                 attempt,
@@ -629,6 +660,7 @@ def run_one(
                 summary = {"failure_reason": error.reason}
             _write_outcome(
                 logger,
+                client.system_id,
                 scenario,
                 run_number,
                 attempt,
@@ -649,6 +681,7 @@ def run_one(
         except CollectionError as error:
             _write_outcome(
                 logger,
+                client.system_id,
                 scenario,
                 run_number,
                 attempt,
@@ -661,6 +694,7 @@ def run_one(
             return False
         _write_outcome(
             logger,
+            client.system_id,
             scenario,
             run_number,
             attempt,
@@ -680,7 +714,7 @@ def run_plan(
     recovery_timeout_seconds,
     poll_interval_seconds,
 ):
-    validate_system_4(client)
+    validate_system(client)
     for scenario, count in plan:
         for run_number in range(1, count + 1):
             if not run_one(
@@ -695,12 +729,32 @@ def run_plan(
     return True
 
 
+def parse_positive_system_id(value):
+    try:
+        system_id = int(value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(
+            "system ID must be a positive integer"
+        ) from error
+    if system_id < 1:
+        raise argparse.ArgumentTypeError(
+            "system ID must be a positive integer"
+        )
+    return system_id
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description=(
-            "Run an explicit sequence of controlled scenarios on registered "
-            "lab system 4 through the loopback API."
+            "Run an explicit sequence of controlled scenarios on a registered "
+            "lab system through the loopback API."
         )
+    )
+    parser.add_argument(
+        "--system-id",
+        type=parse_positive_system_id,
+        required=True,
+        help="Registered lab system ID to validate and target.",
     )
     parser.add_argument(
         "--plan",
@@ -741,6 +795,7 @@ def build_parser():
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
+        load_dotenv(ROOT / "backend" / ".env")
         plan = parse_plan(args.plan)
         if (
             args.recovery_timeout_seconds < 1
@@ -750,6 +805,8 @@ def main(argv=None):
             raise CollectionError("timeouts_must_be_positive")
         client = LoopbackApiClient(
             args.api_base_url,
+            system_id=args.system_id,
+            api_key=os.getenv("INFRASECURE_API_KEY", ""),
             timeout=args.http_timeout_seconds,
         )
         logger = CsvOutcomeLog(args.csv_log)

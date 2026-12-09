@@ -7,6 +7,7 @@ import ipaddress
 from flask import Blueprint, current_app, request, jsonify
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from app.api.errors import api_error
 from app.extensions import db
 from app.models import ProvisioningLog, System
 from app.services.managed_vm_service import ManagedVMError, destroy_managed_vm
@@ -388,7 +389,8 @@ def destroy_registered_virtual_machine(system_id):
 
     try:
         destroy_managed_vm(machine_name)
-    except ManagedVMError as error:
+    except ManagedVMError:
+        current_app.logger.exception("Managed VM destruction failed")
         db.session.add(ProvisioningLog(
             execution_id=execution_id,
             system_id=system.id,
@@ -400,7 +402,11 @@ def destroy_registered_virtual_machine(system_id):
             error_type="VMDestructionFailed",
         ))
         db.session.commit()
-        return jsonify({"error": str(error)}), 502
+        return api_error(
+            "vm_destruction_failed",
+            "The managed virtual machine could not be destroyed.",
+            502,
+        )
 
     updated_configuration = dict(configuration_state)
     updated_configuration["virtual_machine_state"] = "destroyed"

@@ -6,10 +6,30 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+JOURNAL_SOURCE_PAIRS = frozenset({
+    ("ssh.service", "systemd:journal:ssh"),
+    ("auditd", "systemd:journal:auditd"),
+})
+
+
+def get_journal_source_pair(journal_event):
+    if not isinstance(journal_event, dict):
+        return None
+
+    unit = journal_event.get("_SYSTEMD_UNIT")
+    if str(journal_event.get("SYSLOG_FACILITY", "")) == "22":
+        # The journal forwarder routes facility 22 through the auditd source.
+        unit = "auditd"
+    return next(
+        (pair for pair in JOURNAL_SOURCE_PAIRS if pair[0] == unit),
+        None,
+    )
+
 
 class Config:
     # Flask security
     SECRET_KEY = os.getenv("SECRET_KEY")
+    INFRASECURE_API_KEY = os.getenv("INFRASECURE_API_KEY")
 
     # PostgreSQL database configuration
     DB_USER = quote_plus(os.getenv("DB_USER", "postgres"))
@@ -65,6 +85,18 @@ class Config:
     )
     AI_RULE_VALIDATION_TIMEOUT_SECONDS = int(
         os.getenv("AI_RULE_VALIDATION_TIMEOUT_SECONDS", "60")
+    )
+
+    # Optional local CPU-only SmolLM2 adapter; inference is disabled by default.
+    AI_CLASSIFIER_ENABLED = (
+        os.getenv("AI_CLASSIFIER_ENABLED", "false").lower() == "true"
+    )
+    AI_CLASSIFIER_ADAPTER_DIR = os.getenv("AI_CLASSIFIER_ADAPTER_DIR", "")
+    AI_CLASSIFIER_MAX_INPUT_TOKENS = int(
+        os.getenv("AI_CLASSIFIER_MAX_INPUT_TOKENS", "512")
+    )
+    AI_CLASSIFIER_MAX_NEW_TOKENS = int(
+        os.getenv("AI_CLASSIFIER_MAX_NEW_TOKENS", "96")
     )
 
     AUTO_RESPONSE_EXECUTION_ENABLED = (

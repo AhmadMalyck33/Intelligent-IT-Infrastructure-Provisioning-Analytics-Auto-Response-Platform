@@ -4,6 +4,8 @@ import requests
 from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.api.errors import api_error
+from app.extensions import db
 from app.services.splunk_response_service import (
     InvalidSplunkAlert,
     SplunkSshResponseService,
@@ -26,9 +28,11 @@ def handle_splunk_error(error):
         error
     )
 
-    return jsonify({
-        "error": "Unable to complete the Splunk operation"
-    }), 502
+    return api_error(
+        "splunk_unavailable",
+        "The Splunk operation could not be completed.",
+        502,
+    )
 
 
 # Check Splunk connectivity
@@ -67,8 +71,13 @@ def create_splunk_search():
             "search_job": result
         }), 202
 
-    except ValueError as error:
-        return jsonify({"error": str(error)}), 400
+    except ValueError:
+        current_app.logger.exception("Splunk search request was rejected")
+        return api_error(
+            "invalid_splunk_request",
+            "The Splunk request is invalid.",
+            400,
+        )
 
     except (requests.RequestException, RuntimeError) as error:
         return handle_splunk_error(error)
@@ -84,8 +93,13 @@ def get_splunk_search_status(sid):
             "search_job": result
         }), 200
 
-    except ValueError as error:
-        return jsonify({"error": str(error)}), 400
+    except ValueError:
+        current_app.logger.exception("Splunk job status request was rejected")
+        return api_error(
+            "invalid_splunk_request",
+            "The Splunk request is invalid.",
+            400,
+        )
 
     except (requests.RequestException, RuntimeError) as error:
         return handle_splunk_error(error)
@@ -123,8 +137,13 @@ def get_splunk_search_results(sid):
             "results": results
         }), 200
 
-    except ValueError as error:
-        return jsonify({"error": str(error)}), 400
+    except ValueError:
+        current_app.logger.exception("Splunk results request was rejected")
+        return api_error(
+            "invalid_splunk_request",
+            "The Splunk request is invalid.",
+            400,
+        )
 
     except (requests.RequestException, RuntimeError) as error:
         return handle_splunk_error(error)
@@ -168,10 +187,20 @@ def ingest_splunk_search_results(sid):
             attack_run_id=attack_run_id,
             count=count,
         )
-    except ValueError as error:
-        return jsonify({"error": str(error)}), 400
-    except LookupError as error:
-        return jsonify({"error": str(error)}), 404
+    except ValueError:
+        current_app.logger.exception("Splunk ingestion request was rejected")
+        return api_error(
+            "invalid_splunk_request",
+            "The Splunk request is invalid.",
+            400,
+        )
+    except LookupError:
+        current_app.logger.exception("Splunk ingestion resource was not found")
+        return api_error(
+            "resource_not_found",
+            "The requested resource was not found.",
+            404,
+        )
     except (requests.RequestException, RuntimeError) as error:
         return handle_splunk_error(error)
 
@@ -206,15 +235,30 @@ def handle_ssh_invalid_user_alert():
 
     try:
         response, outcome = SplunkSshResponseService.process_alert(payload)
-    except InvalidSplunkAlert as error:
-        return jsonify({"error": str(error)}), 400
-    except LookupError as error:
-        return jsonify({"error": str(error)}), 404
+    except InvalidSplunkAlert:
+        current_app.logger.exception("Splunk alert payload was rejected")
+        return api_error(
+            "invalid_alert",
+            "The alert request is invalid.",
+            400,
+        )
+    except LookupError:
+        current_app.logger.exception("Splunk alert resource was not found")
+        return api_error(
+            "resource_not_found",
+            "The requested resource was not found.",
+            404,
+        )
     except SQLAlchemyError:
+        db.session.rollback()
         current_app.logger.exception(
             "Unable to persist the Splunk SSH response record"
         )
-        return jsonify({"error": "Unable to persist the response record"}), 500
+        return api_error(
+            "database_error",
+            "The response record could not be stored.",
+            500,
+        )
 
     status_code = 202 if outcome == "pending" else 200
     if outcome == "failed":

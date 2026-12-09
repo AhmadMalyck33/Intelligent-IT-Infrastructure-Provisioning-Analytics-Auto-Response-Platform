@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import re
 
 import pytest
 
@@ -18,7 +19,7 @@ from app.services.evaluation_service import (
 from app.services import splunk_service
 
 
-def create_labeled_samples():
+def create_labeled_samples(auditd=False):
     system = System(
         name="Evaluation-Workflow-Lab",
         hostname="fyp-linux-target",
@@ -31,11 +32,17 @@ def create_labeled_samples():
     db.session.flush()
 
     start_base = datetime.now(timezone.utc) - timedelta(hours=1)
+    phrase = "useradd" if auditd else "Invalid user"
+    source_name = (
+        "systemd:journal:auditd"
+        if auditd
+        else "systemd:journal:ssh"
+    )
     groups = []
     for run_number in range(10):
-        is_positive = run_number < 5
+        is_positive = run_number < 6
         started_at = start_base + timedelta(minutes=run_number * 5)
-        completed_at = started_at + timedelta(minutes=1)
+        completed_at = started_at + timedelta(minutes=2)
         run = AttackRun(
             system_id=system.id,
             technique_id="T1110" if is_positive else "BENIGN",
@@ -54,15 +61,30 @@ def create_labeled_samples():
         samples = []
         for event_number in range(3):
             event_time = started_at + timedelta(seconds=10 + event_number)
-            message = (
-                f"Invalid user demo{event_number} from 192.168.56.31"
-                if is_positive
-                else f"Accepted publickey for vagrant from 192.168.56.1"
-            )
+            if auditd:
+                message = (
+                    f"type=EXECVE a0=useradd demo{event_number}"
+                    if is_positive
+                    else f"type=EXECVE a0=whoami demo{event_number}"
+                )
+            else:
+                message = (
+                    f"Invalid user demo{event_number} from 192.168.56.31"
+                    if is_positive
+                    else "Accepted publickey for vagrant from 192.168.56.1"
+                )
+            journal_event = {
+                "_HOSTNAME": "fyp-linux-target",
+                "MESSAGE": message,
+            }
+            if auditd:
+                journal_event["SYSLOG_FACILITY"] = "22"
+            else:
+                journal_event["_SYSTEMD_UNIT"] = "ssh.service"
             sample = LogSample(
                 attack_run_id=run.id,
                 source="journald:fyp-linux-target",
-                event_type=(
+                event_type="audit_execve" if auditd else (
                     "authentication_failure"
                     if is_positive
                     else "benign_ssh_login"
@@ -75,11 +97,7 @@ def create_labeled_samples():
                         if is_positive
                         else "benign_admin_workload"
                     ),
-                    "journal_event": {
-                        "_HOSTNAME": "fyp-linux-target",
-                        "_SYSTEMD_UNIT": "ssh.service",
-                        "MESSAGE": message,
-                    },
+                    "journal_event": journal_event,
                 },
                 timestamp=event_time,
             )
@@ -100,8 +118,8 @@ def create_labeled_samples():
         rule_type="SPL",
         detection_query=(
             'search index=fyp_security sourcetype=_json '
-            'source="systemd:journal:ssh" host="fyp-linux-target" '
-            'earliest=-7d "Invalid user"'
+            f'source="{source_name}" host="fyp-linux-target" '
+            f'earliest=-7d "{phrase}"'
         ),
         explanation="Candidate generated from the source journal event.",
         remediation="Review adjacent SSH authentication logs.",
@@ -110,11 +128,11 @@ def create_labeled_samples():
                 "valid": True,
                 "splunk_syntax_verified": True,
                 "sample_event_matched": True,
-                "message_phrase": "Invalid user",
+                "message_phrase": phrase,
                 "query": (
                     'search index=fyp_security sourcetype=_json '
-                    'source="systemd:journal:ssh" '
-                    'host="fyp-linux-target" earliest=-7d "Invalid user"'
+                    f'source="{source_name}" '
+                    f'host="fyp-linux-target" earliest=-7d "{phrase}"'
                 ),
             },
         },
@@ -141,8 +159,15 @@ def create_labeled_samples():
     return rule, source_sample, labeled_events
 
 
-def mock_splunk_rest(monkeypatch, app, total_count=3, hit_count=2,
-                     fail_on_search=False):
+def mock_splunk_rest(
+    monkeypatch,
+    app,
+    total_count=3,
+    hit_count=2,
+    fail_on_search=False,
+    empty_ttd_results=False,
+    detection_offset_seconds=5.0,
+):
     searches = {}
     app.config["SPLUNK_REST_USERNAME"] = "mock-user"
     app.config["SPLUNK_REST_PASSWORD"] = "mock-password"
@@ -189,8 +214,38 @@ def mock_splunk_rest(monkeypatch, app, total_count=3, hit_count=2,
                     return MockResponse({
                         "results": [{"event_count": str(total_count)}],
                     })
+                if "AS hit_count" in query:
+                    return MockResponse({
+                        "results": [{"hit_count": str(hit_count)}],
+                    })
+                assert "AS first_detection_time" in query
+                if empty_ttd_results:
+                    return MockResponse({"results": []})
+                if hit_count == 0:
+                    return MockResponse({
+                        "results": [{"first_detection_time": None}],
+                    })
+                start_match = re.search(
+                    r"_time >= ([0-9]+(?:\.[0-9]+)?)",
+                    query,
+                )
+                assert start_match is not None
+                if isinstance(
+                    detection_offset_seconds,
+                    (list, tuple),
+                ):
+                    ttd_index = sum(
+                        "AS first_detection_time" in saved_query
+                        for saved_query in searches.values()
+                    ) - 1
+                    offset = detection_offset_seconds[ttd_index]
+                else:
+                    offset = detection_offset_seconds
+                first_detection_time = float(start_match.group(1)) + offset
                 return MockResponse({
-                    "results": [{"hit_count": str(hit_count)}],
+                    "results": [{
+                        "first_detection_time": str(first_detection_time),
+                    }],
                 })
             assert url.endswith(f"/services/search/jobs/{sid}")
             return MockResponse({
@@ -220,7 +275,11 @@ def test_splunk_evaluation_uses_run_holdout_and_persists_counts(
 ):
     with app.app_context():
         rule, source_sample, labeled_events = create_labeled_samples()
-        searches = mock_splunk_rest(monkeypatch, app)
+        searches = mock_splunk_rest(
+            monkeypatch,
+            app,
+            detection_offset_seconds=(2.0, 8.0),
+        )
 
         evaluation, comparison = (
             EvaluationWorkflowService.evaluate_labeled_rule(
@@ -247,13 +306,42 @@ def test_splunk_evaluation_uses_run_holdout_and_persists_counts(
             "splunk_rest_attack_run_window_holdout"
         )
         assert counts == {
-            "true_positive": 2,
-            "false_positive": 4,
-            "true_negative": 2,
-            "false_negative": 1,
+            "true_positive": 4,
+            "false_positive": 2,
+            "true_negative": 1,
+            "false_negative": 2,
         }
+        attack_test_windows = [
+            window
+            for window in details["windows"]
+            if window["label"] == "attack"
+        ]
+        assert evaluation.time_to_detect == pytest.approx(5.0)
+        assert all(
+            window["time_to_detect_seconds"] in (2.0, 8.0)
+            and "| stats min(_time) AS first_detection_time"
+            in window["time_to_detect_query"]
+            for window in attack_test_windows
+        )
+        assert len(attack_test_windows) == 2
+        assert details["time_to_detect"]["measured_attack_windows"] == 2
+        assert details["time_to_detect"]["mean_seconds"] == pytest.approx(5.0)
+        assert details["time_to_detect_measured"] is True
+        speed_score = 1.0 - 5.0 / 60.0
+        expected_confidence = (
+            0.5 * (2 / 3)
+            + 0.3 * (1 - 2 / 3)
+            + 0.2 * speed_score
+        )
+        assert evaluation.confidence_score == pytest.approx(
+            expected_confidence
+        )
+        assert details["confidence_score"]["speed_score"] == pytest.approx(
+            speed_score
+        )
+        assert details["confidence_score_measured"] is True
         assert len(details["windows"]) == 3
-        assert len(searches) == 6
+        assert len(searches) == 6 + len(attack_test_windows)
         assert all(
             window["event_count"] == 3
             and window["hit_count"] == 2
@@ -273,6 +361,138 @@ def test_splunk_evaluation_uses_run_holdout_and_persists_counts(
         assert comparison.comparison_details["evaluated_confusion_matrix"] == counts
         assert Evaluation.query.count() == 1
         assert BaselineComparison.query.count() == 1
+
+
+@pytest.mark.parametrize("empty_ttd_results", [False, True])
+def test_missing_attack_detection_timestamp_stores_null_metrics_with_reason(
+    app,
+    monkeypatch,
+    empty_ttd_results,
+):
+    with app.app_context():
+        rule, _, labeled_events = create_labeled_samples()
+        mock_splunk_rest(
+            monkeypatch,
+            app,
+            hit_count=0,
+            empty_ttd_results=empty_ttd_results,
+        )
+
+        evaluation, _ = EvaluationWorkflowService.evaluate_labeled_rule(
+            rule.id,
+            labeled_events,
+        )
+
+        assert evaluation.time_to_detect is None
+        assert evaluation.confidence_score is None
+        details = evaluation.evaluation_details
+        assert details["time_to_detect_measured"] is False
+        assert details["time_to_detect"]["mean_seconds"] is None
+        assert details["time_to_detect"]["unavailable_reason"]
+        assert details["confidence_score_measured"] is False
+        assert details["confidence_score"]["value"] is None
+        assert details["confidence_score"]["unavailable_reason"]
+        attack_windows = [
+            window
+            for window in details["windows"]
+            if window["label"] == "attack"
+        ]
+        assert attack_windows
+        assert all(
+            window["time_to_detect_seconds"] is None
+            and window["time_to_detect_unavailable_reason"]
+            for window in attack_windows
+        )
+        persisted = db.session.get(Evaluation, evaluation.id)
+        assert persisted.time_to_detect is None
+        assert persisted.confidence_score is None
+
+
+def test_speed_score_is_zero_when_mean_detection_time_exceeds_one_minute(
+    app,
+    monkeypatch,
+):
+    with app.app_context():
+        rule, _, labeled_events = create_labeled_samples()
+        mock_splunk_rest(
+            monkeypatch,
+            app,
+            detection_offset_seconds=70.0,
+        )
+
+        evaluation, _ = EvaluationWorkflowService.evaluate_labeled_rule(
+            rule.id,
+            labeled_events,
+        )
+
+        assert evaluation.time_to_detect == pytest.approx(70.0)
+        assert evaluation.evaluation_details["confidence_score"][
+            "speed_score"
+        ] == 0.0
+        assert evaluation.confidence_score == pytest.approx(
+            0.5 * (2 / 3) + 0.3 * (1 - 2 / 3)
+        )
+
+
+def test_splunk_evaluation_supports_auditd_events_with_mocked_responses(
+    app,
+    monkeypatch,
+):
+    with app.app_context():
+        rule, _, labeled_events = create_labeled_samples(auditd=True)
+        searches = mock_splunk_rest(monkeypatch, app)
+
+        evaluation, _ = EvaluationWorkflowService.evaluate_labeled_rule(
+            rule.id,
+            labeled_events,
+        )
+
+        assert evaluation.evaluation_status == "completed"
+        attack_test_windows = [
+            window
+            for window in evaluation.evaluation_details["windows"]
+            if window["label"] == "attack"
+        ]
+        assert len(searches) == 6 + len(attack_test_windows)
+        assert all(
+            'source="systemd:journal:auditd"' in query
+            for query in searches.values()
+        )
+        assert all(
+            'source="systemd:journal:ssh"' not in query
+            for query in searches.values()
+        )
+        assert all(
+            '"useradd"' in query
+            for query in searches.values()
+            if "AS hit_count" in query
+        )
+
+
+def test_evaluation_rejects_mixed_journal_source_pairs(app):
+    with app.app_context():
+        rule, _, labeled_events = create_labeled_samples(auditd=True)
+        sample = db.session.get(
+            LogSample,
+            labeled_events[-1]["log_sample_id"],
+        )
+        journal_event = dict(sample.parsed_data["journal_event"])
+        journal_event.pop("SYSLOG_FACILITY")
+        journal_event["_SYSTEMD_UNIT"] = "ssh.service"
+        sample.parsed_data = {
+            **sample.parsed_data,
+            "journal_event": journal_event,
+        }
+        db.session.commit()
+
+        with pytest.raises(
+            InvalidEvaluationDataset,
+            match="same supported journal unit/source pair",
+        ):
+            EvaluationWorkflowService.evaluate_labeled_rule(
+                rule.id,
+                labeled_events,
+            )
 
 
 def test_evaluation_rejects_mixed_labels_within_an_attack_run(app):
@@ -374,7 +594,11 @@ def test_api_creates_splunk_backed_evaluation_and_baseline(
         "splunk_rest_attack_run_window_holdout"
     )
     assert details["windows"][0]["detection_query"]
-    assert len(searches) == 6
+    attack_test_windows = [
+        window for window in details["windows"]
+        if window["label"] == "attack"
+    ]
+    assert len(searches) == 6 + len(attack_test_windows)
     assert result["baseline_comparison"]["baseline_rule_name"] == (
         "No-alert baseline (always negative)"
     )
@@ -403,8 +627,9 @@ def test_api_reports_splunk_failure_without_persisting_evaluation(
     )
 
     assert response.status_code == 502
-    assert response.get_json()["error"] == (
-        "Splunk could not execute the evaluation searches"
+    assert response.get_json()["error"] == "evaluation_failed"
+    assert response.get_json()["message"] == (
+        "The evaluation could not be completed."
     )
     with app.app_context():
         assert Evaluation.query.count() == 0

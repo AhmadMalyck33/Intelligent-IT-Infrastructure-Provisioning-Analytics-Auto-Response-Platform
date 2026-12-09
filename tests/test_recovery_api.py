@@ -1,6 +1,4 @@
 
-from datetime import datetime
-
 import pytest
 
 from app.extensions import db
@@ -238,7 +236,7 @@ def test_create_recovery_with_invalid_recovery_details(client):
 
 
 def test_create_recovery_with_invalid_system_id(client):
-    ids = create_test_data()
+    create_test_data()
 
     response = client.post(
         "/api/recovery/",

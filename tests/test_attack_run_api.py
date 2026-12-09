@@ -121,6 +121,12 @@ def test_simulation_is_rejected_without_counting_a_run_during_recovery(
             recovery_type="ATTACK_SIMULATION_SNAPSHOT",
             recovery_method="Per-run snapshot restore",
             recovery_status="running",
+            recovery_details={
+                "error": (
+                    "C:\\private\\restore.sh --force\n"
+                    "Traceback (most recent call last):"
+                ),
+            },
         ))
         db.session.commit()
 
@@ -134,6 +140,10 @@ def test_simulation_is_rejected_without_counting_a_run_during_recovery(
     assert "still restoring" in data["error"]
     assert data["recovery"]["recovery_status"] == "running"
     assert data["recovery_id"] is not None
+    response_text = response.get_data(as_text=True)
+    assert "C:\\private" not in response_text
+    assert "restore.sh" not in response_text
+    assert "Traceback" not in response_text
     with app.app_context():
         assert AttackRun.query.filter_by(system_id=system_id).count() == 0
 

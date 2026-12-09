@@ -48,8 +48,7 @@ class Evaluation(db.Model):
     # Overall confidence score
     confidence_score = db.Column(
         db.Float,
-        nullable=False,
-        default=0.0
+        nullable=True
     )
 
     # Evaluation status and details

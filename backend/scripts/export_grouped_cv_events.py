@@ -10,7 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,7 +22,7 @@ if str(BACKEND_PATH) not in sys.path:
 
 from app import create_app
 from app.extensions import db
-from app.models import AttackRun, LogSample, System
+from app.models import AttackRun, System
 from app.services.simulation_target_service import (
     UnsupportedSimulationTarget,
     resolve_simulation_target,

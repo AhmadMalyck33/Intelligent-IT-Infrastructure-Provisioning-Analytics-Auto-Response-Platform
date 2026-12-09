@@ -21,6 +21,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$apiKey = $env:INFRASECURE_API_KEY
+if ([string]::IsNullOrWhiteSpace($apiKey)) {
+    throw "Set INFRASECURE_API_KEY before running the provisioner."
+}
+$apiHeaders = @{ "X-API-Key" = $apiKey }
 $executionId = [guid]::NewGuid().ToString()
 $scriptRoot = $PSScriptRoot
 $checks = [System.Collections.Generic.List[object]]::new()
@@ -105,6 +110,7 @@ function Add-ProvisioningLog {
     try {
         $webClient = [System.Net.WebClient]::new()
         $webClient.Headers["Content-Type"] = "application/json"
+        $webClient.Headers["X-API-Key"] = $apiKey
         $webClient.Encoding = [System.Text.Encoding]::UTF8
         $body = $bodyObject | ConvertTo-Json -Compress
         [void]$webClient.UploadString(
@@ -244,6 +250,7 @@ function Register-ManagedSystem {
     try {
         $existing = Invoke-RestMethod `
             -Uri "$BackendUrl/api/systems/" `
+            -Headers $apiHeaders `
             -TimeoutSec 10
         $managedSystem = @(
             $existing.systems | Where-Object {
@@ -264,6 +271,7 @@ function Register-ManagedSystem {
             $responseData = Invoke-RestMethod `
                 -Uri "$BackendUrl/api/systems/$($managedSystem.id)" `
                 -Method Put `
+                -Headers $apiHeaders `
                 -ContentType "application/json" `
                 -Body $body `
                 -TimeoutSec 10
@@ -271,6 +279,7 @@ function Register-ManagedSystem {
             $responseData = Invoke-RestMethod `
                 -Uri "$BackendUrl/api/systems/" `
                 -Method Post `
+                -Headers $apiHeaders `
                 -ContentType "application/json" `
                 -Body $body `
                 -TimeoutSec 10
@@ -296,7 +305,9 @@ $backendReady = $false
 try {
     $health = Invoke-RestMethod -Uri "$BackendUrl/health" -TimeoutSec 5
     $systemsResponse = Invoke-RestMethod `
-        -Uri "$BackendUrl/api/systems/" -TimeoutSec 5
+        -Uri "$BackendUrl/api/systems/" `
+        -Headers $apiHeaders `
+        -TimeoutSec 5
     $registeredSystems = @($systemsResponse.systems)
     $backendReady = (
         $health.status -eq "healthy" -and

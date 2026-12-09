@@ -5,12 +5,17 @@ import subprocess
 from datetime import datetime, timezone
 
 import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
-from app.models import AttackRun, LogSample, RecoveryLog
+from app.models import AttackRun, LogSample, RecoveryLog, System
 from app.services.attack_run_snapshot_service import AttackRunSnapshotService
 from app.services.attack_run_snapshot_service import AttackSnapshotError
-from app.services.attack_simulation_service import AttackSimulationService
+from app.services.attack_simulation_service import (
+    AttackSimulationError,
+    AttackSimulationService,
+)
 from app.services.splunk_hec_service import (
     SplunkHecError,
     SplunkHecService,
@@ -298,6 +303,12 @@ def test_safe_shell_simulation_fails_without_matching_journal_evidence(
     })
 
     assert response.status_code == 502
+    result = response.get_json()
+    assert result["error"] == "simulation_failed"
+    assert result["message"] == (
+        "The controlled simulation could not be completed."
+    )
+    assert "recovery_details" not in result["recovery"]
     run = response.get_json()["attack_run"]
     assert run["execution_status"] == "failed"
     assert run["failure_reason"] == "evidence_error"
@@ -740,6 +751,49 @@ def test_restoration_failure_reason_is_persisted(
     assert db.session.get(AttackRun, run["id"]).failure_reason == (
         "recovery_error"
     )
+
+
+def test_database_error_during_restoration_rolls_back_before_marking_run_failed(
+    app,
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    system_id = create_lab_target(client)
+    install_vagrant_mock(monkeypatch, app, tmp_path)
+    monkeypatch.setattr(
+        SplunkHecService,
+        "send_event",
+        lambda event, host, timestamp: {"status": "acknowledged"},
+    )
+
+    def fail_restoration(context, splunk_delivery):
+        try:
+            db.session.execute(
+                text("SELECT * FROM _infrasecure_missing_restore_table")
+            )
+        except SQLAlchemyError as error:
+            raise SQLAlchemyError(
+                "Simulated database error during restoration"
+            ) from error
+
+    monkeypatch.setattr(
+        AttackRunSnapshotService,
+        "restore_after_attack",
+        staticmethod(fail_restoration),
+    )
+
+    with app.app_context():
+        system = db.session.get(System, system_id)
+        with pytest.raises(AttackSimulationError) as raised:
+            AttackSimulationService.run_technique_scenario(
+                system,
+                "safe_shell_telemetry",
+            )
+
+        run = db.session.get(AttackRun, raised.value.attack_run.id)
+        assert run.execution_status == "failed"
+        assert "database_error" in run.failure_reason
 
 
 def test_vagrant_failure_includes_bounded_command_output(

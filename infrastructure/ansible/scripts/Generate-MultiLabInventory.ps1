@@ -25,13 +25,13 @@ if ((Test-Path -LiteralPath $OutputPath) -and -not $Force) {
 
 $inventoryLines = New-Object "System.Collections.Generic.List[string]"
 [void]$inventoryLines.Add("[linux_targets]")
-[void]$inventoryLines.Add("ubuntu_target01 ansible_host=192.168.56.30 ansible_user=vagrant ansible_ssh_private_key_file=/home/kali/.ssh/fyp_ansible ansible_python_interpreter=/usr/bin/python3")
+[void]$inventoryLines.Add("ubuntu_target01 ansible_host=192.168.56.30 ansible_user=vagrant ansible_python_interpreter=/usr/bin/python3")
 
 for ($index = 0; $index -lt $AdditionalTargets; $index++) {
     $machineNumber = $index + 2
     $machineName = "ubuntu_target{0:D2}" -f $machineNumber
     $ipAddress = "192.168.56.{0}" -f (31 + $index)
-    [void]$inventoryLines.Add("$machineName ansible_host=$ipAddress ansible_user=vagrant ansible_ssh_private_key_file=/home/kali/.ssh/fyp_ansible ansible_python_interpreter=/usr/bin/python3")
+    [void]$inventoryLines.Add("$machineName ansible_host=$ipAddress ansible_user=vagrant ansible_python_interpreter=/usr/bin/python3")
 }
 
 [System.IO.File]::WriteAllLines($OutputPath, $inventoryLines.ToArray(), [System.Text.Encoding]::ASCII)

@@ -92,7 +92,8 @@ class OllamaService:
         model = cls._model()
 
         try:
-            response = requests.get(
+            # Bandit cannot resolve the validated and capped timeout value.
+            response = requests.get(  # nosec B113
                 f"{base_url}/api/tags",
                 timeout=min(cls._timeout(), 10),
             )
@@ -172,7 +173,8 @@ class OllamaService:
         )
 
         try:
-            response = requests.post(
+            # Bandit cannot resolve the positive timeout returned by _timeout.
+            response = requests.post(  # nosec B113
                 f"{status['base_url']}/api/chat",
                 json={
                     "model": model,

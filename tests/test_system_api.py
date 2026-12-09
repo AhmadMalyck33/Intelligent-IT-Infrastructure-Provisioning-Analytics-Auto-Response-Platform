@@ -234,7 +234,11 @@ def test_destroy_vm_is_loopback_only(client, monkeypatch):
     assert destroy_calls == []
 
 
-def test_destroy_managed_vm_failure_keeps_inventory_active(client, monkeypatch):
+def test_destroy_managed_vm_failure_keeps_inventory_active(
+    client,
+    monkeypatch,
+    caplog,
+):
     created = client.post("/api/systems/", json={
         "name": "Managed-Target04",
         "hostname": "infrasecure-target04",
@@ -248,7 +252,11 @@ def test_destroy_managed_vm_failure_keeps_inventory_active(client, monkeypatch):
     system_id = created.get_json()["system"]["id"]
 
     def fail_destroy(machine_name):
-        raise system_routes.ManagedVMError("Vagrant destroy failed")
+        raise system_routes.ManagedVMError(
+            "C:\\private\\vagrant.exe destroy target04\n"
+            "Traceback (most recent call last):\n"
+            "  File 'C:\\private\\server.py', line 42"
+        )
 
     monkeypatch.setattr(system_routes, "destroy_managed_vm", fail_destroy)
     response = client.delete(
@@ -257,6 +265,15 @@ def test_destroy_managed_vm_failure_keeps_inventory_active(client, monkeypatch):
     )
 
     assert response.status_code == 502
+    response_text = response.get_data(as_text=True)
+    assert response.get_json()["error"] == "vm_destruction_failed"
+    assert response.get_json()["message"] == (
+        "The managed virtual machine could not be destroyed."
+    )
+    assert "C:\\private" not in response_text
+    assert "vagrant.exe" not in response_text
+    assert "Traceback" not in response_text
+    assert "C:\\private\\vagrant.exe" in caplog.text
     system = client.get(f"/api/systems/{system_id}").get_json()["system"]
     assert system["configuration_state"]["virtual_machine_state"] == "running"
     destroy_logs = ProvisioningLog.query.filter_by(

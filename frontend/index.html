@@ -10,7 +10,11 @@
     <link rel="stylesheet" href="css/style.css">
 
     <!-- Chart.js for dashboard visualizations -->
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script
+        src="https://cdn.jsdelivr.net/npm/chart.js@4.5.1/dist/chart.umd.min.js"
+        integrity="sha384-jb8JQMbMoBUzgWatfe6COACi2ljcDdZQ2OxczGA3bGNeWe+6DChMTBJemed7ZnvJ"
+        crossorigin="anonymous"
+    ></script>
 </head>
 
 <body>
@@ -228,6 +232,18 @@
                             </div>
                         </div>
 
+                        <div class="panel chart-panel">
+                            <div class="panel-header">
+                                <div>
+                                    <h3>Failed Runs by Failure Reason</h3>
+                                    <p>Each distinct recorded reason is counted once per failed run.</p>
+                                </div>
+                            </div>
+
+                            <div class="chart-container">
+                                <canvas id="attack-failure-reasons-chart"></canvas>
+                            </div>
+                        </div>
 
                         <div class="panel chart-panel">
                             <div class="panel-header">
@@ -268,13 +284,14 @@
                                         <th>Technique</th>
                                         <th>Attack Name</th>
                                         <th>Status</th>
+                                        <th>Failure reason</th>
                                         <th>Started At</th>
                                     </tr>
                                 </thead>
 
                                 <tbody id="recent-attacks-table">
                                     <tr>
-                                        <td colspan="5" class="empty-state">
+                                        <td colspan="6" class="empty-state">
                                             Loading attack activity...
                                         </td>
                                     </tr>
@@ -968,6 +985,7 @@
                                         <th>Source</th>
                                         <th>Event Type</th>
                                         <th>Provenance</th>
+                                        <th>Failure reason</th>
                                         <th>Log Level</th>
                                         <th>Timestamp</th>
                                     </tr>
@@ -975,7 +993,7 @@
 
                                 <tbody id="logs-table">
                                     <tr>
-                                        <td colspan="7" class="empty-state">
+                                        <td colspan="8" class="empty-state">
                                             Loading security logs...
                                         </td>
                                     </tr>
@@ -1001,10 +1019,10 @@
 
 
     <!-- JAVASCRIPT FILES -->
-    <script src="js/config.js?v=2"></script>
+    <script src="js/config.js?v=3"></script>
     <script src="js/api.js"></script>
-    <script src="js/charts.js"></script>
-    <script src="js/dashboard.js?v=5"></script>
+    <script src="js/charts.js?v=2"></script>
+    <script src="js/dashboard.js?v=6"></script>
 
 </body>
 </html>

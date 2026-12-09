@@ -13,8 +13,10 @@ are called out separately.
 **The current project does not yet fulfill every requirement in the document.**
 The API, CMDB-style models, local Ollama inference, basic dashboard, limited
 lab simulations, labeled evaluation, reversible firewall executor, and a
-manually approved snapshot restore exist. Important automatic workflows and
-research evidence described in the PDF are missing or unverified.
+manually approved snapshot restore exist. Per-run snapshot/restore automation
+is implemented and unit-tested in the controlled-simulation path, but its
+live-VM behavior is unverified. Other automatic workflows and research
+evidence described in the PDF are missing or unverified.
 
 The local development database currently contains 3 registered systems, 8
 attack-run records, 4 log samples, 2 candidate AI rules, 2 evaluations, 2
@@ -42,9 +44,9 @@ document-level performance target.
 | FR-2: Register every provisioned system and track identity, configuration, evaluation history | **Partially implemented** | The `systems` model/API and related attack/evaluation records exist. Provisioning does not automatically register a guest after successful setup; evaluation history is linked through runs rather than a verified provisioning workflow. |
 | FR-3: Run predefined MITRE scenarios and capture telemetry through the API | **Partially implemented** | Ten fixed scenarios now have unit-tested implementations, cleanup traps, target-generated UTC start/end timestamps, technique IDs, and stable test names; execution remains loopback-only and restricted to Ubuntu `.30`. No scenario in this code revision has been run on the VM. T1059.004 and SSH journal forwarding have historical lab evidence from the earlier implementation; the other nine techniques—T1053.003, T1070.002, T1136.001, T1087.001, T1082, T1016, T1057, T1098.004, and T1548.003—are not live-verified. After deploying the updated forwarder, `INFRASECURE_AUDIT_PROBE_20261204T123955Z` was found in Splunk with source `systemd:journal:auditd`, host `fyp-linux-target`, and sourcetype `_json` (two matching audit records). Scenario execution and the formal evaluation remain unverified. |
 | FR-4: Local fine-tuned AI generates a rule, explanation, and remediation | **Partially implemented** | Local Ollama inference with `llama3.2:3b`, structured output validation, candidate SPL construction, explanation, and remediation exist. The separate `HuggingFaceTB/SmolLM2-135M-Instruct` LoRA adapter achieved 65% detection accuracy and 20% category accuracy on a 20-row holdout, and misclassified or rejected all five benign rows. A frozen-base hierarchical classification head then achieved 100% detection and 75% category accuracy on those same rows; a word n-gram Naive Bayes baseline achieved 90% and 70%. These exploratory results use unverified labels and a tiny holdout; the new head is not a LoRA adapter, neither candidate is integrated into Ollama/backend, and neither is safe for automated response. |
-| FR-5: Automatically evaluate every generated rule, measure rate/FPR/latency, score confidence, compare baselines | **Partially implemented** | The labeled-evaluation workflow submits validated SPL searches to Splunk REST over held-out, timestamped attack and benign `AttackRun` windows, groups the 70/30 split by run, keeps its source run in training, excludes that event from test queries, and stores executed queries, windows, and counts. Generic CRUD endpoints cannot mark or edit completed evaluations; only this workflow can persist a completed result. Splunk REST connectivity is currently verified, and read-only rule-search smoke checks on non-source runs 5 and 10 each returned 5 SSH events and 0 rule hits. A post-deployment search found two records for the fresh audit probe under `systemd:journal:auditd`, on `fyp-linux-target` with sourcetype `_json`. This verifies forwarding, not TP/FP/TN/FN performance. The additive `attack_runs.test_name` migration is applied, but the database still lacks enough eligible, labeled attack/benign SSH runs. No new sample or evaluation record was written. A prior two-sample in-sample evaluation remains historical and is not evidence for the new workflow. Evaluation is not automatic for every generated rule; detection latency and the specified confidence score remain unmeasured, and the only baseline is always-negative. |
+| FR-5: Automatically evaluate every generated rule, measure rate/FPR/latency, score confidence, compare baselines | **Partially implemented** | The labeled-evaluation workflow submits validated SPL searches to Splunk REST over held-out, timestamped attack and benign `AttackRun` windows, groups the 70/30 split by run, keeps its source run in training, excludes that event from test queries, and stores executed queries, windows, and counts. It now builds a `stats min(_time)` query for each attack test window, stores the mean observed delay, and computes the weighted confidence score; missing detection timestamps produce null metrics with reasons in `evaluation_details`. These paths have mocked Splunk tests, but no live metric values have been recorded. Generic CRUD endpoints cannot mark or edit completed evaluations; only this workflow can persist a completed result. Splunk REST connectivity is currently verified, and read-only rule-search smoke checks on non-source runs 5 and 10 each returned 5 SSH events and 0 rule hits. A post-deployment search found two records for the fresh audit probe under `systemd:journal:auditd`, on `fyp-linux-target` with sourcetype `_json`. This verifies forwarding, not TP/FP/TN/FN performance. The additive `attack_runs.test_name` migration is applied, but the database still lacks enough eligible, labeled attack/benign SSH runs. No new sample or evaluation record was written. A prior two-sample in-sample evaluation remains historical and is not evidence for the new workflow. Evaluation is not automatic for every generated rule, and the only baseline is always-negative. |
 | FR-6: Automatically block high-confidence detections and log the action | **Partially implemented** | A fixed, reversible 60-second lab SSH block can be executed and its network effect was verified in a separately approved test. The Splunk webhook path was verified in dry-run; `AUTO_RESPONSE_EXECUTION_ENABLED` is false. No measured confidence-score threshold gates the response, and no alert-triggered automatic block has been verified. |
-| FR-7: Automatically snapshot each target before a simulation and restore after it | **Not implemented as specified** | A fixed VM/snapshot recovery service has performed one explicitly approved manual restore and post-restore checks. It is not automatically bound to attack runs, does not snapshot each target, and has no verified fallback re-provisioning. Automatically restoring a VM rolls back disk state and remains approval-gated; the PDF's unattended behavior must not be enabled without explicit risk review. |
+| FR-7: Automatically snapshot each target before a simulation and restore after it | **Partially implemented; unit-tested; per-run live verification pending** | `AttackSimulationService._run_scenario` calls `AttackRunSnapshotService.begin_for_attack` before the scenario and `restore_after_attack` afterward. The service records the original VM state, validates VM identity/state and recovery locks, takes a per-run snapshot, verifies the guest, restores the snapshot, checks the marker and original power state, and retains or deletes the snapshot according to HEC acknowledgement and cleanup outcome. `tests/test_attack_run_snapshot_service.py` covers these paths using mocked VM commands. This is code/test evidence, not proof of live per-run execution. The repo documents a separate explicitly approved `target02` restore with guest checks; that does not verify the per-run path. Fallback reprovisioning is not implemented. The per-run rollback occurs only within a loopback, allowlisted, user-initiated controlled simulation; it is not triggered by an AI prediction or Splunk alert. |
 | Task-specific: collect labeled benign admin workload events | **Implemented in code; live collection unverified** | A configurable host-side CLI supports 3–50 Vagrant SSH sessions, normal read-only admin activity, temporary-file cleanup, and a guarded apt update limited to the configured private host mirror. Matching native SSH/audit journal events are stored with benign labels, event timestamps, workload/session IDs, and a linked `BENIGN` run. Focused tests and CLI `--help` have passed. Auditd-to-Splunk forwarding is now verified; the collector remains unrun. No benign samples or 200-event dataset were collected. |
 
 ## Non-functional, research, and dashboard requirements
@@ -55,11 +57,11 @@ document-level performance target.
 | NFR-2: Dashboard state under 3 seconds | **Unverified** | The dashboard loads individual API resources; no repeatable page-load or API latency measurement is recorded. |
 | NFR-3: Simulations restricted to isolated/host-only network | **Partially implemented** | Simulation APIs are loopback-only and target fixed private lab addresses on the host-only network. Vagrant NAT is retained for VM management, so the lab is not air-gapped. |
 | NFR-4: Core AI runs locally without a paid third-party API | **Partially implemented** | Ollama inference is configured for loopback and was previously verified locally. A separate SmolLM2 CPU LoRA run is complete, but its adapter is not integrated into the application; broader model validation remains incomplete. |
-| Confidence-scoring algorithm | **Not implemented** | The document's weighted detection/FPR/speed formula is not computed. Detection latency is currently absent, so a defensible score cannot yet be produced. |
+| Confidence-scoring algorithm | **Implemented in the labeled workflow; unit-tested; live values unverified** | The workflow computes `0.5 * recall + 0.3 * (1 - false_positive_rate) + 0.2 * speed_score`, where `speed_score = max(0, 1 - mean_time_to_detect_seconds / 60)`. When no attack-window detection timestamp is available, time-to-detect and confidence are stored as null with an explanation rather than an invented value. |
 | Base-vs-fine-tuned research result | **Partially implemented** | The base SmolLM2 model, current LoRA adapter, frozen-base hierarchical classifier head, and two-stage Naive Bayes baseline were compared on the same hashed 20-row holdout. Detection/category accuracy was 0%/0% for the base model (0 valid outputs), 65%/20% for the LoRA adapter, 100%/75% for the typed classifier head, and 90%/70% for Naive Bayes. Both typed classifiers got all five benign rows right; the head still miscategorized five attacks. Labels are unverified and the holdout is too small for generalization claims; outputs remain review-only and are not evidence about the configured Ollama model. |
 | Four documented dashboard wireframes | **Partially implemented** | The dashboard has seven navigation sections and a selectable rule-detail panel. Technique coverage currently summarizes recorded technique IDs rather than providing the documented tactic-by-technique detected/missed/partial heat map. The comparison view does not yet compare AI, Splunk-default, and manual rules per technique. |
 | `/api/results/summary` | **Implemented, full backend suite passed** | The aggregate endpoint reports database counts by module and execution status, including provisioning-log totals, without interpreting pending/completed records as verified outcomes. A read-only request against the migrated database returned HTTP 200. The dashboard still loads its detailed resource endpoints; this summary is not yet consumed by the browser. |
-| Testing strategy | **Partially implemented** | The latest full platform test run passed 246 tests, including mocked Splunk REST evaluation calls, scenario cleanup/timestamp, auditd-forwarder configuration, API, and documentation consistency checks. A separate CPU LoRA train-and-reload evaluation is verified on a 20-row holdout, but it is not a platform end-to-end evaluation. Two live, read-only rule-search smoke checks were executed. No 20+ independent SPL validation queries, five repeatable full end-to-end platform runs, clean-machine provisioning benchmark, or snapshot-failure fallback test has been verified. |
+| Testing strategy | **Partially implemented** | The latest full platform test run passed 246 tests, including mocked Splunk REST evaluation calls, scenario cleanup/timestamp, auditd-forwarder configuration, API, and documentation consistency checks. Snapshot creation, restoration, retention, and failure paths have mocked unit tests. A separate CPU LoRA train-and-reload evaluation is verified on a 20-row holdout, but it is not a platform end-to-end evaluation. Two live, read-only rule-search smoke checks were executed. No 20+ independent SPL validation queries, five repeatable full end-to-end platform runs, clean-machine provisioning benchmark, live per-run snapshot/restore verification, or fallback-reprovisioning test has been verified. |
 | Target platform and telemetry stack | **Partially implemented** | The lab is Linux-first, with Ubuntu targets, Kali as the configured Ansible controller, and Splunk HEC configured on the host at `192.168.56.1`. Target traffic uses the host-only `192.168.56.0/24` network; Vagrant NAT is retained for management, so the lab is not air-gapped. On `.30`, auditd is active, expected rules are loaded, the corrected syslog plugin emits facility-22 events, and the updated `infrasecure-telemetry.service` forwards audit events to Splunk. Windows guests and Sysmon telemetry are not implemented. |
 
 ## Current observed lab and database facts
@@ -184,9 +186,12 @@ prediction artifacts, not raw telemetry. The training scripts' default source
 JSONL paths are outside the repository.
 
 The stale pending run 2 and running run 4 remain unchanged. The proposed
-`backend/scripts/abandon_stale_attack_runs.py` is dry-run by default, updates
-only those exact audited rows when explicitly passed `--apply`, appends a
-reason to `description`, and deletes nothing. It has not been run; approval is
+`backend/scripts/abandon_stale_attack_runs.py` is dry-run by default and
+requires one or more repeated `--run-id` arguments. Before proposing any
+change, it verifies each selected run is pending or running, has no start or
+completion timestamp, and has either no log samples or only test-only samples.
+With `--apply`, it appends a reason to `description` and marks only those
+validated rows abandoned; it deletes nothing. It has not been run; approval is
 required before applying it.
 
 Failure evidence is incomplete because simulation exceptions are not persisted
@@ -238,11 +243,12 @@ audit.
 
 ## Collection reliability implementation (code-only, verified 2026-12-08)
 
-Added `backend/scripts/collect_attack_plan.py`. It accepts an explicit
-sequential `--plan SCENARIO=COUNT` list and targets only system ID 4. Requests
-are restricted to the loopback API, the fixed system-4 simulation route, and
-the current allowlisted scenario names; the script verifies that system 4 is
-active, registered as a lab system, and addressed inside `192.168.56.0/24`.
+Added `backend/scripts/collect_attack_plan.py`. It requires `--system-id` and
+accepts an explicit sequential `--plan SCENARIO=COUNT` list. Requests are
+restricted to the loopback API, the selected system's API routes, and the
+current allowlisted scenario names; the script verifies that the selected
+system is active, registered as a lab system, and addressed inside
+`192.168.56.0/24`.
 Before each attempt it polls the existing recovery API until no recovery has
 `running` status or the configured timeout expires. It verifies run status,
 timezone-aware ordered timestamps, at least one stored log, and terminal
@@ -278,7 +284,9 @@ the database.
 For a future, explicitly approved collection, an example invocation is:
 
 ```powershell
+$SYSTEM_ID = [int](Read-Host 'Registered lab system ID')
 & .\backend\.venv\Scripts\python.exe .\backend\scripts\collect_attack_plan.py `
+  --system-id $SYSTEM_ID `
   --plan safe_shell_telemetry=2 `
   --csv-log .\collection-outcomes.csv
 ```
@@ -322,9 +330,10 @@ during this implementation.
    poor benign-event results and must not be used for automated response.
 5. Add confidence-gated response in dry-run first; keep execution disabled
    until lab allowlists, expiry, and firewall verification pass.
-6. Design snapshot/rollback automation and fallback around narrowly scoped
-   disposable VMs. Do not destroy/rebuild or restore an existing VM
-   automatically without explicit approval and a verified recovery plan.
+6. Live-verify the implemented per-run snapshot/restore workflow on an
+   explicitly approved disposable VM, then design and test fallback
+   reprovisioning. Do not run it against an existing VM without approval and
+   a verified recovery plan.
 7. Complete the heat map, comparison/rule details, summary API, and measurable
    dashboard performance, then run repeatable end-to-end tests.
 

@@ -2,7 +2,8 @@
 
 InfraSecure can analyze a collected SSH journal log with Ollama on the same
 computer. It does not send log content to a remote model service, train or
-load a fine-tuned adapter, activate generated rules, or execute remediation.
+execute remediation. An optional fine-tuned classifier can run locally as an
+advisory step; it is disabled by default and cannot create or activate rules.
 
 ## Configuration and endpoints
 
@@ -10,6 +11,20 @@ The defaults are `OLLAMA_BASE_URL=http://127.0.0.1:11434` and
 `OLLAMA_MODEL=llama3.2:3b`. The AI service rejects non-loopback model URLs.
 Install/start Ollama and make sure the selected model appears in its local
 model inventory before using inference.
+
+The fine-tuned SmolLM2 classifier is separately controlled by
+`AI_CLASSIFIER_ENABLED` (default `false`) and
+`AI_CLASSIFIER_ADAPTER_DIR`, which must point to a local trained `adapter`
+directory. For example, set the path to
+`<REPO_ROOT>\training\outputs\<run-folder>\adapter`. Enabling it requires the
+CPU training dependencies from `training/requirements-cpu.txt` in the
+backend's Python environment; follow the
+[training setup instructions](../training/README.md#setup-on-windows) for the
+CPU-only PyTorch wheel. The classifier loads lazily on the first eligible
+analysis, uses local files only, and places both the base model and adapter on
+CPU. Its base model is pinned to
+`HuggingFaceTB/SmolLM2-135M-Instruct` revision
+`12fd25f77366fa6b3b4b768ec3050bf629380bac`.
 
 Start the backend from `backend`:
 
@@ -48,6 +63,17 @@ Validation runs the generated search, records whether Splunk accepted it and
 whether it matched the source event, and leaves the rule as a candidate. It
 does not enable the rule as an alert.
 
+When enabled, the classifier's validated `detected`, category, severity, and
+explanation are stored under `analysis_result.classifier`, together with the
+model revision and `requires_human_review: true`. Invalid model output or
+unavailable local files are recorded with a status/error code, not treated as
+a clean classification. This result is advisory only: the classifier does not
+construct SPL, create an `AIRule`, or change a rule's status. An `AIRule` is
+still created only by the existing Ollama analysis after its independent
+phrase and query validation, and remains a candidate for human review.
+The adapter does not provide a calibrated probability, so no numeric
+confidence score is synthesized.
+
 ## Verified evidence and limitations
 
 On 2026-12-03, local Ollama reported `llama3.2:3b` available. The model
@@ -63,10 +89,14 @@ source event was among them. This verifies query syntax and a match, not a
 production alert firing or a measured detection rate. The AI rule remains a
 candidate pending human review.
 
-Only collected SSH journal events from registered private lab systems are
-accepted. Test-only records and unsupported sources are rejected. MITRE
-techniques are not assigned by the language model; one authentication failure
-does not justify a brute-force mapping.
+Only collected journal events from registered private lab systems with an
+allowlisted unit/source pair are accepted: `ssh.service` maps to
+`systemd:journal:ssh`, while facility-22 audit events map to `auditd` and
+`systemd:journal:auditd`. Test-only records and unsupported pairs are rejected.
+The backend builds SPL using that mapping; the language model can suggest only
+the event phrase, which must pass the existing validation. MITRE techniques
+are not assigned by the language model; one authentication failure does not
+justify a brute-force mapping.
 
 Separately, an offline CPU LoRA experiment fine-tuned
 `HuggingFaceTB/SmolLM2-135M-Instruct` on 160 sanitized training rows, selected
@@ -86,9 +116,8 @@ recall improved. With only five benign rows and one row per attack category,
 and no independent label verification, this does not establish a reliable
 classifier. The model remains review-only and must not trigger automated
 response. See the [training report](../training/README.md#latest-local-experiment)
-and local evaluation artifacts under `training/outputs/`. This adapter is not
-the configured Ollama `llama3.2:3b` model and is not integrated into this
-inference workflow.
+and local evaluation artifacts under `training/outputs/`. This adapter is not the configured Ollama `llama3.2:3b` model. Its optional
+advisory integration does not replace Ollama or the backend's rule validation.
 
 The follow-up compared that base/adapter pair with two typed classifiers on
 the exact same held-out rows. A hierarchical head over frozen SmolLM2 features
@@ -98,6 +127,7 @@ category accuracy; a word n-gram Naive Bayes model reached 90% detection and
 explanatory JSON, and the head is not a PEFT LoRA adapter. These encouraging
 results are still only 20 examples with unverified labels; they do not
 establish generalization. The candidate outputs are review-only, have
-uncalibrated confidence values, and are not connected to the Ollama workflow
-or any automated response. See the
+uncalibrated confidence values, and must not trigger automated response. The
+frozen-head and Naive Bayes outputs remain separate from the Ollama workflow.
+See the
 [benign-detection follow-up report](../training/README.md#benign-detection-and-category-follow-up).

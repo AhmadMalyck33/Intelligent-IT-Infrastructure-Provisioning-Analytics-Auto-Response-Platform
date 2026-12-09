@@ -8,9 +8,10 @@ target remains `192.168.56.30`; new targets are named `target02` onward and
 use `192.168.56.31` onward. This network arrangement is not air-gapped.
 
 Splunk runs on the host and the configured HEC endpoint uses
-`192.168.56.1`. Kali is the Ansible controller; inventory entries use the
-controller's `/home/kali/.ssh/fyp_ansible` key path. End-to-end Ansible
-provisioning from Kali is not verified.
+`192.168.56.1`. Kali is the Ansible controller. The inventory reads the
+private-key path from the `INFRASURE_ANSIBLE_PRIVATE_KEY_PATH` environment
+variable on that controller. End-to-end Ansible provisioning from Kali is
+not verified.
 
 ## Capacity-aware provisioning
 
@@ -29,7 +30,7 @@ one VM, it stops before `vagrant up`.
 Run a preflight only:
 
 ```powershell
-Set-Location C:\FYP\IT-Infrastructure-Platform
+Set-Location '<REPO_ROOT>'
 .\infrastructure\multi-machine\Invoke-InfraSecureProvision.ps1 `
   -RequestedTargetCount 1
 ```
@@ -70,7 +71,7 @@ as `test` is easy to guess; use a unique passphrase if possible.
 Create a VM from **Windows PowerShell** at the project root:
 
 ```powershell
-Set-Location C:\FYP\IT-Infrastructure-Platform
+Set-Location '<REPO_ROOT>'
 .\infrastructure\multi-machine\Invoke-InfraSecureProvision.ps1 `
   -RequestedTargetCount 1 -Provision
 ```
@@ -82,7 +83,7 @@ multi-machine folder and set the target count needed for that name (`2` for
 `target03`, `3` for `target04`):
 
 ```powershell
-Set-Location C:\FYP\IT-Infrastructure-Platform\infrastructure\multi-machine
+Set-Location '<REPO_ROOT>\infrastructure\multi-machine'
 $env:INFRASURE_ADDITIONAL_TARGETS = "2"
 vagrant ssh target03
 ```
@@ -134,7 +135,7 @@ VMs total including Kali, use `3` additional Ubuntu targets instead.
 
 ```powershell
 $env:INFRASURE_ADDITIONAL_TARGETS = "4"
-Set-Location C:\FYP\IT-Infrastructure-Platform\infrastructure\multi-machine
+Set-Location '<REPO_ROOT>\infrastructure\multi-machine'
 vagrant validate
 ```
 
@@ -156,7 +157,7 @@ specific to this PowerShell session.
 Generate a separate inventory without changing the existing `lab.ini`:
 
 ```powershell
-Set-Location C:\FYP\IT-Infrastructure-Platform
+Set-Location '<REPO_ROOT>'
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\infrastructure\ansible\scripts\Generate-MultiLabInventory.ps1 -AdditionalTargets 4
 ```
 
@@ -166,14 +167,22 @@ existing target and the requested additional target addresses. Use it with the
 existing `prepare_ubuntu.yml` playbook from the Ansible controller.
 
 New Vagrant guests use Vagrant-managed SSH keys by default. To allow the
-existing Kali Ansible key to authenticate, make its **public** key available
-on the Windows host, then set
+Ansible controller's key to authenticate, set
+`INFRASURE_ANSIBLE_PRIVATE_KEY_PATH` on Kali to the private-key path used by
+the inventory, for example:
+
+```bash
+export INFRASURE_ANSIBLE_PRIVATE_KEY_PATH="<PATH_TO_PRIVATE_KEY>"
+```
+
+Also make its **public** key available on the Windows host, then set
 `INFRASURE_ANSIBLE_PUBLIC_KEY_PATH` to that `.pub` file before the first
 `vagrant up`. The Vagrant configuration adds that public key to the new guests;
-the private key remains on Kali. If the public-key path is omitted, Vagrant
-access still works, but Ansible access from Kali is not configured for the new
-guests.
+the private key remains on the Ansible controller. If the public-key path is
+omitted, Vagrant access still works, but Ansible access from Kali is not
+configured for the new guests.
 
-The existing Ansible inventory and Vagrant environment are intentionally left
-unchanged. The script creates Vagrant guests but does not yet configure them
-through Ansible. Windows guests and Sysmon telemetry are not implemented.
+The inventory's target addresses and Vagrant environment are unchanged; its
+SSH key path is configured through the controller environment variable above.
+The script creates Vagrant guests but does not yet configure them through
+Ansible. Windows guests and Sysmon telemetry are not implemented.

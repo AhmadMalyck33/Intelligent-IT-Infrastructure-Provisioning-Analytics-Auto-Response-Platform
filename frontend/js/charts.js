@@ -179,6 +179,118 @@ window.DashboardCharts = (() => {
     }
 
     /**
+     * Creates a bar chart of failed runs grouped by recorded reason code.
+     *
+     * Runs with multiple distinct reason codes contribute once to each code.
+     *
+     * @param {Array} attackRuns - Backend attack records
+     */
+    function renderFailedRunReasons(attackRuns = []) {
+        const canvas = document.getElementById(
+            "attack-failure-reasons-chart"
+        );
+
+        destroyChart("failedRunReasons");
+
+        if (!canvas) return;
+
+        const failedRuns = Array.isArray(attackRuns)
+            ? attackRuns.filter(
+                (attack) =>
+                    String(attack.execution_status || "").toLowerCase()
+                    === "failed"
+            )
+            : [];
+
+        if (failedRuns.length === 0) {
+            showEmptyMessage(canvas, "No failed attack runs recorded yet.");
+            return;
+        }
+
+        const counts = new Map();
+        failedRuns.forEach((attack) => {
+            const codes = typeof attack.failure_reason === "string"
+                ? [...new Set(
+                    attack.failure_reason
+                        .split(";")
+                        .map((code) => code.trim())
+                        .filter(Boolean)
+                )]
+                : [];
+            const reasonCodes = codes.length ? codes : ["unrecorded"];
+
+            reasonCodes.forEach((code) => {
+                counts.set(code, (counts.get(code) || 0) + 1);
+            });
+        });
+
+        const labels = [...counts.keys()].map((code) => {
+            if (code === "unrecorded") {
+                return "Unspecified reason";
+            }
+            const reasons = window.ATTACK_FAILURE_REASONS || {};
+            return Object.prototype.hasOwnProperty.call(reasons, code)
+                ? reasons[code].label
+                : `Unknown failure (${code})`;
+        });
+
+        showCanvas(canvas);
+
+        charts.failedRunReasons = new Chart(canvas, {
+            type: "bar",
+            data: {
+                labels,
+                datasets: [{
+                    label: "Failed runs",
+                    data: [...counts.values()],
+                    backgroundColor: labels.map(
+                        (_, index) => palette[index % palette.length]
+                    ),
+                    borderRadius: 6,
+                    borderSkipped: false
+                }]
+            },
+            options: {
+                ...commonOptions,
+                indexAxis: "y",
+                scales: {
+                    x: {
+                        beginAtZero: true,
+                        ticks: {
+                            color: "#94a3b8",
+                            precision: 0,
+                            stepSize: 1
+                        },
+                        grid: {
+                            color: "rgba(148, 163, 184, 0.12)"
+                        }
+                    },
+                    y: {
+                        ticks: {
+                            color: "#cbd5e1"
+                        },
+                        grid: {
+                            display: false
+                        }
+                    }
+                },
+                plugins: {
+                    ...commonOptions.plugins,
+                    legend: {
+                        display: false
+                    },
+                    tooltip: {
+                        callbacks: {
+                            label: (context) =>
+                                `${context.parsed.x} failed run(s)`
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /**
      * Creates an evaluation metrics bar chart.
      *
      * Evaluation rates are stored as normalized values (0-1).
@@ -355,6 +467,7 @@ window.DashboardCharts = (() => {
      */
     return Object.freeze({
         renderAttackStatus,
+        renderFailedRunReasons,
         renderEvaluationMetrics,
 
         destroyAll() {

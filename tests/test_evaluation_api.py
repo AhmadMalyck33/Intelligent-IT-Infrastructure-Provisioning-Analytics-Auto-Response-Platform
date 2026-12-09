@@ -86,6 +86,21 @@ def test_create_evaluation(client):
     assert data["evaluation_status"] == "pending"
 
 
+def test_create_evaluation_accepts_null_confidence_score(client):
+    system_id = create_test_system(client)
+    attack_run_id = create_test_attack_run(client, system_id)
+    ai_rule_id = create_test_ai_rule(client, attack_run_id)
+
+    response = client.post("/api/evaluations/", json={
+        "attack_run_id": attack_run_id,
+        "ai_rule_id": ai_rule_id,
+        "confidence_score": None,
+    })
+
+    assert response.status_code == 201
+    assert response.get_json()["evaluation"]["confidence_score"] is None
+
+
 def test_get_all_evaluations(client):
     system_id = create_test_system(client)
     attack_run_id = create_test_attack_run(client, system_id)

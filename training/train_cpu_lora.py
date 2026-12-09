@@ -12,6 +12,7 @@ from typing import Any
 
 
 MODEL_ID = "HuggingFaceTB/SmolLM2-135M-Instruct"
+MODEL_REVISION = "12fd25f77366fa6b3b4b768ec3050bf629380bac"
 DEFAULT_DATA_DIR = Path.home() / "Downloads" / "infrasecure_training_data_200"
 DEFAULT_OUTPUT_ROOT = Path(__file__).resolve().parent / "outputs"
 EXPECTED_MESSAGES = ("system", "user", "assistant")
@@ -764,10 +765,12 @@ def main() -> None:
     print(f"Loading cached {MODEL_ID} in float32 on CPU (offline mode).")
     tokenizer = AutoTokenizer.from_pretrained(
         MODEL_ID,
+        revision=MODEL_REVISION,
         local_files_only=True,
     )
     model = AutoModelForCausalLM.from_pretrained(
         MODEL_ID,
+        revision=MODEL_REVISION,
         torch_dtype=torch.float32,
         low_cpu_mem_usage=True,
         local_files_only=True,
@@ -974,6 +977,7 @@ def main() -> None:
 
     metadata = {
         "base_model": MODEL_ID,
+        "base_model_revision": MODEL_REVISION,
         "method": "CPU LoRA, float32; no QLoRA or CUDA",
         "offline": True,
         "seed": args.seed,

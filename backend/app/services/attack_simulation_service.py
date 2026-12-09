@@ -16,10 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
 from app.models import AttackRun, LogSample, RecoveryLog
-from app.services.attack_run_snapshot_service import (
-    AttackRunSnapshotService,
-    AttackSnapshotError,
-)
+from app.services.attack_run_snapshot_service import AttackRunSnapshotService
 from app.services.splunk_hec_service import (
     SplunkHecError,
     SplunkHecService,
@@ -441,6 +438,7 @@ class AttackSimulationService:
                     splunk_delivery,
                 )
             except ATTACK_RUN_FAILURES as error:
+                db.session.rollback()
                 attack_run = db.session.get(AttackRun, attack_run.id)
                 attack_run.execution_status = "failed"
                 recovery_failure_reason = cls._failure_reason(

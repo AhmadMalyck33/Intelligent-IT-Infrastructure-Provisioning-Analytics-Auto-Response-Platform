@@ -1,6 +1,7 @@
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.api.errors import api_error
 from app.extensions import db
 from app.models import Evaluation, AttackRun, AIRule
 from app.services.evaluation_service import (
@@ -55,17 +56,35 @@ def run_labeled_evaluation():
                 labeled_events,
             )
         )
-    except LookupError as error:
-        return jsonify({"error": str(error)}), 404
-    except InvalidEvaluationDataset as error:
-        return jsonify({"error": str(error)}), 400
+    except LookupError:
+        current_app.logger.exception("Evaluation resource was not found")
+        return api_error(
+            "resource_not_found",
+            "The requested resource was not found.",
+            404,
+        )
+    except InvalidEvaluationDataset:
+        current_app.logger.exception("Evaluation dataset was rejected")
+        return api_error(
+            "invalid_evaluation_dataset",
+            "The evaluation data is invalid.",
+            400,
+        )
     except SplunkEvaluationError:
-        return jsonify({
-            "error": "Splunk could not execute the evaluation searches",
-        }), 502
+        current_app.logger.exception("Splunk evaluation searches failed")
+        return api_error(
+            "evaluation_failed",
+            "The evaluation could not be completed.",
+            502,
+        )
     except SQLAlchemyError:
         db.session.rollback()
-        return jsonify({"error": "Unable to store evaluation results"}), 500
+        current_app.logger.exception("Could not store evaluation results")
+        return api_error(
+            "database_error",
+            "The evaluation results could not be stored.",
+            500,
+        )
 
     return jsonify({
         "message": "Labeled rule evaluation completed",
@@ -113,6 +132,8 @@ def validate_evaluation_data(data, creating=False):
     for field in ["detection_rate", "false_positive_rate", "confidence_score"]:
         if field in data:
             value = data[field]
+            if field == "confidence_score" and value is None:
+                continue
 
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 return f"{field} must be a number"
@@ -187,7 +208,7 @@ def create_evaluation():
             detection_rate=data.get("detection_rate", 0.0),
             false_positive_rate=data.get("false_positive_rate", 0.0),
             time_to_detect=data.get("time_to_detect"),
-            confidence_score=data.get("confidence_score", 0.0),
+            confidence_score=data.get("confidence_score"),
             evaluation_status=data.get("evaluation_status", "pending"),
             evaluation_details=data.get("evaluation_details")
         )

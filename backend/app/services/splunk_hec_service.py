@@ -40,7 +40,8 @@ class SplunkHecService:
         }
 
         try:
-            response = requests.post(
+            # Bandit cannot resolve the integer timeout loaded from config.
+            response = requests.post(  # nosec B113
                 url,
                 headers={"Authorization": f"Splunk {token}"},
                 json=payload,

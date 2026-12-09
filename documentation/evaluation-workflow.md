@@ -3,15 +3,17 @@
 The labeled-evaluation endpoint now executes each validated SPL candidate or
 active rule through the configured Splunk Management REST API. It evaluates
 held-out, completed attack-run windows containing labeled attack and benign
-SSH journal events. It does not fine-tune or retrain the AI model.
+SSH or auditd journal events. It does not fine-tune or retrain the AI model.
 
 ## Requirements
 
 - The AI rule must be a saved `SPL` rule whose query and source event passed
   the existing Splunk syntax/source validation.
 - The source and labeled samples must be structured, non-test-only
-  `journald:` SSH events from the same registered system on the allowlisted
-  lab network.
+  `journald:` events from the same registered system on the allowlisted lab
+  network, and must use the same supported unit/source pair as the rule.
+  Supported pairs are `ssh.service` / `systemd:journal:ssh` and `auditd` /
+  `systemd:journal:auditd`; auditd is identified by `SYSLOG_FACILITY=22`.
 - Every labeled sample's `AttackRun` must be completed and have valid start
   and end timestamps; the sample timestamp must fall inside that run.
 - Each run must have one consistent label. The dataset must include at least
@@ -50,7 +52,7 @@ reason to `POST /api/evaluations/run-labeled`:
 ```
 
 This is only a payload-shape example, not a sufficient dataset. Include the
-source event and all labeled SSH samples from at least two completed attack
+source event and all labeled samples from at least two completed attack
 runs and two completed benign runs. Give every sample from the same
 `attack_run_id` the same label. The rule's source run is always held in the
 training partition; its source event is never searched as test data.
@@ -65,29 +67,52 @@ generated AI rule.
 
 ## Splunk searches and confusion counts
 
-For each held-out attack run, the backend submits two bounded SPL searches:
+For each held-out run, the backend submits two bounded SPL searches:
 
-1. A baseline count of all SSH journal events for the validated index and
-   host within that run's timestamp window.
+1. A baseline count of all journal events for the rule's validated source,
+   index, and host within that run's timestamp window.
 2. The AI rule's validated phrase search over the same exact window.
+
+For each held-out attack run, it also submits a backend-built phrase search
+ending in `| stats min(_time) AS first_detection_time`. Time-to-detect for that
+window is the earliest matching event time minus `AttackRun.started_at`.
+`Evaluation.time_to_detect` stores the mean of the available attack-window
+delays in seconds. Attack windows with no matching timestamp are recorded as
+null with a reason; they are not assigned an artificial delay. If no attack
+window has a matching timestamp, the mean and weighted confidence score are
+null, with the reason recorded in `evaluation_details`.
+
+The weighted confidence score is:
+
+```text
+confidence_score = 0.5 * recall
+                 + 0.3 * (1 - false_positive_rate)
+                 + 0.2 * speed_score
+speed_score = max(0, 1 - mean_time_to_detect_seconds / 60)
+```
+
+The workflow records the weights, inputs, speed score, per-attack-window
+timestamps/delays, and any missing-data reasons in `evaluation_details`.
 
 The SPL time picker is bounded to the run, then `_time` is filtered against
 the exact UTC start/end timestamps. For a held-out attack run, rule hits and
 misses count as TP and FN. For a held-out benign run, they count as FP and
-TN. A held-out window with no indexed SSH events is rejected rather than
-reported as a successful evaluation.
+TN. A held-out window with no indexed events for the validated source is
+rejected rather than reported as a successful evaluation.
 
 The resulting `Evaluation.evaluation_details` stores:
 
 - requested and actual train/test fractions, attack-run IDs, and sample IDs;
 - the source sample/run and confirmation that it was excluded from test;
 - every test window's UTC start/end, baseline query, executed rule query,
-  total event count, hit count, and miss count;
+  total event count, hit count, and miss count; attack windows also include
+  their minimum-timestamp query and measured delay or an unavailable reason;
 - aggregate TP/FP/TN/FN counts, precision, recall, F1, accuracy, and FPR.
 
 The related always-negative `BaselineComparison` is stored in the same
-database transaction. Confidence and detection latency remain unmeasured.
-Automatic response remains disabled; evaluation results do not trigger it.
+database transaction. The computed confidence score and time-to-detect are
+evaluation metrics only; automatic response remains disabled and evaluation
+results do not trigger it.
 
 ## Verification status and limitations
 

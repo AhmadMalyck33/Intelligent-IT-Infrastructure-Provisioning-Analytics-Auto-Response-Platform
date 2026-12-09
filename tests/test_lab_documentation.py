@@ -70,6 +70,38 @@ def test_lab_documentation_states_network_and_telemetry_status() -> None:
     assert "not live-verified" in audit
 
 
+def test_snapshot_docs_distinguish_implementation_tests_from_live_evidence() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8").lower()
+    simulations = (
+        ROOT / "documentation" / "controlled-attack-simulations.md"
+    ).read_text(encoding="utf-8").lower()
+    recovery = (
+        ROOT / "documentation" / "recovery.md"
+    ).read_text(encoding="utf-8").lower()
+    audit = (
+        ROOT / "documentation" / "consolidated-requirements-audit.md"
+    ).read_text(encoding="utf-8").lower()
+
+    normalized_readme = " ".join(readme.split())
+    normalized_simulations = " ".join(simulations.split())
+    normalized_recovery = " ".join(recovery.split())
+    assert "per-run snapshots" in normalized_readme
+    assert "unit-tested" in normalized_readme
+    assert "not been verified live on the vm" in normalized_readme
+    assert "implemented and unit-tested" in normalized_simulations
+    assert "not been exercised against a live vm" in normalized_simulations
+    assert "have **not** been verified live" in normalized_recovery
+    assert (
+        "partially implemented; unit-tested; per-run live verification pending"
+        in audit
+    )
+    assert "does not automatically bind" not in audit
+    assert (
+        "per-simulation snapshots and fallback reprovisioning are not implemented"
+        not in readme
+    )
+
+
 def test_audit_records_kali_playbook_and_auditd_status_without_overclaiming() -> None:
     audit = (
         ROOT / "documentation" / "consolidated-requirements-audit.md"
@@ -121,6 +153,39 @@ def test_training_guide_reports_benign_followup_as_exploratory() -> None:
     assert "parser invalid-output rate is **not applicable**" in normalized_guide
     assert "not evidence of reliable generalization" in guide
     assert "not a new PEFT LoRA adapter" in guide
+
+
+def test_local_readmes_use_path_placeholders() -> None:
+    training = (ROOT / "training" / "README.md").read_text(encoding="utf-8")
+    multi_machine = (
+        ROOT / "infrastructure" / "multi-machine" / "README.md"
+    ).read_text(encoding="utf-8")
+
+    assert "<DATA_DIR>" in training
+    assert r"C:\Users\Ahmad" not in training
+    assert "<REPO_ROOT>" in multi_machine
+    assert r"C:\FYP\IT-Infrastructure-Platform" not in multi_machine
+
+
+def test_ansible_inventories_resolve_the_private_key_from_environment() -> None:
+    inventory_dir = ROOT / "infrastructure" / "ansible" / "inventory"
+    lab_inventory = (inventory_dir / "lab.ini").read_text(encoding="utf-8")
+    key_variables = (
+        inventory_dir / "group_vars" / "linux_targets.yml"
+    ).read_text(encoding="utf-8")
+    inventory_generator = (
+        ROOT / "infrastructure" / "ansible" / "scripts"
+        / "Generate-MultiLabInventory.ps1"
+    ).read_text(encoding="utf-8")
+    multi_machine = (
+        ROOT / "infrastructure" / "multi-machine" / "README.md"
+    ).read_text(encoding="utf-8")
+
+    assert "ansible_ssh_private_key_file" not in lab_inventory
+    assert "INFRASURE_ANSIBLE_PRIVATE_KEY_PATH" in key_variables
+    assert "INFRASURE_ANSIBLE_PRIVATE_KEY_PATH" in multi_machine
+    assert "/home/kali/.ssh/fyp_ansible" not in inventory_generator
+    assert "ansible_ssh_private_key_file=" not in inventory_generator
 
 
 def test_single_ssh_failure_is_not_mapped_to_brute_force() -> None:

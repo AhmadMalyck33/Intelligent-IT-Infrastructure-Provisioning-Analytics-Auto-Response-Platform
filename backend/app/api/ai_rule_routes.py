@@ -1,7 +1,8 @@
 
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, current_app, request, jsonify
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.api.errors import api_error
 from app.extensions import db
 from app.models import AIRule, AttackRun
 from app.services.ai_detection_service import (
@@ -45,9 +46,11 @@ def get_ollama_model_status():
     try:
         return jsonify(OllamaService.get_status()), 200
     except OllamaError:
+        current_app.logger.exception("Could not check the local Ollama model")
         return jsonify({
             "status": "unavailable",
-            "error": "The configured local Ollama model could not be checked",
+            "error": "ai_service_unavailable",
+            "message": "The local AI service is unavailable.",
         }), 503
 
 
@@ -69,17 +72,35 @@ def analyze_log_event():
 
     try:
         analysis, created = AIAnalysisService.analyze_log_sample(sample_id)
-    except LookupError as error:
-        return jsonify({"error": str(error)}), 404
-    except InvalidAnalysisEvent as error:
-        return jsonify({"error": str(error)}), 422
+    except LookupError:
+        current_app.logger.exception("AI analysis resource was not found")
+        return api_error(
+            "resource_not_found",
+            "The requested resource was not found.",
+            404,
+        )
+    except InvalidAnalysisEvent:
+        current_app.logger.exception("AI analysis event was rejected")
+        return api_error(
+            "invalid_analysis_event",
+            "The event could not be analyzed.",
+            422,
+        )
     except OllamaError:
-        return jsonify({
-            "error": "Local Ollama inference could not be completed",
-        }), 503
+        current_app.logger.exception("Local Ollama inference failed")
+        return api_error(
+            "ai_service_unavailable",
+            "The local AI service is unavailable.",
+            503,
+        )
     except SQLAlchemyError:
         db.session.rollback()
-        return jsonify({"error": "Unable to store the AI analysis"}), 500
+        current_app.logger.exception("Could not store the AI analysis")
+        return api_error(
+            "database_error",
+            "The AI analysis could not be stored.",
+            500,
+        )
 
     return jsonify({
         "analysis": analysis,
@@ -92,17 +113,37 @@ def validate_generated_rule(rule_id):
     try:
         result = AIAnalysisService.validate_saved_rule(rule_id)
         return jsonify({"validation": result}), 200
-    except LookupError as error:
-        return jsonify({"error": str(error)}), 404
-    except InvalidAnalysisEvent as error:
-        return jsonify({"error": str(error)}), 422
+    except LookupError:
+        current_app.logger.exception("AI rule validation resource not found")
+        return api_error(
+            "resource_not_found",
+            "The requested resource was not found.",
+            404,
+        )
+    except InvalidAnalysisEvent:
+        current_app.logger.exception("AI rule validation evidence was rejected")
+        return api_error(
+            "invalid_analysis_event",
+            "The rule validation evidence is invalid.",
+            422,
+        )
     except SplunkRuleValidationError:
-        return jsonify({
-            "error": "Splunk could not validate the generated rule",
-        }), 502
+        current_app.logger.exception("Splunk rule validation failed")
+        return api_error(
+            "rule_validation_failed",
+            "The generated rule could not be validated.",
+            502,
+        )
     except SQLAlchemyError:
         db.session.rollback()
-        return jsonify({"error": "Unable to store rule validation evidence"}), 500
+        current_app.logger.exception(
+            "Could not store AI rule validation evidence"
+        )
+        return api_error(
+            "database_error",
+            "The rule validation result could not be stored.",
+            500,
+        )
 
 
 # Create a new AI detection rule

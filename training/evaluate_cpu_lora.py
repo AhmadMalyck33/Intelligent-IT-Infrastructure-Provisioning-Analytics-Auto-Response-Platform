@@ -7,6 +7,7 @@ from typing import Any
 
 
 MODEL_ID = "HuggingFaceTB/SmolLM2-135M-Instruct"
+MODEL_REVISION = "12fd25f77366fa6b3b4b768ec3050bf629380bac"
 
 if __package__:
     from .train_cpu_lora import (
@@ -93,10 +94,12 @@ def main() -> None:
     print(f"Loading cached {MODEL_ID} and adapter from local disk only.")
     base_tokenizer = AutoTokenizer.from_pretrained(
         MODEL_ID,
+        revision=MODEL_REVISION,
         local_files_only=True,
     )
     base_model = AutoModelForCausalLM.from_pretrained(
         MODEL_ID,
+        revision=MODEL_REVISION,
         torch_dtype=torch.float32,
         low_cpu_mem_usage=True,
         local_files_only=True,
@@ -118,7 +121,8 @@ def main() -> None:
         categories,
     )
 
-    adapter_tokenizer = AutoTokenizer.from_pretrained(
+    # This is a local adapter artifact, not a Hub download.
+    adapter_tokenizer = AutoTokenizer.from_pretrained(  # nosec B615
         adapter_dir,
         local_files_only=True,
     )
@@ -150,6 +154,7 @@ def main() -> None:
 
     report: dict[str, Any] = {
         "base_model": MODEL_ID,
+        "base_model_revision": MODEL_REVISION,
         "adapter_directory": str(adapter_dir),
         "device": "cpu",
         "offline": True,

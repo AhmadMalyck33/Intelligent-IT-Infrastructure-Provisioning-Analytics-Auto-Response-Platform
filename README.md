@@ -1,5 +1,7 @@
 # InfraSecure
 
+[![CI](https://github.com/AhmadMalyck33/Intelligent-IT-Infrastructure-Provisioning-Analytics-Auto-Response-Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/AhmadMalyck33/Intelligent-IT-Infrastructure-Provisioning-Analytics-Auto-Response-Platform/actions/workflows/ci.yml)
+
 **Intelligent IT Infrastructure Provisioning, Analytics & Auto-Response Platform**
 
 InfraSecure is a local-first, Linux-first FYP project for managing Ubuntu lab
@@ -83,8 +85,10 @@ VirtualBox/Vagrant, Kali-hosted Ansible, host-based Splunk, and Ollama.
   and detection-latency measurement remain incomplete.
 - Automatic response execution is disabled by default. A verified,
   alert-triggered response workflow has not been demonstrated.
-- Recovery has been manually demonstrated with approval; automatic
-  per-simulation snapshots and fallback reprovisioning are not implemented.
+- The controlled-simulation path implements and unit-tests per-run snapshots,
+  restore, and guest/state checks. This automatic per-run path has not been
+  verified live on the VM. A separate, explicitly approved manual restore was
+  guest-verified; fallback reprovisioning is not implemented.
 - The benign workload collector requires the additive `attack_runs.test_name`
   migration and an auditd-enabled target. It has not been run on the lab VM,
   so the requested 200-event collection remains outstanding.
@@ -162,10 +166,19 @@ Run these commands from the repository root in PowerShell.
    code .\backend\.env
    ```
 
-   Set the local PostgreSQL connection values and a private `SECRET_KEY`.
-   Keep real credentials in `backend\.env`; it is ignored by Git. Leave
-   optional integration credentials unset unless you have configured those
-   services.
+   Set the local PostgreSQL connection values, a private `SECRET_KEY`, and a
+   private `INFRASECURE_API_KEY`. Run this command twice, once for each key:
+
+   ```powershell
+   & .\backend\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+
+   Keep real credentials in `backend\.env`; it is ignored by Git. The
+   dashboard prompts for the API key on its first protected request in each
+   browser tab. Leave optional integration credentials unset unless you have
+   configured those services. Python collection scripts read the key from
+   `backend\.env`; set `INFRASECURE_API_KEY` in the launching PowerShell
+   process before running the PowerShell provisioner.
 
 3. For a **new, empty database only**, create the database named by `DB_NAME`
    in the environment file. For the example configuration:

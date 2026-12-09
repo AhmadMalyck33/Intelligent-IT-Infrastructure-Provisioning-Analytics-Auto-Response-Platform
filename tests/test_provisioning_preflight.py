@@ -36,6 +36,8 @@ def test_provisioning_preflight_script_has_required_hard_stops() -> None:
     assert "ReserveFreeMemoryGb" in text
     assert "ReserveFreeDiskGb" in text
     assert "$BackendUrl/health" in text
+    assert "INFRASECURE_API_KEY" in text
+    assert '"X-API-Key"' in text
     assert '("ssh", $machineName, "-c", "hostname")' in text
     assert "guest_verified" in text
     assert "vm_uuid" in text

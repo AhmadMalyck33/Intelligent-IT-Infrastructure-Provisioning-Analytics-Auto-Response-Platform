@@ -98,14 +98,13 @@ def build_session_command(workload_id, session_id, duration, interval, apt_updat
     if not isinstance(interval, int) or interval < 1:
         raise ValueError("Activity interval must be a positive integer.")
 
-    work_dir = (
-        f"/tmp/infrasecure-benign-{workload_id}-session-{session_id}"
+    work_dir_template = (
+        f"infrasecure-benign-{workload_id}-session-{session_id}."
+        "XXXXXXXXXX"
     )
     lines = [
         "set -euo pipefail",
-        f"work_dir={shlex.quote(work_dir)}",
-        'if [ -e "$work_dir" ]; then exit 73; fi',
-        'mkdir -m 0700 -- "$work_dir"',
+        f'work_dir=$(mktemp -d -- "$HOME/{work_dir_template}")',
         "cleanup() {",
         "  result=$?",
         "  trap - EXIT HUP INT TERM",
@@ -315,6 +314,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     validate_arguments(parser, args)
 
+    api_key = os.getenv("INFRASECURE_API_KEY")
+    if not api_key or not api_key.strip() or api_key != api_key.strip():
+        raise WorkloadError("INFRASECURE_API_KEY is not configured.")
+
     executable = (
         args.vagrant_executable
         or os.getenv("VAGRANT_EXECUTABLE")
@@ -327,7 +330,7 @@ def main(argv=None):
     if not (lab_dir / "Vagrantfile").is_file():
         raise WorkloadError("The selected lab directory has no Vagrantfile.")
 
-    app = create_app()
+    app = create_app({"INFRASECURE_API_KEY": api_key})
     with app.app_context():
         system = db.session.get(System, args.system_id)
         if (

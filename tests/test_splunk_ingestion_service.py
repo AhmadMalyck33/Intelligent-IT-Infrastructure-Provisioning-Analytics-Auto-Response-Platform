@@ -2,7 +2,6 @@
 import json
 
 import pytest
-from sqlalchemy import text
 from sqlalchemy.dialects import postgresql
 
 from app.extensions import db

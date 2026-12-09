@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dry-run or explicitly abandon the two audited stale run records."""
+"""Dry-run or explicitly abandon selected stale attack-run records."""
 
 import argparse
 import sys
@@ -15,40 +15,36 @@ from app.extensions import db
 from app.models import AttackRun, LogSample
 
 
-STALE_RUNS = {
-    2: {
-        "expected_status": "pending",
-        "expected_technique_id": "T1059",
-        "expected_system_id": 3,
-        "expected_logs": 1,
-        "expected_all_logs_test_only": True,
-        "reason": (
-            "Stale pending legacy test record with no start or completion "
-            "timestamp. Its only stored log sample is test-only; retain the "
-            "record but exclude it from grouped cross-validation."
-        ),
-    },
-    4: {
-        "expected_status": "running",
-        "expected_technique_id": "BASELINE",
-        "expected_system_id": 4,
-        "expected_logs": 0,
-        "expected_all_logs_test_only": False,
-        "reason": (
-            "Stale baseline record with no start or completion timestamp "
-            "and no stored log samples; retain the record but exclude it "
-            "from grouped cross-validation."
-        ),
-    },
-}
+STALE_STATUSES = frozenset({"pending", "running"})
+
+
+def parse_run_id(value):
+    try:
+        run_id = int(value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(
+            "run ID must be a positive integer"
+        ) from error
+    if run_id < 1:
+        raise argparse.ArgumentTypeError(
+            "run ID must be a positive integer"
+        )
+    return run_id
 
 
 def build_parser():
     parser = argparse.ArgumentParser(
         description=(
-            "Review or explicitly abandon run IDs 2 and 4. The default is "
-            "a dry run; no rows are deleted."
+            "Review selected stale run IDs. The default is a dry run; "
+            "no rows are deleted."
         )
+    )
+    parser.add_argument(
+        "--run-id",
+        action="append",
+        type=parse_run_id,
+        required=True,
+        help="Run ID to review; repeat to select multiple runs.",
     )
     parser.add_argument(
         "--apply",
@@ -58,64 +54,68 @@ def build_parser():
     return parser
 
 
-def validate_stale_run(run, expected, log_samples):
+def validate_stale_run(run, log_samples):
     if run is None:
-        raise ValueError("An audited stale run is missing; no rows were changed.")
+        raise ValueError("Selected run is missing; no rows were changed.")
+
+    logs_are_test_only = all(
+        isinstance(sample.parsed_data, dict)
+        and sample.parsed_data.get("test_only") is True
+        for sample in log_samples
+    )
     if (
-        run.execution_status != expected["expected_status"]
-        or run.technique_id != expected["expected_technique_id"]
-        or run.system_id != expected["expected_system_id"]
+        run.execution_status not in STALE_STATUSES
         or run.started_at is not None
         or run.completed_at is not None
-        or len(log_samples) != expected["expected_logs"]
-        or (
-            expected["expected_all_logs_test_only"]
-            and any(
-                not isinstance(sample.parsed_data, dict)
-                or sample.parsed_data.get("test_only") is not True
-                for sample in log_samples
-            )
-        )
-        or (
-            not expected["expected_all_logs_test_only"]
-            and any(
-                isinstance(sample.parsed_data, dict)
-                and sample.parsed_data.get("test_only") is True
-                for sample in log_samples
-            )
-        )
+        or not logs_are_test_only
     ):
         raise ValueError(
-            f"Run {run.id} no longer matches the audited stale-record "
-            "snapshot; no rows were changed."
+            f"Run {run.id} does not match stale-record rules; "
+            "no rows were changed."
         )
+
+    if log_samples:
+        return (
+            f"Stale {run.execution_status} run with no start or completion "
+            "timestamp and only test-only log samples; retain the record "
+            "but exclude it from grouped cross-validation."
+        )
+    return (
+        f"Stale {run.execution_status} run with no start or completion "
+        "timestamp and no stored log samples; retain the record but "
+        "exclude it from grouped cross-validation."
+    )
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if len(args.run_id) != len(set(args.run_id)):
+        parser.error("--run-id values must be unique")
+
     app = create_app()
     with app.app_context():
         planned = []
-        for run_id, expected in STALE_RUNS.items():
+        for run_id in args.run_id:
             run = db.session.get(AttackRun, run_id)
             log_samples = LogSample.query.filter_by(
                 attack_run_id=run_id
             ).all()
-            validate_stale_run(run, expected, log_samples)
-            planned.append((run, expected))
+            reason = validate_stale_run(run, log_samples)
+            planned.append((run, reason))
 
-        for run, expected in planned:
+        for run, reason in planned:
             print(
                 f"Run {run.id}: {run.execution_status} -> abandoned; "
-                f"reason: {expected['reason']}"
+                f"reason: {reason}"
             )
 
         if not args.apply:
             print("Dry run only. No database rows were changed.")
             return 0
 
-        for run, expected in planned:
-            reason_line = f"[Abandoned disposition] {expected['reason']}"
+        for run, reason in planned:
+            reason_line = f"[Abandoned disposition] {reason}"
             existing_description = (run.description or "").rstrip()
             if reason_line not in existing_description:
                 run.description = (
@@ -125,7 +125,10 @@ def main(argv=None):
             run.execution_status = "abandoned"
 
         db.session.commit()
-        print("Updated the two reviewed run statuses; no rows were deleted.")
+        print(
+            f"Updated {len(planned)} reviewed run statuses; "
+            "no rows were deleted."
+        )
     return 0
 
 

@@ -7,6 +7,24 @@ logging-only: they cannot mark a recovery as running/completed, set execution
 timestamps, or claim `restoration_executed=true`. Those values must come from a
 verified recovery executor.
 
+## Per-simulation snapshot/restore
+
+The controlled-simulation service implements automatic per-run snapshot and
+restore: `AttackSimulationService._run_scenario` calls
+`AttackRunSnapshotService.begin_for_attack` before scenario execution and
+`restore_after_attack` afterward. The service checks the recovery lock and
+registered VM identity/state, creates a run-specific snapshot, verifies the
+guest, then restores the snapshot and verifies the marker and original power
+state. It retains the snapshot if HEC does not acknowledge all events or if
+snapshot cleanup fails; failed restoration is recorded and the run fails.
+
+These behaviors have unit-test coverage with mocked Vagrant/VirtualBox
+commands, including setup and restoration failure cases. They have **not**
+been verified live as an automatic per-simulation workflow in this code
+revision. That is distinct from the explicitly approved manual `target02`
+restore documented below, which has live guest-verification evidence.
+Fallback reprovisioning is not implemented.
+
 The existing recovery record 1 is a test-only API fixture. Its status says
 `completed`, but its details say `test_only=true` and
 `restoration_executed=false`; it is not evidence that a VM was restored. The

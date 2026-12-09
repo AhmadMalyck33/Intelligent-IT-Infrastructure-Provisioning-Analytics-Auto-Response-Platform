@@ -5,6 +5,7 @@ from flask import Blueprint, current_app, request, jsonify
 from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
+from app.api.errors import api_error
 from app.models import AttackRun, RecoveryLog, System
 from app.services.attack_simulation_service import (
     AttackSimulationError,
@@ -56,6 +57,16 @@ def recovery_to_dict(recovery):
         "recovery_status": recovery.recovery_status,
         "snapshot_identifier": recovery.snapshot_identifier,
         "recovery_details": recovery.recovery_details,
+    }
+
+
+def recovery_summary_to_dict(recovery):
+    if recovery is None:
+        return None
+
+    return {
+        "id": recovery.id,
+        "recovery_status": recovery.recovery_status,
     }
 
 
@@ -206,10 +217,13 @@ def run_controlled_simulation():
 
     try:
         resolve_simulation_target(system)
-    except UnsupportedSimulationTarget as error:
-        return jsonify({
-            "error": str(error)
-        }), 403
+    except UnsupportedSimulationTarget:
+        current_app.logger.exception("Unsupported simulation target")
+        return api_error(
+            "unsupported_simulation_target",
+            "The selected target is not supported.",
+            403,
+        )
 
     active_recovery = RecoveryLog.query.filter_by(
         system_id=system.id,
@@ -222,7 +236,7 @@ def run_controlled_simulation():
                 "Wait for recovery to finish before starting another run."
             ),
             "recovery_id": active_recovery.id,
-            "recovery": recovery_to_dict(active_recovery),
+            "recovery": recovery_summary_to_dict(active_recovery),
         }), 409
 
     try:
@@ -239,11 +253,12 @@ def run_controlled_simulation():
             error.attack_run.id,
         )
         return jsonify({
-            "error": str(error),
+            "error": "simulation_failed",
+            "message": "The controlled simulation could not be completed.",
             "attack_run": attack_run_to_dict(error.attack_run),
             "failure_reason": error.attack_run.failure_reason,
             "recovery_id": error.recovery_id,
-            "recovery": recovery_to_dict(error.recovery),
+            "recovery": recovery_summary_to_dict(error.recovery),
         }), 502
 
     recovery = result["recovery"]

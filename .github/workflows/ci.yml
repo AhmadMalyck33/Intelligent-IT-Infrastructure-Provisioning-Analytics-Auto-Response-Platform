@@ -56,7 +56,7 @@ jobs:
       - name: Install pinned dependencies
         run: |
           mkdir -p reports
-          python -m pip install --upgrade "pip==25.3"
+          python -m pip install --upgrade "pip==26.3"
           python -m pip install \
             --report reports/pip-install-report.json \
             -r backend/requirements.txt \

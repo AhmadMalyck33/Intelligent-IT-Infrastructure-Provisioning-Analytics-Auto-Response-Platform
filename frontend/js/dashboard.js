@@ -908,30 +908,75 @@ window.Dashboard = (() => {
                     : null;
             if (!system || !machineName) return;
 
-            const expected = `DESTROY ${machineName}`;
-            const confirmation = window.prompt(
-                `This permanently deletes the VM and its virtual disk. ` +
-                `The inventory/history will remain. Type "${expected}" to continue:`
-            );
-            if (confirmation === null) return;
-            if (confirmation !== expected) {
-                setSystemMonitoringMessage(
-                    "VM destruction cancelled: confirmation did not match.",
-                    "error"
-                );
-                return;
-            }
-
             button.disabled = true;
-            setSystemMonitoringMessage(
-                `Destroying managed VM ${machineName}...`,
-                ""
-            );
+            setSystemMonitoringMessage(`Checking ${machineName} before destruction...`, "");
             try {
-                const result = await window.API.destroyManagedVM(
+                const plan = await window.API.destroyManagedVM(
                     system.id,
-                    confirmation
+                    { dry_run: true }
                 );
+
+                const checkSummary = (plan.checks || [])
+                    .map((check) => {
+                        const indicator = check.passed ? "PASS" :
+                            check.status === "skipped" ? "SKIPPED" : "BLOCKED";
+                        return `${indicator}: ${check.message}`;
+                    })
+                    .join("\n");
+                const nonEvidenceBlockers = (plan.checks || []).filter(
+                    (check) =>
+                        check.status === "failed" &&
+                        check.name !== "retained-evidence-snapshots"
+                );
+                if (nonEvidenceBlockers.length > 0) {
+                    setSystemMonitoringMessage(
+                        `Destruction blocked for ${machineName}:\n${checkSummary}`,
+                        "error"
+                    );
+                    return;
+                }
+
+                const retainedSnapshots =
+                    plan.retained_evidence_snapshots || [];
+                const forceDiscardEvidence = retainedSnapshots.length > 0;
+                const impact = [
+                    `VM: ${plan.would_destroy.virtualbox_name}`,
+                    `UUID: ${plan.would_destroy.vm_uuid || "unverified"}`,
+                    "The VM and its virtual disk will be removed.",
+                    "The system inventory and history will remain.",
+                    "",
+                    "Preflight checks:",
+                    checkSummary || "No preflight details were returned."
+                ];
+                if (forceDiscardEvidence) {
+                    impact.push(
+                        "",
+                        "WARNING: retained evidence snapshots will also be discarded:",
+                        ...retainedSnapshots.map((name) => `- ${name}`)
+                    );
+                }
+                if (!window.confirm(impact.join("\n"))) return;
+
+                const expected = forceDiscardEvidence
+                    ? `DESTROY ${machineName} AND DISCARD RETAINED EVIDENCE`
+                    : `DESTROY ${machineName}`;
+                const confirmation = window.prompt(
+                    `Type exactly "${expected}" to continue:`
+                );
+                if (confirmation === null) return;
+                if (confirmation !== expected) {
+                    setSystemMonitoringMessage(
+                        "VM destruction cancelled: confirmation did not match.",
+                        "error"
+                    );
+                    return;
+                }
+
+                setSystemMonitoringMessage(`Destroying managed VM ${machineName}...`, "");
+                const result = await window.API.destroyManagedVM(system.id, {
+                    confirmation,
+                    force_discard_evidence: forceDiscardEvidence
+                });
                 await refreshDashboard();
                 setSystemMonitoringMessage(
                     result.message || `Destroyed ${machineName}.`,
@@ -1301,76 +1346,67 @@ window.Dashboard = (() => {
                 + "restoring the VM to its original state...";
             message.className = "dashboard-message show";
 
-            const previousRunIds = new Set(
-                state.attacks.map((run) => Number(run.id))
-            );
-            let progressRefreshInFlight = false;
-            const refreshSimulationProgress = async () => {
-                if (progressRefreshInFlight) return;
-
-                progressRefreshInFlight = true;
-                try {
-                    await loadAllData();
-                    renderDashboard();
-
-                    const currentRun = state.attacks
-                        .filter((run) =>
-                            Number(run.system_id) === systemId
-                            && !previousRunIds.has(Number(run.id))
-                        )
-                        .sort((left, right) =>
-                            Number(right.id) - Number(left.id)
-                        )[0];
-
-                    if (!currentRun) return;
-
-                    const recovery = state.recoveries.find(
-                        (item) =>
-                            Number(item.attack_run_id)
-                            === Number(currentRun.id)
-                    );
-                    message.textContent = formatSimulationWorkflowSummary(
-                        currentRun,
-                        recovery
-                    );
-                } catch (error) {
-                    console.error(
-                        "Could not refresh simulation progress:",
-                        error
-                    );
-                    message.textContent =
-                        "The simulation is still running, but refreshing "
-                        + `dashboard logs failed: ${error.message}`;
-                    message.className = "dashboard-message show";
-                } finally {
-                    progressRefreshInFlight = false;
-                }
-            };
-            const progressRefreshTimer = window.setInterval(
-                () => {
-                    refreshSimulationProgress();
-                },
-                10000
-            );
-
             try {
-                const result = await window.API.runControlledSimulation(
+                const accepted = await window.API.runControlledSimulation(
                     systemId,
                     scenario
                 );
+                const attackRunId = accepted.attack_run
+                    && accepted.attack_run.id;
+                if (!Number.isInteger(attackRunId)) {
+                    throw new Error(
+                        "The simulation request did not return an attack run ID."
+                    );
+                }
+
+                const deadline = Date.now() + 30 * 60 * 1000;
+                let progress = {
+                    attack_run: accepted.attack_run,
+                    recovery: null
+                };
+                while (
+                    ["pending", "running"].includes(
+                        progress.attack_run.execution_status
+                    )
+                ) {
+                    message.textContent =
+                        `Simulation #${attackRunId} is `
+                        + `${progress.attack_run.execution_status}; snapshot, `
+                        + "scenario, evidence collection, and restoration "
+                        + "continue in the background.";
+                    if (Date.now() >= deadline) {
+                        message.textContent =
+                            `Simulation #${attackRunId} is still running in `
+                            + "the background. Refresh the dashboard to check "
+                            + "its latest status.";
+                        message.className = "dashboard-message show";
+                        return;
+                    }
+                    await new Promise((resolve) =>
+                        window.setTimeout(resolve, 3000)
+                    );
+                    progress = await window.API.getAttackRunStatus(
+                        attackRunId
+                    );
+                    if (!progress || !progress.attack_run) {
+                        throw new Error(
+                            "The simulation status response was invalid."
+                        );
+                    }
+                }
+
                 await refreshDashboard();
-                const attackRun = state.attacks.find(
-                    (item) =>
-                        Number(item.id) === Number(result.attack_run.id)
-                ) || result.attack_run;
-                const recovery = getRecoveryForRun(attackRun.id)
-                    || result.recovery
+                const attackRun = progress.attack_run;
+                const recovery = progress.recovery
+                    || getRecoveryForRun(attackRun.id)
                     || null;
                 message.textContent = formatSimulationWorkflowSummary(
                     attackRun,
                     recovery
                 );
-                message.className = "dashboard-message show";
+                message.className = attackRun.execution_status === "completed"
+                    ? "dashboard-message show"
+                    : "dashboard-message show error";
             } catch (error) {
                 const responseData = error.responseData || {};
                 const recovery = responseData.recovery || {};
@@ -1410,7 +1446,6 @@ window.Dashboard = (() => {
                     + refreshMessage;
                 message.className = "dashboard-message show";
             } finally {
-                window.clearInterval(progressRefreshTimer);
                 controlledSimulationInProgress = false;
                 renderControlledSimulationTargets();
             }

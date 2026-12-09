@@ -265,11 +265,55 @@ class AttackSimulationService:
     )
 
     @classmethod
+    def prepare_attack_run(cls, system, scenario):
+        resolve_simulation_target(system)
+        if scenario == cls.SSH_AUTH_SCENARIO:
+            technique_id = cls.SSH_AUTH_TECHNIQUE_ID
+            technique_name = cls.SSH_AUTH_TECHNIQUE_NAME
+            attack_name = "Single failed SSH authentication (no password)"
+            test_name = cls.SSH_AUTH_SCENARIO
+            description = cls.SSH_AUTH_DESCRIPTION
+        else:
+            definition = TECHNIQUE_SCENARIOS.get(scenario)
+            if definition is None:
+                raise ValueError("Unsupported technique scenario.")
+            technique_id = definition["technique_id"]
+            technique_name = definition["technique_name"]
+            attack_name = definition["attack_name"]
+            test_name = definition["test_name"]
+            description = definition["description"]
+
+        attack_run = AttackRun(
+            system_id=system.id,
+            technique_id=technique_id,
+            technique_name=technique_name,
+            attack_name=attack_name,
+            test_name=test_name,
+            execution_status="pending",
+            execution_id=uuid.uuid4().hex,
+            evidence_status="pending",
+            evidence_details={
+                "verification_status": "pending",
+                "missing_evidence_reasons": [],
+            },
+            description=description,
+        )
+        db.session.add(attack_run)
+        db.session.commit()
+        return attack_run
+
+    @classmethod
+    def run_prepared_attack_run(cls, system, scenario, attack_run):
+        if scenario == cls.SSH_AUTH_SCENARIO:
+            return cls.run_single_ssh_auth_failure(system, attack_run)
+        return cls.run_technique_scenario(system, scenario, attack_run)
+
+    @classmethod
     def run_safe_shell_telemetry(cls, system):
         return cls.run_technique_scenario(system, cls.SCENARIO)
 
     @classmethod
-    def run_technique_scenario(cls, system, scenario):
+    def run_technique_scenario(cls, system, scenario, attack_run=None):
         if scenario not in TECHNIQUE_SCENARIOS:
             raise ValueError("Unsupported technique scenario.")
 
@@ -291,10 +335,11 @@ class AttackSimulationService:
                     execution_id,
                 )
             ),
+            attack_run=attack_run,
         )
 
     @classmethod
-    def run_single_ssh_auth_failure(cls, system):
+    def run_single_ssh_auth_failure(cls, system, attack_run=None):
         return cls._run_scenario(
             system=system,
             scenario=cls.SSH_AUTH_SCENARIO,
@@ -313,6 +358,7 @@ class AttackSimulationService:
                     )
                 )
             ),
+            attack_run=attack_run,
         )
 
     @classmethod
@@ -328,27 +374,37 @@ class AttackSimulationService:
         event_type,
         log_level,
         execute_and_collect,
+        attack_run=None,
     ):
         target = resolve_simulation_target(system)
 
         started_at = datetime.now(timezone.utc)
-        attack_run = AttackRun(
-            system_id=system.id,
-            technique_id=technique_id,
-            technique_name=technique_name,
-            attack_name=attack_name,
-            test_name=test_name,
-            execution_status="running",
-            execution_id=uuid.uuid4().hex,
-            evidence_status="pending",
-            evidence_details={
-                "verification_status": "pending",
-                "missing_evidence_reasons": [],
-            },
-            started_at=started_at,
-            description=description,
-        )
-        db.session.add(attack_run)
+        if attack_run is None:
+            attack_run = AttackRun(
+                system_id=system.id,
+                technique_id=technique_id,
+                technique_name=technique_name,
+                attack_name=attack_name,
+                test_name=test_name,
+                execution_status="running",
+                execution_id=uuid.uuid4().hex,
+                evidence_status="pending",
+                evidence_details={
+                    "verification_status": "pending",
+                    "missing_evidence_reasons": [],
+                },
+                started_at=started_at,
+                description=description,
+            )
+            db.session.add(attack_run)
+        else:
+            attack_run.execution_status = "running"
+            attack_run.execution_id = (
+                attack_run.execution_id or uuid.uuid4().hex
+            )
+            attack_run.evidence_status = "pending"
+            attack_run.started_at = started_at
+            attack_run.completed_at = None
         db.session.commit()
 
         snapshot_context = None
@@ -412,7 +468,6 @@ class AttackSimulationService:
                 attack_run.source_ip = cls._source_ip_from_event(
                     ssh_events[0]
                 )
-            attack_run.execution_status = "completed"
             attack_run.evidence_status = evidence_details[
                 "verification_status"
             ]
@@ -434,7 +489,6 @@ class AttackSimulationService:
         except ATTACK_RUN_FAILURES as error:
             db.session.rollback()
             attack_run = db.session.get(AttackRun, attack_run.id)
-            attack_run.execution_status = "failed"
             attack_run.evidence_status = "execution_unverified"
             evidence_details["verification_status"] = "execution_unverified"
             evidence_details["execution"] = {
@@ -520,6 +574,10 @@ class AttackSimulationService:
                 ) from error
 
         if simulation_error is not None:
+            attack_run.execution_status = "failed"
+            if attack_run.completed_at is None:
+                attack_run.completed_at = datetime.now(timezone.utc)
+            db.session.commit()
             recovery_id = (
                 recovery.id
                 if recovery is not None
@@ -538,6 +596,11 @@ class AttackSimulationService:
                     else None
                 ),
             ) from simulation_error
+
+        attack_run.execution_status = "completed"
+        if attack_run.completed_at is None:
+            attack_run.completed_at = datetime.now(timezone.utc)
+        db.session.commit()
 
         return {
             "attack_run": attack_run,

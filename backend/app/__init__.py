@@ -298,6 +298,20 @@ def create_app(test_config=None):
     # Initialize database migration support
     migrate.init_app(app, db)
 
+    if app.config.get("RECOVERY_RECONCILER_ON_STARTUP") is True:
+        from app.services.recovery_reconciler import (
+            reconcile_stale_recoveries,
+        )
+
+        with app.app_context():
+            result = reconcile_stale_recoveries(
+                app.config["RECOVERY_STALE_MAX_AGE_MINUTES"]
+            )
+        app.logger.info(
+            "Startup recovery reconciliation interrupted %s stale records",
+            result["reconciled_count"],
+        )
+
     # Register API blueprints
     app.register_blueprint(system_bp)
     app.register_blueprint(attack_run_bp)

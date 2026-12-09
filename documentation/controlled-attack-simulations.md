@@ -243,9 +243,9 @@ the benign workload as live-verified or the sample goal as achieved.
 7. Verify the returned run ID, `completed` status, timestamps, test name,
    collected log count, Splunk HEC delivery status, and snapshot restoration
    status. If HEC is unavailable, the snapshot is intentionally retained.
-8. The dashboard refreshes its data while the request waits for VM restoration,
-   so collected events can appear in **Security Logs** before the full run
-   request returns. Find the log associated with that attack run.
+8. The dashboard receives an accepted attack-run ID, polls its status while
+   the single background worker runs, and refreshes the collected evidence
+   after completion.
 
 The endpoint is `POST /api/attack-runs/simulate` with this JSON body:
 
@@ -259,13 +259,20 @@ The endpoint is `POST /api/attack-runs/simulate` with this JSON body:
 Use the system ID returned by `GET /api/systems/`; the example ID is not
 guaranteed to match another database.
 
+By default, the simulation request returns `202 Accepted` with the pending
+attack-run record. Poll `GET /api/attack-runs/<id>/status` using the returned
+ID until `execution_status` is `completed` or `failed`. Both routes require the
+API key and loopback client. Legacy callers that need the former blocking
+response can use `POST /api/attack-runs/simulate?wait=true`.
+
 To run the one-attempt SSH authentication scenario instead, set
 `scenario` to `single_ssh_auth_failure`. It runs from the target itself to
 `127.0.0.1`, submits no password, and is not a brute-force simulation.
 
 ## Evidence and status meanings
 
-- `running` is persisted before Vagrant execution begins.
+- `pending` is persisted when the request is accepted; `running` is persisted
+  when the background worker begins the guarded VM workflow.
 - `completed` is set only when the target journal contains matching evidence
   and the corresponding `LogSample` is committed to PostgreSQL. For the SSH
   scenario, it means the expected authentication failure was observed; it does

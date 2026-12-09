@@ -36,6 +36,7 @@ SAFE_FAILURE_REASONS = frozenset({
     "database_error",
     "ssh_error",
     "scenario_error",
+    "worker_error",
 })
 RECOVERY_STATUSES = frozenset({
     "pending",
@@ -43,6 +44,14 @@ RECOVERY_STATUSES = frozenset({
     "completed",
     "failed",
     "cancelled",
+    "interrupted",
+})
+ATTACK_RUN_STATUSES = frozenset({
+    "pending",
+    "running",
+    "completed",
+    "failed",
+    "abandoned",
 })
 SCENARIO_TEST_NAMES = {
     "safe_shell_telemetry": "test_safe_shell_telemetry",
@@ -160,6 +169,7 @@ class LoopbackApiClient:
                 or path == f"/api/recovery/system/{self.system_id}"
                 or re.fullmatch(r"/api/recovery/\d+", path)
                 or re.fullmatch(r"/api/attack-runs/\d+", path)
+                or re.fullmatch(r"/api/attack-runs/\d+/status", path)
                 or re.fullmatch(
                     r"/api/log-samples/attack-run/\d+",
                     path,
@@ -333,11 +343,42 @@ def wait_for_recovery_finished(
         status = response.get("recovery_status")
         if status not in RECOVERY_STATUSES:
             raise CollectionError("invalid_recovery_response")
-        if status in {"completed", "failed", "cancelled"}:
+        if status in {"completed", "failed", "cancelled", "interrupted"}:
             return response
         remaining = deadline - clock()
         if remaining <= 0:
             raise CollectionError("recovery_completion_timeout")
+        sleep(min(poll_interval_seconds, remaining))
+
+
+def wait_for_attack_run(
+    client,
+    attack_run_id,
+    timeout_seconds,
+    poll_interval_seconds,
+    clock=time.monotonic,
+    sleep=time.sleep,
+):
+    deadline = clock() + timeout_seconds
+    while True:
+        response = _request_ok(
+            client,
+            "GET",
+            f"/api/attack-runs/{attack_run_id}/status",
+        )
+        run = response.get("attack_run")
+        status = (
+            run.get("execution_status")
+            if isinstance(run, dict)
+            else response.get("status")
+        )
+        if status not in ATTACK_RUN_STATUSES:
+            raise CollectionError("invalid_attack_run_status_response")
+        if status in {"completed", "failed", "abandoned"}:
+            return response
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise CollectionError("attack_run_completion_timeout")
         sleep(min(poll_interval_seconds, remaining))
 
 
@@ -648,7 +689,97 @@ def run_one(
                 continue
             return False
 
-        if status != 201:
+        if status == 202:
+            run = response.get("attack_run")
+            if (
+                not isinstance(run, dict)
+                or isinstance(run.get("id"), bool)
+                or not isinstance(run.get("id"), int)
+            ):
+                _write_outcome(
+                    logger,
+                    client.system_id,
+                    scenario,
+                    run_number,
+                    attempt,
+                    retry_happened,
+                    status,
+                    "failed",
+                    failure_reason="missing_attack_run",
+                )
+                return False
+            try:
+                response = wait_for_attack_run(
+                    client,
+                    run["id"],
+                    recovery_timeout_seconds,
+                    poll_interval_seconds,
+                )
+            except CollectionError as error:
+                _write_outcome(
+                    logger,
+                    client.system_id,
+                    scenario,
+                    run_number,
+                    attempt,
+                    retry_happened,
+                    status,
+                    "failed",
+                    _embedded_summary(response),
+                    failure_reason=error.reason,
+                )
+                return False
+            stored_run = response.get("attack_run")
+            if (
+                not isinstance(stored_run, dict)
+                or stored_run.get("execution_status") != "completed"
+            ):
+                try:
+                    summary = _failure_summary(
+                        client,
+                        response,
+                        recovery_timeout_seconds,
+                        poll_interval_seconds,
+                    )
+                except CollectionError as error:
+                    summary = {
+                        **_embedded_summary(response),
+                        "failure_reason": error.reason,
+                    }
+                if summary.get("failure_reason") == "recovery_lock":
+                    should_retry = attempt == 1
+                    _write_outcome(
+                        logger,
+                        client.system_id,
+                        scenario,
+                        run_number,
+                        attempt,
+                        retry_happened,
+                        status,
+                        (
+                            "retrying_after_recovery_lock"
+                            if should_retry
+                            else "failed_recovery_lock"
+                        ),
+                        summary,
+                        failure_reason="recovery_lock",
+                    )
+                    if should_retry:
+                        continue
+                    return False
+                _write_outcome(
+                    logger,
+                    client.system_id,
+                    scenario,
+                    run_number,
+                    attempt,
+                    retry_happened,
+                    status,
+                    "failed",
+                    summary,
+                )
+                return False
+        elif status != 201:
             try:
                 summary = _failure_summary(
                     client,

@@ -8,10 +8,22 @@ target remains `192.168.56.30`; new targets are named `target02` onward and
 use `192.168.56.31` onward. This network arrangement is not air-gapped.
 
 Splunk runs on the host and the configured HEC endpoint uses
-`192.168.56.1`. Kali is the Ansible controller. The inventory reads the
-private-key path from the `INFRASURE_ANSIBLE_PRIVATE_KEY_PATH` environment
-variable on that controller. End-to-end Ansible provisioning from Kali is
-not verified.
+`192.168.56.1`. New targets are configured by Ansible running in WSL on the
+Windows VirtualBox host. The provisioning script uses the target's
+Vagrant-managed SSH key and a temporary, single-target inventory.
+
+Both Vagrantfiles disable synced folders: guests do not receive a mount of the
+project tree or any directory containing the backend `.env`. The multi-machine
+Vagrant configuration transfers only the selected Ansible public key, then
+installs it into the guest and removes the temporary copy. Ansible role files
+are read from the controller and transferred individually by the role's
+`copy`/`template` tasks; no guest-side step reads the repository path.
+Existing guests must be reloaded with the updated Vagrant configuration before
+they are treated as protected; changing the Vagrantfile alone does not detach a
+folder already mounted in a running VM. Both Vagrantfiles and the PowerShell
+provisioner read the pinned box name, version and SHA-256 checksum from
+`infrastructure/box.json`. Update `provisioner.sha256` whenever the host-side
+PowerShell provisioner is intentionally changed.
 
 ## Capacity-aware provisioning
 
@@ -35,12 +47,12 @@ Set-Location '<REPO_ROOT>'
   -RequestedTargetCount 1
 ```
 
-Ask for up to 100 additional targets, and see the safe subset without
+Ask for up to 69 additional targets, and see the safe subset without
 starting VMs:
 
 ```powershell
 .\infrastructure\multi-machine\Invoke-InfraSecureProvision.ps1 `
-  -RequestedTargetCount 100
+  -RequestedTargetCount 69
 ```
 
 Create the capacity-safe subset after reviewing the printed plan:
@@ -55,18 +67,44 @@ configuration, target addresses, and resource capacity before starting any
 VM. It starts only selected unused `InfraSecure-targetNN` machines. If the
 backend is running, each preflight, create, verification, and dashboard
 registration step is written to provisioning logs. Verified VMs are marked as
-managed after successful dashboard registration.
-If registration fails after VM creation, the VM is left running and the
-failure response is logged; register or reconcile it before using Dashboard
-VM deletion.
+managed after successful dashboard registration. The backend URL is restricted
+to `http://127.0.0.1:<port>` or `http://localhost:<port>`. A machine-wide mutex
+prevents concurrent provisioner runs. If `vagrant up` fails, the script only
+destroys that selected slot when VirtualBox reports a UUID absent from the
+pre-start inventory; otherwise it leaves existing data untouched.
 
-## Test account and access
+To register an existing VM without creating or starting one, use:
 
-Every new guest is provisioned with a separate `test` account in the `sudo`
-group. During provisioning, PowerShell asks for and confirms a password with
-hidden input. The password is sent to the guest over Vagrant SSH, but is never
-printed, logged, or saved in the repository or database. A short password such
-as `test` is easy to guess; use a unique passphrase if possible.
+```powershell
+.\infrastructure\multi-machine\Invoke-InfraSecureProvision.ps1 `
+  -RequestedTargetCount 1 -RegisterExisting
+```
+
+Only already-running VMs that pass VirtualBox, Vagrant, guest identity, network
+and test-account checks are registered. Dashboard registration retries up to
+three times with backoff; the attempt number is included in each log record.
+
+## SSH access and the test account
+
+The Ansible role installs `/etc/ssh/sshd_config.d/60-infrasecure-auth.conf`
+with `PasswordAuthentication no`, `KbdInteractiveAuthentication no`,
+`PermitRootLogin no`, and `PubkeyAuthentication yes`. It validates the
+candidate drop-in, then runs `sshd -t` against the effective configuration
+before reloading SSH. Vagrant and Ansible continue to use key authentication
+for `vagrant`.
+
+Every new guest has a separate `test` account, but it is not in the broad
+`sudo` group. Its validated sudoers drop-in permits only
+`/usr/bin/systemctl is-active ssh` as root. The provisioner verifies that this
+command works and unrelated sudo commands are denied.
+
+PowerShell asks for and confirms the `test` account password with hidden
+input. The password is sent over Vagrant SSH, but is never printed, logged, or
+saved in the repository or database. Passwords shorter than 12 characters
+are rejected; use a unique passphrase. The password is for the local VM
+console and `su` only; no account needs SSH password login for the
+SSH-invalid-user scenario. That scenario requests the `none` SSH
+authentication method for a generated username that does not exist.
 
 Create a VM from **Windows PowerShell** at the project root:
 
@@ -100,11 +138,11 @@ whoami
 
 `su` asks for the password you entered during provisioning, and `whoami`
 should print `test`. Use username `test` and that password at the VirtualBox
-text login too. Type `exit` to return to the `vagrant` shell; type it again to
-return to Windows PowerShell.
+text login too. SSH password authentication remains disabled. Type `exit` to
+return to the `vagrant` shell; type it again to return to Windows PowerShell.
 
-If the VirtualBox login rejects the password, return to a Vagrant SSH session
-and reset it from the `vagrant` account:
+If the VirtualBox console login rejects the password, return to a Vagrant SSH
+session and reset it from the `vagrant` account:
 
 ```bash
 sudo passwd test
@@ -121,9 +159,10 @@ login again.
 On the Infrastructure page, **Create one VM** opens the existing provisioner
 in a separate PowerShell window on the Windows host. It runs the same capacity
 preflight as the command-line workflow, then prompts for the test-account
-password in that window. After boot, guest-network, and account verification,
-the provisioner registers the VM and writes its steps to Provisioning Activity.
-Refresh the dashboard to see the managed VM. The Flask backend must be running
+password in that window. After boot, Ansible configuration, guest/security
+verification, and verified baseline snapshot creation, the provisioner
+registers the VM and writes its steps to Provisioning Activity. Refresh the
+dashboard to see the managed VM. The Flask backend must be running
 in the interactive Windows user session that owns VirtualBox; this dashboard
 action is unavailable when the backend runs in Linux/WSL or as a Windows
 service.
@@ -141,8 +180,7 @@ and PowerShell provisioning workflows simultaneously.
 In PowerShell, set the number of **additional** VMs. For five Ubuntu targets
 total, including the existing target, use `4`:
 
-Kali, the Ansible controller, is separate from this count. If you mean five
-VMs total including Kali, use `3` additional Ubuntu targets instead.
+Kali, if used as a separate lab VM, is not included in this count.
 
 ```powershell
 $env:INFRASURE_ADDITIONAL_TARGETS = "4"
@@ -163,7 +201,28 @@ Avoid bare `vagrant up` after defining multiple targets; it starts every
 defined target. The machine count must be between 1 and 69. The variable is
 specific to this PowerShell session.
 
-## Ansible inventory
+## Ansible configuration and inventory
+
+Install the prerequisites in the default WSL distribution:
+
+```bash
+sudo apt update
+sudo apt install -y ansible openssh-client python3
+```
+
+During `-Provision`, the Windows-host script runs
+`infrastructure/ansible/playbooks/prepare_ubuntu.yml` against only the new
+target. It copies the Vagrant-managed private key into a mode-0600 temporary
+WSL directory, pins the guest's SSH host key obtained over Vagrant SSH, uses a
+temporary inventory and known-hosts file, then removes the temporary
+directory. Ansible must complete and the guest's identity, SSH policy, and
+restricted sudo must verify before the baseline snapshot is created.
+
+The provisioner refuses to overwrite an existing
+`InfraSecure-Recovery-Baseline` snapshot. It halts the verified VM, takes and
+verifies the snapshot, records its UUID in the system's
+`configuration_state`, then starts and verifies the VM again. If Ansible or
+guest verification fails, no baseline is created.
 
 Generate a separate inventory without changing the existing `lab.ini`:
 
@@ -174,11 +233,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\infrastructure\ansible
 
 The per-process execution-policy option does not change the system's policy.
 The generated `infrastructure\ansible\inventory\multi_lab.ini` includes the
-existing target and the requested additional target addresses. Use it with the
-existing `prepare_ubuntu.yml` playbook from the Ansible controller.
+existing target and the requested additional target addresses for manual
+Ansible use.
 
-New Vagrant guests use Vagrant-managed SSH keys by default. To allow the
-Ansible controller's key to authenticate, set
+For a separate Kali/manual controller, to allow its key to authenticate, set
 `INFRASURE_ANSIBLE_PRIVATE_KEY_PATH` on Kali to the private-key path used by
 the inventory, for example:
 
@@ -189,11 +247,7 @@ export INFRASURE_ANSIBLE_PRIVATE_KEY_PATH="<PATH_TO_PRIVATE_KEY>"
 Also make its **public** key available on the Windows host, then set
 `INFRASURE_ANSIBLE_PUBLIC_KEY_PATH` to that `.pub` file before the first
 `vagrant up`. The Vagrant configuration adds that public key to the new guests;
-the private key remains on the Ansible controller. If the public-key path is
-omitted, Vagrant access still works, but Ansible access from Kali is not
-configured for the new guests.
+the private key remains on the Ansible controller. The automatic WSL
+provisioning path uses the Vagrant-managed key instead.
 
-The inventory's target addresses and Vagrant environment are unchanged; its
-SSH key path is configured through the controller environment variable above.
-The script creates Vagrant guests but does not yet configure them through
-Ansible. Windows guests and Sysmon telemetry are not implemented.
+Windows guests and Sysmon telemetry are not implemented.

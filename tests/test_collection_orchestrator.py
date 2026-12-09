@@ -145,6 +145,12 @@ def test_http_client_allows_only_selected_system_lab_simulation(monkeypatch):
         "system_id": 14,
         "scenario": "safe_shell_telemetry",
     }
+    status, data = client.request(
+        "GET",
+        "/api/attack-runs/91/status",
+    )
+    assert status == 201
+    assert data == {"ok": True}
 
     with pytest.raises(
         COLLECTOR.CollectionError,
@@ -257,6 +263,133 @@ def test_recovery_polling_fails_closed_on_unknown_status():
             timeout_seconds=1,
             poll_interval_seconds=0.1,
         )
+
+
+def test_run_one_polls_async_attack_run_before_verifying_results():
+    completed = success_run_response()
+    queued = {
+        "message": "accepted",
+        "attack_run": {
+            "id": 91,
+            "execution_status": "pending",
+        },
+    }
+    running = {
+        "status": "running",
+        "attack_run": {
+            **completed["attack_run"],
+            "execution_status": "running",
+            "completed_at": None,
+        },
+        "recovery": {"id": 33, "recovery_status": "running"},
+    }
+    finished = {
+        "status": "completed",
+        **completed,
+    }
+    api = FakeApi({
+        ("GET", "/api/recovery/system/4"): [
+            (200, {"recoveries": []}),
+        ],
+        ("POST", "/api/attack-runs/simulate"): [
+            (202, queued),
+        ],
+        ("GET", "/api/attack-runs/91/status"): [
+            (200, running),
+            (200, finished),
+        ],
+        ("GET", "/api/attack-runs/91"): [
+            (200, {"attack_run": completed["attack_run"]}),
+        ],
+        ("GET", "/api/log-samples/attack-run/91"): [
+            (200, {"total": 1}),
+        ],
+        ("GET", "/api/recovery/33"): [
+            (200, {"recovery_status": "completed"}),
+        ],
+    })
+    logger = MemoryOutcomeLog()
+
+    success = COLLECTOR.run_one(
+        api,
+        logger,
+        "safe_shell_telemetry",
+        run_number=1,
+        recovery_timeout_seconds=5,
+        poll_interval_seconds=0.001,
+    )
+
+    assert success is True
+    status_polls = [
+        call
+        for call in api.calls
+        if call[:2] == ("GET", "/api/attack-runs/91/status")
+    ]
+    assert len(status_polls) == 2
+    assert logger.rows[0]["api_status"] == 202
+    assert logger.rows[0]["outcome"] == "completed"
+    assert logger.rows[0]["attack_run_id"] == 91
+
+
+def test_async_recovery_lock_is_retried_once():
+    completed = success_run_response()
+    completed["attack_run"]["id"] = 92
+    retry_run = {
+        "id": 91,
+        "system_id": 4,
+        "execution_status": "failed",
+        "failure_reason": "recovery_lock",
+        "started_at": "2026-12-08T10:00:00+00:00",
+        "completed_at": "2026-12-08T10:00:01+00:00",
+    }
+    api = FakeApi({
+        ("GET", "/api/recovery/system/4"): [
+            (200, {"recoveries": []}),
+            (200, {"recoveries": []}),
+        ],
+        ("POST", "/api/attack-runs/simulate"): [
+            (202, {"attack_run": {"id": 91, "execution_status": "pending"}}),
+            (201, completed),
+        ],
+        ("GET", "/api/attack-runs/91/status"): [
+            (200, {
+                "status": "failed",
+                "attack_run": retry_run,
+                "recovery": None,
+            }),
+        ],
+        ("GET", "/api/attack-runs/91"): [
+            (200, {"attack_run": retry_run}),
+        ],
+        ("GET", "/api/log-samples/attack-run/91"): [
+            (200, {"total": 0}),
+        ],
+        ("GET", "/api/attack-runs/92"): [
+            (200, {"attack_run": completed["attack_run"]}),
+        ],
+        ("GET", "/api/log-samples/attack-run/92"): [
+            (200, {"total": 1}),
+        ],
+        ("GET", "/api/recovery/33"): [
+            (200, {"recovery_status": "completed"}),
+        ],
+    })
+    logger = MemoryOutcomeLog()
+
+    success = COLLECTOR.run_one(
+        api,
+        logger,
+        "safe_shell_telemetry",
+        run_number=1,
+        recovery_timeout_seconds=5,
+        poll_interval_seconds=0.001,
+    )
+
+    assert success is True
+    assert [row["outcome"] for row in logger.rows] == [
+        "retrying_after_recovery_lock",
+        "completed",
+    ]
 
 
 def test_non_lab_system_is_rejected_before_simulation():

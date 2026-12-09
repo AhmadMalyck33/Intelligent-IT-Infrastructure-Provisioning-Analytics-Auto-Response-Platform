@@ -7,8 +7,9 @@
 - The lab uses host-only addresses for target traffic and retains Vagrant's
   NAT interface for VM management. Splunk HEC is configured on the host at
   `192.168.56.1`.
-- The Ansible inventory points to the Kali controller's SSH key path.
-  End-to-end provisioning from Kali has not been verified.
+- For new VMs, the Windows-host provisioner runs the Ansible baseline role
+  through WSL using a temporary target inventory and the Vagrant-managed SSH
+  key. A separately managed Kali inventory remains available for manual use.
 - Linux journald forwarding is verified. Auditd telemetry is planned and
   unverified.
 - `ProvisioningLog` stores an execution UUID, optional registered-system ID,
@@ -25,20 +26,43 @@
   using configurable per-VM resource budgets and reserves, then provisions
   only the safe subset of the requested count.
 - Provisioning is opt-in with `-Provision`; it creates only unused
-  `InfraSecure-targetNN` machines, verifies VirtualBox and guest SSH details,
-  registers the guests in the dashboard, and records each step under one
-  execution UUID. Registration errors include the API response in the failure
-  log; an already-created VM is left running for manual reconciliation.
-- The dashboard can destroy only VMs registered by this script and requires
-  exact per-machine confirmation. VM inventory and historical records remain
-  after destruction.
+  `InfraSecure-targetNN` machines, applies the Ansible role through WSL,
+  verifies VM identity, SSH hardening, and restricted test-account sudo,
+  creates a powered-off `InfraSecure-Recovery-Baseline`, verifies its UUID,
+  restarts the VM, and records the baseline UUID in `configuration_state`
+  when registering the guest. The Ansible SSH connection pins the guest host
+  key obtained through Vagrant SSH and uses a temporary private-key copy in
+  WSL. Each step is recorded under one execution UUID.
+- The Linux role disables password and keyboard-interactive SSH authentication
+  and root login while preserving public-key authentication for `vagrant`.
+  The `test` account is removed from the broad `sudo` group and receives only
+  the documented SSH-service status command through a validated sudoers
+  drop-in. The SSH-invalid-user scenario uses the `none` method and does not
+  require any account to retain SSH password login.
+- Registration retries include the real attempt number. If `vagrant up`
+  fails, cleanup is attempted only when VirtualBox reports a UUID absent from
+  the pre-start inventory; existing VM data is otherwise left untouched.
+- The dashboard can destroy only VMs registered by this script. Before
+  destruction, the API verifies the VirtualBox VM UUID against the registered
+  `configuration_state["vm_uuid"]`, blocks while recovery or attack execution
+  is running, and inventories retained `InfraSecure-Attack-Run-*` snapshots.
+  The dry run reports the VM, UUID, evidence snapshots, and each preflight
+  result without destroying anything; every check is written to
+  `ProvisioningLog`. Retained evidence blocks destruction unless the request
+  includes `force_discard_evidence=true` and the exact confirmation
+  `DESTROY <machine> AND DISCARD RETAINED EVIDENCE`. Active recovery and attack
+  runs cannot be overridden. Normal destruction requires `DESTROY <machine>`.
+  VM inventory and historical records remain after destruction.
 
-## Not yet implemented or verified
+## Not yet verified
 
-- Bounded retry, resume, Ansible guest configuration, and full post-Ansible
-  health verification are not implemented in this script.
-- The host-to-Kali orchestration path is not configured. The inventory and
-  public-key setup do not by themselves prove that Ansible provisioning works.
+- WSL-based Ansible, guest SSH/sudo verification, and automatic baseline
+  snapshot creation have not been exercised against a live VM. Ansible or
+  verification failures prevent baseline creation; automatic rollback of
+  all guest configuration changes is not implemented.
+- The separate Kali/manual Ansible path is not orchestrated by the Windows
+  provisioner. Its inventory and public-key setup do not by themselves prove
+  that Ansible provisioning works from Kali.
 - A previous `target03` was verified running in VirtualBox with guest SSH,
   hostname `infrasecure-target03`, and lab IP `192.168.56.32`. It was
   subsequently deleted through the dashboard at the user's request; deletion

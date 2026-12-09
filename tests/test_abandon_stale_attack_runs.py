@@ -4,6 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.extensions import db
+from app.models import AttackRun, System
+
 
 SCRIPT_PATH = (
     Path(__file__).resolve().parents[1]
@@ -81,8 +84,53 @@ def test_abandonment_command_requires_repeatable_run_ids_and_defaults_dry():
 
     assert args.apply is False
     assert args.run_id == [2, 40]
+    assert args.max_age_minutes == 60
 
 
 def test_run_id_parser_rejects_nonpositive_ids():
     with pytest.raises(SystemExit):
         ABANDON.build_parser().parse_args(["--run-id", "0"])
+
+
+def test_max_age_parser_rejects_nonpositive_values():
+    with pytest.raises(SystemExit):
+        ABANDON.build_parser().parse_args([
+            "--run-id",
+            "2",
+            "--max-age-minutes",
+            "0",
+        ])
+
+
+def test_apply_reconciles_only_selected_run_recoveries(app, monkeypatch):
+    with app.app_context():
+        system = System(name="Abandonment CLI Target")
+        db.session.add(system)
+        db.session.commit()
+        run = AttackRun(
+            system_id=system.id,
+            technique_id="T1059",
+            technique_name="Command and Scripting Interpreter",
+            attack_name="Stale CLI test",
+            execution_status="running",
+        )
+        db.session.add(run)
+        db.session.commit()
+        run_id = run.id
+
+    calls = []
+    monkeypatch.setattr(ABANDON, "create_app", lambda: app)
+    monkeypatch.setattr(
+        ABANDON,
+        "reconcile_stale_recoveries",
+        lambda age, attack_run_ids: (
+            calls.append((age, attack_run_ids))
+            or {"reconciled_count": 0, "recoveries": []}
+        ),
+    )
+
+    assert ABANDON.main(["--run-id", str(run_id), "--apply"]) == 0
+    assert calls == [(60, [run_id])]
+
+    with app.app_context():
+        assert db.session.get(AttackRun, run_id).execution_status == "abandoned"

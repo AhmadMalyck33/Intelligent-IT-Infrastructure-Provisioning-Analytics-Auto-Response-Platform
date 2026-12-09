@@ -1,6 +1,14 @@
+require "json"
+
 Vagrant.configure("2") do |config|
-  config.vm.box = "bento/ubuntu-24.04"
-  config.vm.box_version = "202510.26.0"
+  box_config = JSON.parse(
+    File.read(File.expand_path("../box.json", __dir__))
+  )
+  config.vm.box = box_config.fetch("name")
+  config.vm.box_version = box_config.fetch("version")
+  config.vm.box_architecture = box_config.fetch("architecture")
+  config.vm.box_download_checksum = box_config.fetch("checksum")
+  config.vm.box_download_checksum_type = box_config.fetch("checksum_type")
 
   begin
     additional_targets = Integer(ENV.fetch("INFRASURE_ADDITIONAL_TARGETS", "1"), 10)
@@ -34,15 +42,16 @@ Vagrant.configure("2") do |config|
     config.vm.define machine_name do |target|
       target.vm.hostname = "infrasecure-#{machine_name}"
       target.vm.network "private_network", ip: ip_address
-      target.vm.synced_folder "../..", "/workspace/IT-Infrastructure-Platform",
-        SharedFoldersEnableSymlinksCreate: false
+      target.vm.synced_folder ".", "/vagrant", disabled: true
 
       target.vm.provision "shell", name: "configure_test_user", inline: <<-SHELL
         set -eu
         if ! id -u test >/dev/null 2>&1; then
           useradd --create-home --user-group --shell /bin/bash test
         fi
-        usermod --append --groups sudo test
+        if id -nG test | tr ' ' '\\n' | grep -qx sudo; then
+          gpasswd --delete test sudo
+        fi
       SHELL
 
       target.vm.provider "virtualbox" do |vb|

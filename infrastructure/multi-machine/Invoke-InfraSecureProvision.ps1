@@ -1,6 +1,6 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [ValidateRange(1, 500)]
+    [ValidateRange(1, 69)]
     [int]$RequestedTargetCount = 1,
 
     [ValidateRange(1, 100)]
@@ -17,17 +17,42 @@ param(
 
     [switch]$Provision,
 
+    [switch]$RegisterExisting,
+
     [string]$BackendUrl = "http://127.0.0.1:5001"
 )
 
 $ErrorActionPreference = "Stop"
+$scriptRoot = $PSScriptRoot
+Import-Module -Name (Join-Path $scriptRoot "ProvisioningHelpers.psm1") -Force
+$BackendUrl = Assert-InfraSecureBackendUrl -BackendUrl $BackendUrl
+if ($Provision -and $RegisterExisting) {
+    throw "Use either -Provision or -RegisterExisting, not both."
+}
+
+$boxConfigPath = Join-Path (Split-Path $scriptRoot -Parent) "box.json"
+try {
+    $boxConfig = Get-Content -LiteralPath $boxConfigPath -Raw |
+        ConvertFrom-Json
+} catch {
+    throw "Could not read the shared infrastructure box configuration."
+}
+if (
+    [string]::IsNullOrWhiteSpace([string]$boxConfig.name) -or
+    [string]::IsNullOrWhiteSpace([string]$boxConfig.version) -or
+    $boxConfig.architecture -ne "amd64" -or
+    $boxConfig.checksum_type -ne "sha256" -or
+    [string]$boxConfig.checksum -notmatch "\A[0-9a-fA-F]{64}\z"
+) {
+    throw "infrastructure/box.json must contain a box name, version and SHA-256 checksum."
+}
+
 $apiKey = $env:INFRASECURE_API_KEY
 if ([string]::IsNullOrWhiteSpace($apiKey)) {
     throw "Set INFRASECURE_API_KEY before running the provisioner."
 }
 $apiHeaders = @{ "X-API-Key" = $apiKey }
 $executionId = [guid]::NewGuid().ToString()
-$scriptRoot = $PSScriptRoot
 $checks = [System.Collections.Generic.List[object]]::new()
 $failures = [System.Collections.Generic.List[string]]::new()
 $pendingLogFailures = [System.Collections.Generic.List[string]]::new()
@@ -88,7 +113,8 @@ function Add-ProvisioningLog {
         [string]$Status,
         [string]$Message,
         [string]$ErrorType,
-        [int]$SystemId = 0
+        [int]$SystemId = 0,
+        [int]$Attempt = 1
     )
 
     $bodyObject = [ordered]@{
@@ -96,7 +122,7 @@ function Add-ProvisioningLog {
         machine_name = $MachineName
         step_name = $Step
         status = $Status
-        attempt = 1
+        attempt = $Attempt
         message = $Message
     }
     if (-not [string]::IsNullOrWhiteSpace($ErrorType)) {
@@ -204,6 +230,125 @@ function Invoke-Vagrant {
     }
 }
 
+function ConvertTo-WslPath {
+    param(
+        [string]$WslExecutable,
+        [string]$WindowsPath
+    )
+
+    $output = & $WslExecutable --exec wslpath -a $WindowsPath 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "WSL could not resolve a required local path."
+    }
+    return ($output | Out-String).Trim()
+}
+
+function Invoke-AnsibleConfiguration {
+    param(
+        [string]$WslExecutable,
+        [string]$VagrantExecutable,
+        [string]$MachineName,
+        [int]$MachineNumber
+    )
+
+    $ansibleDirectory = Join-Path `
+        (Split-Path $scriptRoot -Parent) `
+        "ansible"
+    $privateKeyPath = Join-Path `
+        $scriptRoot `
+        ".vagrant\machines\$MachineName\virtualbox\private_key"
+    if (-not (Test-Path -LiteralPath $privateKeyPath -PathType Leaf)) {
+        throw "The Vagrant-managed SSH key for $MachineName was not found."
+    }
+    $hostKeyResult = Invoke-Vagrant $VagrantExecutable `
+        @(
+            "ssh",
+            $MachineName,
+            "-c",
+            "cat /etc/ssh/ssh_host_ed25519_key.pub"
+        ) ($MachineNumber - 1)
+    if (
+        $hostKeyResult.ExitCode -ne 0 -or
+        $hostKeyResult.Output -notmatch
+            '\A(ssh-ed25519)\s+([A-Za-z0-9+/]+={0,2})(?:\s.*)?\z'
+    ) {
+        throw "The SSH host key for $MachineName could not be verified."
+    }
+    $hostPublicKey = "$($Matches[1]) $($Matches[2])"
+
+    $wslAnsibleDirectory = ConvertTo-WslPath `
+        $WslExecutable $ansibleDirectory
+    $wslPrivateKeyPath = ConvertTo-WslPath `
+        $WslExecutable $privateKeyPath
+    $guestIpAddress = "192.168.56.$(29 + $MachineNumber)"
+
+    $wslScript = @'
+set -euo pipefail
+ansible_dir=__ANSIBLE_DIRECTORY__
+source_key=__PRIVATE_KEY__
+machine_name=__MACHINE_NAME__
+guest_ip=__GUEST_IP__
+host_public_key=__HOST_PUBLIC_KEY__
+work_dir="$(mktemp -d)"
+trap 'rm -rf -- "$work_dir"' EXIT
+umask 077
+install -m 0600 -- "$source_key" "$work_dir/vagrant_key"
+printf '%s %s\n' "$guest_ip" "$host_public_key" > "$work_dir/known_hosts"
+cat > "$work_dir/inventory.ini" <<EOF
+[linux_targets]
+$machine_name ansible_host=$guest_ip ansible_user=vagrant ansible_python_interpreter=/usr/bin/python3 ansible_ssh_private_key_file=$work_dir/vagrant_key ansible_ssh_common_args='-o StrictHostKeyChecking=yes -o UserKnownHostsFile=$work_dir/known_hosts'
+EOF
+cd "$ansible_dir"
+ANSIBLE_CONFIG="$ansible_dir/ansible.cfg" ansible-playbook --inventory "$work_dir/inventory.ini" "$ansible_dir/playbooks/prepare_ubuntu.yml" --limit "$machine_name"
+'@
+    $wslScript = $wslScript.Replace(
+        "__ANSIBLE_DIRECTORY__",
+        "'" + $wslAnsibleDirectory.Replace("'", "'\''") + "'"
+    ).Replace(
+        "__PRIVATE_KEY__",
+        "'" + $wslPrivateKeyPath.Replace("'", "'\''") + "'"
+    ).Replace(
+        "__MACHINE_NAME__",
+        $MachineName
+    ).Replace(
+        "__GUEST_IP__",
+        $guestIpAddress
+    ).Replace(
+        "__HOST_PUBLIC_KEY__",
+        $hostPublicKey
+    )
+    $encodedScript = [Convert]::ToBase64String(
+        [System.Text.Encoding]::UTF8.GetBytes($wslScript)
+    )
+    [void](& $WslExecutable --exec bash -lc `
+        "printf '%s' '$encodedScript' | base64 --decode | bash" 2>&1
+    )
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) {
+        throw "Ansible configuration failed for $MachineName (exit code $exitCode)."
+    }
+}
+
+function Get-VBoxMachineUuidMap {
+    param([string]$Executable)
+
+    $output = & $Executable list vms 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "VBoxManage could not list VMs to verify cleanup ownership."
+    }
+
+    $machineUuids = @{}
+    foreach ($line in $output) {
+        if (
+            [string]$line -match
+                '^"([^"]+)"\s+\{([0-9a-fA-F-]{36})\}\s*$'
+        ) {
+            $machineUuids[$Matches[1]] = $Matches[2].ToLowerInvariant()
+        }
+    }
+    return $machineUuids
+}
+
 function Register-ManagedSystem {
     param(
         [string]$MachineName,
@@ -229,16 +374,19 @@ function Register-ManagedSystem {
             memory_mb = $VMDetails.memory_mb
             cpu_count = $VMDetails.cpu_count
             disk_budget_gb = $DiskBudgetPerVmGb
-            vagrant_box = "bento/ubuntu-24.04"
-            vagrant_box_version = "202510.26.0"
+            vagrant_box = [string]$boxConfig.name
+            vagrant_box_version = [string]$boxConfig.version
+            vagrant_box_architecture = [string]$boxConfig.architecture
+            vagrant_box_checksum = [string]$boxConfig.checksum
             guest_hostname = $VMDetails.guest_hostname
             guest_ip_address = $VMDetails.guest_ip_address
             guest_verified = $VMDetails.guest_verified
+            ansible_configured = $VMDetails.ansible_configured
             test_user = $VMDetails.test_user
             test_user_sudo = $VMDetails.test_user_sudo
+            test_user_sudo_scope = $VMDetails.test_user_sudo_scope
             test_user_verified = $VMDetails.test_user_verified
             test_user_password_set = $VMDetails.test_user_password_set
-            last_provisioning_execution_id = $executionId
             last_verified_at = if ($VMDetails.guest_verified) {
                 [DateTime]::UtcNow.ToString("o")
             } else {
@@ -247,57 +395,466 @@ function Register-ManagedSystem {
         }
     }
 
-    try {
-        $existing = Invoke-RestMethod `
-            -Uri "$BackendUrl/api/systems/" `
-            -Headers $apiHeaders `
-            -TimeoutSec 10
-        $managedSystem = @(
-            $existing.systems | Where-Object {
-                $_.configuration_state.vagrant_machine -eq $MachineName
-            }
-        ) | Select-Object -First 1
+    if (
+        -not [string]::IsNullOrWhiteSpace(
+            [string]$VMDetails.recovery_baseline_snapshot_uuid
+        )
+    ) {
+        $systemBody.configuration_state[
+            "recovery_baseline_snapshot_name"
+        ] = "InfraSecure-Recovery-Baseline"
+        $systemBody.configuration_state[
+            "recovery_baseline_snapshot_uuid"
+        ] = $VMDetails.recovery_baseline_snapshot_uuid
+    } elseif (-not $RegisterExisting) {
+        throw "The baseline recovery snapshot must be verified before registration."
+    }
 
-        if (
-            $managedSystem -and
-            $managedSystem.configuration_state.managed_by -ne
-                "infrasecure-provisioner"
-        ) {
-            throw "A system record already uses $MachineName but is not InfraSecure-managed"
-        }
+    if ($RegisterExisting) {
+        $systemBody.configuration_state["last_registration_execution_id"] =
+            $executionId
+    } else {
+        $systemBody.configuration_state["last_provisioning_execution_id"] =
+            $executionId
+    }
 
-        $body = $systemBody | ConvertTo-Json -Depth 6 -Compress
-        if ($managedSystem) {
-            $responseData = Invoke-RestMethod `
-                -Uri "$BackendUrl/api/systems/$($managedSystem.id)" `
-                -Method Put `
-                -Headers $apiHeaders `
-                -ContentType "application/json" `
-                -Body $body `
-                -TimeoutSec 10
-        } else {
-            $responseData = Invoke-RestMethod `
+    $lastError = $null
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        Add-ProvisioningLog $MachineName "dashboard-registration" "started" `
+            "Registering verified VM (attempt $attempt of 3)" "" `
+            -Attempt $attempt
+        try {
+            $existing = Invoke-RestMethod `
                 -Uri "$BackendUrl/api/systems/" `
-                -Method Post `
                 -Headers $apiHeaders `
-                -ContentType "application/json" `
-                -Body $body `
                 -TimeoutSec 10
+            $managedSystem = @(
+                $existing.systems | Where-Object {
+                    $_.configuration_state.vagrant_machine -eq $MachineName
+                }
+            ) | Select-Object -First 1
+
+            if (
+                $managedSystem -and
+                $managedSystem.configuration_state.managed_by -ne
+                    "infrasecure-provisioner"
+            ) {
+                throw "A system record already uses $MachineName but is not InfraSecure-managed"
+            }
+            if ($managedSystem -and $managedSystem.configuration_state) {
+                foreach (
+                    $property in $managedSystem.configuration_state.PSObject.Properties
+                ) {
+                    if (
+                        -not $systemBody.configuration_state.ContainsKey(
+                            $property.Name
+                        )
+                    ) {
+                        $systemBody.configuration_state[$property.Name] =
+                            $property.Value
+                    }
+                }
+            }
+
+            $body = $systemBody | ConvertTo-Json -Depth 6 -Compress
+            if ($managedSystem) {
+                $responseData = Invoke-RestMethod `
+                    -Uri "$BackendUrl/api/systems/$($managedSystem.id)" `
+                    -Method Put `
+                    -Headers $apiHeaders `
+                    -ContentType "application/json" `
+                    -Body $body `
+                    -TimeoutSec 10
+            } else {
+                $responseData = Invoke-RestMethod `
+                    -Uri "$BackendUrl/api/systems/" `
+                    -Method Post `
+                    -Headers $apiHeaders `
+                    -ContentType "application/json" `
+                    -Body $body `
+                    -TimeoutSec 10
+            }
+            $systemId = [int]$responseData.system.id
+            if ($systemId -le 0) {
+                throw "Dashboard API response did not include a valid system ID"
+            }
+            Add-ProvisioningLog $MachineName "dashboard-registration" `
+                "succeeded" "Verified VM was registered" "" $systemId `
+                -Attempt $attempt
+            return $systemId
+        } catch {
+            $lastError = Get-RequestErrorMessage $_
+            $logMessage = "Registration attempt $attempt failed: $lastError"
+            if ($logMessage.Length -gt 500) {
+                $logMessage = $logMessage.Substring(0, 497) + "..."
+            }
+            Add-ProvisioningLog $MachineName "dashboard-registration" `
+                "failed" $logMessage "RegistrationFailed" `
+                -Attempt $attempt
+            if ($attempt -lt 3) {
+                Start-Sleep -Seconds $attempt
+            }
         }
-        $systemId = [int]$responseData.system.id
-        if ($systemId -le 0) {
-            throw "Dashboard API response did not include a valid system ID"
+    }
+    throw "Dashboard registration for $MachineName failed after 3 attempts: $lastError"
+}
+
+function Get-VerifiedExistingVmDetails {
+    param(
+        [string]$MachineName,
+        [int]$MachineNumber,
+        [string]$VagrantExecutable,
+        [string]$VBoxExecutable
+    )
+
+    $vmName = "InfraSecure-$MachineName"
+    $vmInfoOutput = & $VBoxExecutable showvminfo `
+        $vmName --machinereadable 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "VirtualBox could not inspect $vmName."
+    }
+    $vmInfoText = $vmInfoOutput | Out-String
+    $stateMatch = [regex]::Match($vmInfoText, '(?m)^VMState="([^"]+)"')
+    $uuidMatch = [regex]::Match($vmInfoText, '(?m)^UUID="([^"]+)"')
+    $memoryMatch = [regex]::Match($vmInfoText, '(?m)^memory=(\d+)')
+    $cpuMatch = [regex]::Match($vmInfoText, '(?m)^cpus=(\d+)')
+    $vmState = if ($stateMatch.Success) {
+        $stateMatch.Groups[1].Value
+    } else {
+        "unknown"
+    }
+    if ($vmState -ne "running") {
+        throw "$vmName is not already running; no VM was started."
+    }
+    if (-not $uuidMatch.Success) {
+        throw "VirtualBox did not report a UUID for $vmName."
+    }
+
+    $machineConfigCount = $MachineNumber - 1
+    $status = Invoke-Vagrant $VagrantExecutable `
+        @("status", $MachineName, "--machine-readable") `
+        $machineConfigCount
+    $statusRecords = @(
+        ($status.Output -split "\r?\n") |
+            ConvertFrom-Csv -Header timestamp,target,type,data
+    )
+    $stateRecord = $statusRecords |
+        Where-Object {
+            $_.target -eq $MachineName -and $_.type -eq "state"
+        } |
+        Select-Object -First 1
+    $vagrantState = if ($null -ne $stateRecord) {
+        $stateRecord.data.Trim('"').ToLowerInvariant()
+    } else {
+        ""
+    }
+    if (
+        $status.ExitCode -ne 0 -or
+        $vagrantState -ne "running"
+    ) {
+        throw "Vagrant did not confirm that $MachineName is running."
+    }
+
+    $guestHostnameResult = Invoke-Vagrant $VagrantExecutable `
+        @("ssh", $MachineName, "-c", "hostname") $machineConfigCount
+    $guestAddressResult = Invoke-Vagrant $VagrantExecutable `
+        @("ssh", $MachineName, "-c", "ip -4 -o addr show") $machineConfigCount
+    $testAccountResult = Invoke-Vagrant $VagrantExecutable `
+        @(
+            "ssh",
+            $MachineName,
+            "-c",
+            "id -u test && id -nG test && sudo -iu test id -un"
+        ) $machineConfigCount
+    $passwordStateResult = Invoke-Vagrant $VagrantExecutable `
+        @("ssh", $MachineName, "-c", "sudo passwd -S test") `
+        $machineConfigCount
+    $guestSecurityCommand = @'
+set -eu
+effective="$(sudo /usr/sbin/sshd -T)"
+printf '%s\n' "$effective" | grep -Fxq 'passwordauthentication no'
+printf '%s\n' "$effective" | grep -Fxq 'kbdinteractiveauthentication no'
+printf '%s\n' "$effective" | grep -Fxq 'permitrootlogin no'
+printf '%s\n' "$effective" | grep -Fxq 'pubkeyauthentication yes'
+if id -nG test | tr ' ' '\n' | grep -qx sudo; then exit 1; fi
+sudo -iu test sudo -n /usr/bin/systemctl is-active ssh | grep -Fxq active
+if sudo -iu test sudo -n /usr/bin/id >/dev/null 2>&1; then exit 1; fi
+sudo /usr/sbin/visudo -c -f /etc/sudoers.d/90-infrasecure-test
+'@
+    $guestSecurityResult = Invoke-Vagrant $VagrantExecutable `
+        @("ssh", $MachineName, "-c", $guestSecurityCommand) `
+        $machineConfigCount
+
+    $guestHostname = $null
+    if ($guestHostnameResult.ExitCode -eq 0) {
+        $guestHostname = ($guestHostnameResult.Output -split "\r?\n" |
+            Where-Object { $_ -match "^infrasecure-target\d{2}$" } |
+            Select-Object -First 1)
+    }
+    $expectedIp = "192.168.56.$(29 + $MachineNumber)"
+    $guestIpAddress = $null
+    if (
+        $guestAddressResult.ExitCode -eq 0 -and
+        $guestAddressResult.Output -match (
+            "(?<![\d.])$([regex]::Escape($expectedIp))/\d+"
+        )
+    ) {
+        $guestIpAddress = $expectedIp
+    }
+    $testAccountOutput = $testAccountResult.Output -split "\r?\n"
+    $testUserName = if ($testAccountOutput.Count -gt 0) {
+        $testAccountOutput[-1].Trim()
+    } else {
+        ""
+    }
+    $testAccountVerified = (
+        $testAccountResult.ExitCode -eq 0 -and
+        $testAccountResult.Output -notmatch "(?m)^.*\bsudo\b.*$" -and
+        $testUserName -eq "test"
+    )
+    $guestSecurityVerified = $guestSecurityResult.ExitCode -eq 0
+    $testPasswordSet = (
+        $passwordStateResult.ExitCode -eq 0 -and
+        $passwordStateResult.Output -match "(?m)^test\s+P\s"
+    )
+    $vmMemoryMb = if ($memoryMatch.Success) {
+        [int]$memoryMatch.Groups[1].Value
+    } else {
+        0
+    }
+    $vmCpuCount = if ($cpuMatch.Success) {
+        [int]$cpuMatch.Groups[1].Value
+    } else {
+        0
+    }
+    $guestVerified = (
+        $guestHostname -eq "infrasecure-$MachineName" -and
+        $guestIpAddress -eq $expectedIp -and
+        $testAccountVerified -and
+        $guestSecurityVerified -and
+        $testPasswordSet -and
+        $vmMemoryMb -gt 0 -and
+        $vmCpuCount -gt 0
+    )
+    if (-not $guestVerified) {
+        throw (
+            "The existing VM did not pass VirtualBox, guest identity, " +
+            "network, and test-account verification."
+        )
+    }
+
+    $snapshotOutput = & $VBoxExecutable snapshot `
+        $vmName list --machinereadable 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "VirtualBox could not inspect recovery snapshots for $vmName."
+    }
+    $baselineSnapshots = @(
+        Get-InfraSecureSnapshotEntries `
+            -MachineReadableOutput ($snapshotOutput | Out-String) |
+            Where-Object { $_.name -eq "InfraSecure-Recovery-Baseline" }
+    )
+    if (
+        $baselineSnapshots.Count -gt 1 -or
+        (
+            $baselineSnapshots.Count -eq 1 -and
+            $baselineSnapshots[0].uuid -notmatch '\A[0-9a-fA-F-]{36}\z'
+        )
+    ) {
+        throw "VirtualBox returned an ambiguous recovery baseline for $vmName."
+    }
+
+    return [PSCustomObject]@{
+        uuid = $uuidMatch.Groups[1].Value
+        virtual_machine_state = "running"
+        vbox_state = $vmState
+        system_status = "active"
+        memory_mb = $vmMemoryMb
+        cpu_count = $vmCpuCount
+        guest_hostname = $guestHostname
+        guest_ip_address = $guestIpAddress
+        guest_verified = $true
+        ansible_configured = $true
+        test_user = "test"
+        test_user_sudo = $true
+        test_user_sudo_scope = "systemctl_is_active_ssh"
+        test_user_verified = $true
+        test_user_password_set = $true
+        recovery_baseline_snapshot_name = if ($baselineSnapshots.Count -eq 1) {
+            "InfraSecure-Recovery-Baseline"
+        } else {
+            $null
         }
-        return $systemId
-    } catch {
-        throw "Dashboard registration for $MachineName failed: $(Get-RequestErrorMessage $_)"
+        recovery_baseline_snapshot_uuid = if ($baselineSnapshots.Count -eq 1) {
+            $baselineSnapshots[0].uuid
+        } else {
+            $null
+        }
     }
 }
 
+function New-RecoveryBaselineSnapshot {
+    param(
+        [string]$MachineName,
+        [int]$MachineNumber,
+        [string]$VagrantExecutable,
+        [string]$VBoxExecutable,
+        [object]$VMDetails
+    )
+
+    $vmName = "InfraSecure-$MachineName"
+    $machineConfigCount = $MachineNumber - 1
+    $snapshotName = "InfraSecure-Recovery-Baseline"
+    $snapshotOutput = & $VBoxExecutable snapshot `
+        $vmName list --machinereadable 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "VirtualBox could not list snapshots for $vmName."
+    }
+    $existingSnapshots = @(
+        Get-InfraSecureSnapshotEntries `
+            -MachineReadableOutput ($snapshotOutput | Out-String)
+    )
+    if (@($existingSnapshots | Where-Object name -eq $snapshotName).Count -gt 0) {
+        throw "$vmName already has a $snapshotName snapshot; refusing to replace it."
+    }
+
+    $halted = $false
+    try {
+        $haltResult = Invoke-Vagrant $VagrantExecutable `
+            @("halt", $MachineName) $machineConfigCount
+        if ($haltResult.ExitCode -ne 0) {
+            throw "Vagrant could not halt $MachineName for its baseline snapshot."
+        }
+        $halted = $true
+
+        $vmInfoOutput = & $VBoxExecutable showvminfo `
+            $vmName --machinereadable 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw "VirtualBox could not verify the powered-off state of $vmName."
+        }
+        $vmInfoText = $vmInfoOutput | Out-String
+        $stateMatch = [regex]::Match(
+            $vmInfoText,
+            '(?m)^VMState="([^"]+)"'
+        )
+        $uuidMatch = [regex]::Match(
+            $vmInfoText,
+            '(?m)^UUID="([^"]+)"'
+        )
+        if (
+            -not $stateMatch.Success -or
+            $stateMatch.Groups[1].Value -ne "poweroff" -or
+            -not $uuidMatch.Success -or
+            $uuidMatch.Groups[1].Value -ne $VMDetails.uuid
+        ) {
+            throw "VirtualBox did not confirm the expected powered-off VM identity."
+        }
+
+        [void](& $VBoxExecutable snapshot `
+            $vmName take `
+            $snapshotName `
+            --description "InfraSecure verified recovery baseline" 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            throw "VirtualBox could not create the recovery baseline for $vmName."
+        }
+
+        $snapshotOutput = & $VBoxExecutable snapshot `
+            $vmName list --machinereadable 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw "VirtualBox could not verify the new recovery baseline."
+        }
+        $snapshots = @(
+            Get-InfraSecureSnapshotEntries `
+                -MachineReadableOutput ($snapshotOutput | Out-String)
+        )
+        $baselineSnapshots = @(
+            $snapshots | Where-Object { $_.name -eq $snapshotName }
+        )
+        if (
+            $baselineSnapshots.Count -ne 1 -or
+            $baselineSnapshots[0].uuid -notmatch
+                '\A[0-9a-fA-F-]{36}\z'
+        ) {
+            throw "VirtualBox did not report one valid UUID for the new recovery baseline."
+        }
+
+        $upResult = Invoke-Vagrant $VagrantExecutable `
+            @("up", $MachineName, "--no-provision") $machineConfigCount
+        if ($upResult.ExitCode -ne 0) {
+            throw "Vagrant could not start $MachineName after its baseline snapshot."
+        }
+        $halted = $false
+
+        $verifiedDetails = Get-VerifiedExistingVmDetails `
+            $MachineName `
+            $MachineNumber `
+            $VagrantExecutable `
+            $VBoxExecutable
+        if ($verifiedDetails.uuid -ne $VMDetails.uuid) {
+            throw "The VM UUID changed while creating its recovery baseline."
+        }
+        if (
+            $verifiedDetails.recovery_baseline_snapshot_uuid -ne
+            $baselineSnapshots[0].uuid
+        ) {
+            throw "The registered recovery baseline UUID changed during verification."
+        }
+
+        return [PSCustomObject]@{
+            snapshot_name = $snapshotName
+            snapshot_uuid = $baselineSnapshots[0].uuid
+        }
+    } catch {
+        if ($halted) {
+            try {
+                $resume = Invoke-Vagrant $VagrantExecutable `
+                    @("up", $MachineName, "--no-provision") `
+                    $machineConfigCount
+                if ($resume.ExitCode -ne 0) {
+                    Write-Warning (
+                        "$MachineName remains powered off after baseline " +
+                        "snapshot failure; manually verify its state."
+                    )
+                }
+            } catch {
+                Write-Warning (
+                    "$MachineName could not be restarted after baseline " +
+                    "snapshot failure; manually verify its state."
+                )
+            }
+        }
+        throw
+    }
+}
+
+$provisioningMutex = [System.Threading.Mutex]::new(
+    $false,
+    "Global\InfraSecureProvision"
+)
+$ownsProvisioningMutex = $false
+try {
+    try {
+        $ownsProvisioningMutex = $provisioningMutex.WaitOne(0)
+    } catch [System.Threading.AbandonedMutexException] {
+        $ownsProvisioningMutex = $true
+        Write-Warning "An earlier provisioner exited unexpectedly; continuing with the recovered machine-wide lock."
+    }
+    if (-not $ownsProvisioningMutex) {
+        throw "Another InfraSecure provisioning run already holds Global\InfraSecureProvision."
+    }
+} catch {
+    $provisioningMutex.Dispose()
+    throw
+}
+
+try {
 $logHost = "provisioning-batch"
 Write-Output "InfraSecure capacity-aware provisioning"
 Write-Output "Execution ID: $executionId"
-Write-Output "Requested additional VMs: $RequestedTargetCount"
+if ($RegisterExisting) {
+    Write-Output "Requested existing VMs to register: $RequestedTargetCount"
+} else {
+    Write-Output "Requested additional VMs: $RequestedTargetCount"
+}
 Add-ProvisioningLog $logHost "preflight" "started" "Capacity preflight started"
 
 $registeredSystems = @()
@@ -321,6 +878,7 @@ Record-Check "Dashboard database" $backendReady $backendDetail
 
 $vagrantCommand = Get-Command vagrant -ErrorAction SilentlyContinue
 $vboxCommand = Get-Command VBoxManage -ErrorAction SilentlyContinue
+$wslCommand = Get-Command wsl.exe -ErrorAction SilentlyContinue
 if ($null -eq $vboxCommand) {
     $commonVBoxPaths = @(
         "${env:ProgramFiles}\Oracle\VirtualBox\VBoxManage.exe",
@@ -339,6 +897,28 @@ Record-Check "VirtualBox provider" ($null -ne $vboxCommand) `
     ($(if ($vboxCommand) { "VBoxManage found at $($vboxCommand.Source)" } else { "VBoxManage was not found in PATH or standard install locations" }))
 Record-Check "Vagrant provider" ($null -ne $vagrantCommand) `
     ($(if ($vagrantCommand) { "Vagrant found at $($vagrantCommand.Source)" } else { "Vagrant was not found in PATH" }))
+if ($Provision) {
+    $ansibleReady = $false
+    $ansibleDetail = "WSL or the required Ansible tools were not found"
+    if ($wslCommand) {
+        $ansibleProbe = & $wslCommand.Source --exec bash -lc `
+            "command -v ansible-playbook >/dev/null && command -v ssh >/dev/null && command -v python3 >/dev/null" `
+            2>&1
+        $ansibleReady = $LASTEXITCODE -eq 0
+        if ($ansibleReady) {
+            $ansibleDetail = "WSL has ansible-playbook, OpenSSH, and Python 3"
+        } elseif ($ansibleProbe) {
+            $ansibleDetail = (
+                "WSL Ansible preflight failed: " +
+                (($ansibleProbe | Out-String).Trim())
+            )
+        }
+    }
+    Record-Check "WSL Ansible controller" $ansibleReady $ansibleDetail
+} else {
+    Record-Check "WSL Ansible controller" $true `
+        "Required only when -Provision is selected"
+}
 
 $vboxMachines = @()
 $hostOnlyReady = $false
@@ -385,94 +965,126 @@ if ($vboxCommand) {
 }
 
 $scriptDrive = [System.IO.Path]::GetPathRoot($scriptRoot).TrimEnd("\")
-$drive = Get-CimInstance -ClassName Win32_LogicalDisk |
-    Where-Object { $_.DeviceID -eq $scriptDrive } |
-    Select-Object -First 1
 $freeDiskGb = 0
-if ($null -ne $drive) {
-    $freeDiskGb = [math]::Round($drive.FreeSpace / 1GB, 2)
-    Record-Check "Free disk space" ($freeDiskGb -ge $ReserveFreeDiskGb) `
-        ("Drive $($drive.DeviceID) has $freeDiskGb GB free; reserve is $ReserveFreeDiskGb GB")
+$freeMemoryGb = 0
+if ($RegisterExisting) {
+    Record-Check "Free disk space" $true `
+        "Not required when registering existing VMs"
+    Record-Check "Free memory" $true `
+        "Not required when registering existing VMs"
+    $safeCapacity = $vboxMachines.Count
 } else {
-    Record-Check "Free disk space" $false `
-        "Could not determine free disk space on the project drive $scriptDrive"
+    $drive = Get-CimInstance -ClassName Win32_LogicalDisk |
+        Where-Object { $_.DeviceID -eq $scriptDrive } |
+        Select-Object -First 1
+    if ($null -ne $drive) {
+        $freeDiskGb = [math]::Round($drive.FreeSpace / 1GB, 2)
+        Record-Check "Free disk space" ($freeDiskGb -ge $ReserveFreeDiskGb) `
+            ("Drive $($drive.DeviceID) has $freeDiskGb GB free; reserve is $ReserveFreeDiskGb GB")
+    } else {
+        Record-Check "Free disk space" $false `
+            "Could not determine free disk space on the project drive $scriptDrive"
+    }
+
+    $operatingSystem = Get-CimInstance -ClassName Win32_OperatingSystem
+    $freeMemoryGb = [math]::Round(
+        $operatingSystem.FreePhysicalMemory / 1MB,
+        2
+    )
+    Record-Check "Free memory" ($freeMemoryGb -ge $ReserveFreeMemoryGb) `
+        ("$freeMemoryGb GB physical memory is free; reserve is $ReserveFreeMemoryGb GB")
+
+    $diskCapacity = [math]::Max(
+        0,
+        [math]::Floor(
+            ($freeDiskGb - $ReserveFreeDiskGb) / $DiskBudgetPerVmGb
+        )
+    )
+    $memoryCapacity = [math]::Max(
+        0,
+        [math]::Floor(
+            ($freeMemoryGb - $ReserveFreeMemoryGb) / $MemoryPerVmGb
+        )
+    )
+    $addressCapacity = $maximumTargets - $vboxMachines.Count
+    $safeCapacity = [int][math]::Min(
+        $addressCapacity,
+        [math]::Min($diskCapacity, $memoryCapacity)
+    )
 }
-
-$operatingSystem = Get-CimInstance -ClassName Win32_OperatingSystem
-$freeMemoryGb = [math]::Round($operatingSystem.FreePhysicalMemory / 1MB, 2)
-Record-Check "Free memory" ($freeMemoryGb -ge $ReserveFreeMemoryGb) `
-    ("$freeMemoryGb GB physical memory is free; reserve is $ReserveFreeMemoryGb GB")
-
-$diskCapacity = [math]::Max(
-    0,
-    [math]::Floor(($freeDiskGb - $ReserveFreeDiskGb) / $DiskBudgetPerVmGb)
-)
-$memoryCapacity = [math]::Max(
-    0,
-    [math]::Floor(($freeMemoryGb - $ReserveFreeMemoryGb) / $MemoryPerVmGb)
-)
-$addressCapacity = $maximumTargets - $vboxMachines.Count
-$safeCapacity = [int][math]::Min(
-    $addressCapacity,
-    [math]::Min($diskCapacity, $memoryCapacity)
-)
 $plannedCount = [int][math]::Min($RequestedTargetCount, $safeCapacity)
 $unfulfilledCount = $RequestedTargetCount - $plannedCount
 
-Write-Output "Free disk: $freeDiskGb GB; disk budget per VM: $DiskBudgetPerVmGb GB"
-Write-Output "Free RAM: $freeMemoryGb GB; RAM per VM: $MemoryPerVmGb GB"
-Write-Output "Project VMs already present: $($vboxMachines.Count)"
-Write-Output "Safe additional capacity: $safeCapacity VM(s)"
-Write-Output "Planned this run: $plannedCount VM(s); not planned: $unfulfilledCount"
+if ($RegisterExisting) {
+    Write-Output "Existing project VMs discovered: $($vboxMachines.Count)"
+    Write-Output "Planned for registration: $plannedCount; not available: $unfulfilledCount"
+} else {
+    Write-Output "Free disk: $freeDiskGb GB; disk budget per VM: $DiskBudgetPerVmGb GB"
+    Write-Output "Free RAM: $freeMemoryGb GB; RAM per VM: $MemoryPerVmGb GB"
+    Write-Output "Project VMs already present: $($vboxMachines.Count)"
+    Write-Output "Safe additional capacity: $safeCapacity VM(s)"
+    Write-Output "Planned this run: $plannedCount VM(s); not planned: $unfulfilledCount"
 
-if ($RequestedTargetCount -gt $maximumTargets) {
-    Write-Output "Address limit: at most $maximumTargets additional VMs use .31 through .99."
-}
-if ($unfulfilledCount -gt 0 -and $memoryCapacity -lt $RequestedTargetCount) {
-    Write-Output "RAM limit: $memoryCapacity VM(s) fit while retaining $ReserveFreeMemoryGb GB free."
-}
-if ($unfulfilledCount -gt 0 -and $diskCapacity -lt $RequestedTargetCount) {
-    Write-Output "Disk limit: $diskCapacity VM(s) fit while retaining $ReserveFreeDiskGb GB free."
-}
-if ($unfulfilledCount -gt 0 -and $addressCapacity -lt $RequestedTargetCount) {
-    Write-Output "Address limit: only $addressCapacity additional lab addresses are available."
+    if ($unfulfilledCount -gt 0 -and $memoryCapacity -lt $RequestedTargetCount) {
+        Write-Output "RAM limit: $memoryCapacity VM(s) fit while retaining $ReserveFreeMemoryGb GB free."
+    }
+    if ($unfulfilledCount -gt 0 -and $diskCapacity -lt $RequestedTargetCount) {
+        Write-Output "Disk limit: $diskCapacity VM(s) fit while retaining $ReserveFreeDiskGb GB free."
+    }
+    if ($unfulfilledCount -gt 0 -and $addressCapacity -lt $RequestedTargetCount) {
+        Write-Output "Address limit: only $addressCapacity additional lab addresses are available."
+    }
 }
 
-Record-Check "Capacity plan" ($plannedCount -gt 0) `
-    ($(if ($plannedCount -gt 0) { "$plannedCount VM(s) can be provisioned safely" } else { "No VM fits within current disk, RAM, and address limits" }))
-
-$candidateNames = @()
-$candidateNumbers = @()
-for ($number = 2; $number -le 70 -and $candidateNames.Count -lt $plannedCount; $number++) {
-    $name = "target{0:D2}" -f $number
-    $ipAddress = "192.168.56.$(29 + $number)"
-    $systemAtAddress = @(
-        $registeredSystems | Where-Object {
-            $_.ip_address -eq $ipAddress -and
-            $_.configuration_state.vagrant_machine -ne $name
+$existingDirectoryNames = @()
+if (-not $RegisterExisting) {
+    for ($number = 2; $number -le 70; $number++) {
+        $name = "target{0:D2}" -f $number
+        if (-not [string]::IsNullOrWhiteSpace($virtualBoxMachineFolder)) {
+            $expectedVmDirectory = Join-Path `
+                $virtualBoxMachineFolder "InfraSecure-$name"
+            if (Test-Path -LiteralPath $expectedVmDirectory) {
+                $existingDirectoryNames += $name
+            }
         }
-    ).Count -gt 0
-    $vmDirectoryExists = $false
-    if (-not [string]::IsNullOrWhiteSpace($virtualBoxMachineFolder)) {
-        $expectedVmDirectory = Join-Path `
-            $virtualBoxMachineFolder "InfraSecure-$name"
-        $vmDirectoryExists = Test-Path -LiteralPath $expectedVmDirectory
     }
-    if (
-        $vboxMachines -notcontains $name -and
-        -not $systemAtAddress -and
-        $vmDirectoryExists
-    ) {
-        $directoryConflicts += $name
-        continue
-    }
-    if (
-        $vboxMachines -notcontains $name -and
-        -not $systemAtAddress
-    ) {
-        $candidateNames += $name
-        $candidateNumbers += $number
-    }
+}
+$selectionTargetCount = if ($RegisterExisting) {
+    $maximumTargets
+} else {
+    [math]::Max(1, $plannedCount)
+}
+$slotSelection = Select-InfraSecureTargetSlots `
+    -TargetCount $selectionTargetCount `
+    -ExistingVmNames $vboxMachines `
+    -RegisteredSystems $registeredSystems `
+    -ExistingDirectoryNames $existingDirectoryNames `
+    -RegisterExisting:$RegisterExisting
+$candidateSlots = @($slotSelection.Candidates)
+$candidateNames = @($candidateSlots | ForEach-Object MachineName)
+$candidateNumbers = @($candidateSlots | ForEach-Object MachineNumber)
+$directoryConflicts = @($slotSelection.DirectoryConflicts)
+$registrationConflicts = @($slotSelection.RegistrationConflicts)
+
+if ($RegisterExisting) {
+    $plannedCount = [int][math]::Min(
+        $RequestedTargetCount,
+        $candidateNames.Count
+    )
+    $unfulfilledCount = $RequestedTargetCount - $plannedCount
+    Record-Check "Capacity plan" ($plannedCount -gt 0) `
+        ($(if ($plannedCount -gt 0) {
+            "$plannedCount verified slot(s) are available for registration"
+        } else {
+            "No conflict-free existing VM is available for registration"
+        }))
+} else {
+    Record-Check "Capacity plan" ($plannedCount -gt 0) `
+        ($(if ($plannedCount -gt 0) {
+            "$plannedCount VM(s) can be provisioned safely"
+        } else {
+            "No VM fits within current disk, RAM, and address limits"
+        }))
 }
 
 if ($directoryConflicts.Count -gt 0) {
@@ -482,19 +1094,32 @@ if ($directoryConflicts.Count -gt 0) {
         "Existing VM data was left untouched."
     )
 }
+if ($registrationConflicts.Count -gt 0) {
+    Write-Warning (
+        "Skipping existing VM slot(s) whose IP address is already assigned " +
+        "to another system record: $($registrationConflicts -join ', ')."
+    )
+}
 
-if ($candidateNames.Count -lt $plannedCount) {
+if (-not $RegisterExisting -and $candidateNames.Count -lt $plannedCount) {
     $plannedCount = $candidateNames.Count
     $unfulfilledCount = $RequestedTargetCount - $plannedCount
     Record-Check "Available VM slots" ($plannedCount -gt 0) `
         "Only $plannedCount unused project VM names/addresses remain"
 }
 
-if ($candidateNames.Count -gt 0 -and $vagrantCommand) {
+if (
+    -not $RegisterExisting -and
+    $candidateNames.Count -gt 0 -and
+    $vagrantCommand
+) {
     $configTargetCount = $candidateNumbers[-1] - 1
     $validation = Invoke-Vagrant $vagrantCommand.Source @("validate") $configTargetCount
     Record-Check "Vagrant configuration" ($validation.ExitCode -eq 0) `
         ($(if ($validation.ExitCode -eq 0) { "Vagrant configuration validation passed" } else { $validation.Output }))
+} elseif ($RegisterExisting -and $vagrantCommand) {
+    Record-Check "Vagrant configuration" $true `
+        "Existing VMs will be checked with machine-readable status and SSH"
 } elseif (-not $vagrantCommand) {
     Record-Check "Vagrant configuration" $false "Vagrant is unavailable"
 }
@@ -514,18 +1139,86 @@ if ($failures.Count -gt 0) {
 Add-ProvisioningLog $logHost "preflight" "succeeded" `
     ("Preflight passed; planned $plannedCount of $RequestedTargetCount requested VM(s)")
 
-if (-not $Provision) {
+if (-not $Provision -and -not $RegisterExisting) {
     Write-Output "Preflight passed. No VM was started. Use -Provision to execute the capacity-safe plan."
     exit 0
 }
 if ($plannedCount -eq 0) {
-    Write-Error "No VM can be provisioned safely with the current host capacity."
+    if ($RegisterExisting) {
+        Write-Error "No existing VM is available to register."
+    } else {
+        Write-Error "No VM can be provisioned safely with the current host capacity."
+    }
     exit 2
 }
 if (-not $PSCmdlet.ShouldProcess(
     ($candidateNames -join ", "),
-    "Create $plannedCount capacity-approved VirtualBox VM(s)"
+    $(if ($RegisterExisting) {
+        "Verify and register up to $RequestedTargetCount existing VM(s)"
+    } else {
+        "Create $plannedCount capacity-approved VirtualBox VM(s)"
+    })
 )) {
+    exit 0
+}
+
+if ($RegisterExisting) {
+    $registeredCount = 0
+    foreach ($slot in $candidateSlots) {
+        if ($registeredCount -ge $RequestedTargetCount) {
+            break
+        }
+        $machineName = $slot.MachineName
+        $machineNumber = $slot.MachineNumber
+        Add-ProvisioningLog $machineName "vm-verification" "started" `
+            "Verifying an already-running VM; no VM will be created"
+        try {
+            $vmDetails = Get-VerifiedExistingVmDetails `
+                $machineName `
+                $machineNumber `
+                $vagrantCommand.Source `
+                $vboxCommand.Source
+        } catch {
+            $verificationMessage = Get-RequestErrorMessage $_
+            Add-ProvisioningLog $machineName "vm-verification" "failed" `
+                $verificationMessage "ExistingVmVerificationFailed"
+            Write-Warning "$machineName was not registered: $verificationMessage"
+            continue
+        }
+
+        Add-ProvisioningLog $machineName "vm-verification" "succeeded" `
+            "VirtualBox, Vagrant, guest identity, network and test account were verified"
+        try {
+            $systemId = Register-ManagedSystem `
+                $machineName $machineNumber $vmDetails
+        } catch {
+            Write-Warning (
+                "$machineName was verified but not registered: " +
+                (Get-RequestErrorMessage $_)
+            )
+            continue
+        }
+        Write-Output (
+            "$machineName was verified and registered at " +
+            "$($vmDetails.guest_ip_address); no VM was created. " +
+            "Dashboard system ID: $systemId."
+        )
+        $registeredCount++
+    }
+
+    if ($registeredCount -lt $RequestedTargetCount) {
+        Write-Error (
+            "Registered $registeredCount of $RequestedTargetCount requested " +
+            "existing VMs. No VM was created."
+        )
+        exit 3
+    }
+    if ($pendingLogFailures.Count -gt 0) {
+        Write-Warning (
+            "Some provisioning logs could not be saved:`n- " +
+            ($pendingLogFailures -join "`n- ")
+        )
+    }
     exit 0
 }
 
@@ -581,22 +1274,100 @@ for ($index = 0; $index -lt $candidateNames.Count; $index++) {
     ) {
         $securePassword.Dispose()
         $passwordText = $null
-        Write-Error "Password must be non-empty printable ASCII without ':' or line breaks, and both entries must match."
+        throw "Password must be non-empty printable ASCII without ':' or line breaks, and both entries must match."
     }
-    if ($passwordText.Length -lt 8) {
-        Write-Warning "A short or common password is easy to guess. Prefer a unique passphrase for this lab VM."
+    if ($passwordText.Length -lt 12) {
+        $securePassword.Dispose()
+        $passwordText = $null
+        Add-ProvisioningLog $machineName "test-account-password" "failed" `
+            "The local test password did not meet the 12-character minimum" `
+            "TestPasswordTooShort"
+        throw "The test password must be at least 12 characters."
     }
+
+    Add-ProvisioningLog $machineName "vm-ownership-check" "started" `
+        "Recording existing VirtualBox UUIDs before Vagrant start"
+    try {
+        $uuidMapBefore = Get-VBoxMachineUuidMap $vboxCommand.Source
+    } catch {
+        $securePassword.Dispose()
+        $passwordText = $null
+        Add-ProvisioningLog $machineName "vm-ownership-check" "failed" `
+            "Could not capture pre-start VirtualBox UUIDs; Vagrant was not run" `
+            "OwnershipPrecheckFailed"
+        throw
+    }
+    $previouslyObservedUuids = @($uuidMapBefore.Values)
+    Add-ProvisioningLog $machineName "vm-ownership-check" "succeeded" `
+        "Pre-start VirtualBox UUID inventory was recorded"
 
     Add-ProvisioningLog $machineName "vagrant-up" "started" `
         "Starting this capacity-approved VM"
 
-    $result = Invoke-Vagrant $vagrantCommand.Source `
-        @("up", $machineName) $machineConfigCount
+    try {
+        $result = Invoke-Vagrant $vagrantCommand.Source `
+            @("up", $machineName) $machineConfigCount
+    } catch {
+        $result = [PSCustomObject]@{
+            ExitCode = 1
+            Output = Get-RequestErrorMessage $_
+        }
+    }
     if ($result.ExitCode -ne 0) {
         $securePassword.Dispose()
         $passwordText = $null
         Add-ProvisioningLog $machineName "vagrant-up" "failed" `
             "Vagrant did not start the selected VM" "ProvisioningFailed"
+        $cleanupStarted = $false
+        try {
+            $uuidMapAfter = Get-VBoxMachineUuidMap $vboxCommand.Source
+            $createdVmUuid = $uuidMapAfter["InfraSecure-$machineName"]
+            if (
+                Test-InfraSecureVmCreatedThisRun `
+                    -CurrentUuid $createdVmUuid `
+                    -PreviouslyObservedUuids $previouslyObservedUuids
+            ) {
+                Add-ProvisioningLog $machineName "cleanup" "started" `
+                    "Destroying only this slot; VM UUID was absent before this run"
+                $cleanupStarted = $true
+                $cleanup = Invoke-Vagrant $vagrantCommand.Source `
+                    @("destroy", "-f", $machineName) $machineConfigCount
+                if ($cleanup.ExitCode -eq 0) {
+                    Add-ProvisioningLog $machineName "cleanup" "succeeded" `
+                        "The VM created during this run was destroyed"
+                } else {
+                    $cleanupMessage = (
+                        "Vagrant destroy failed for this slot: " +
+                        $cleanup.Output
+                    )
+                    if ($cleanupMessage.Length -gt 500) {
+                        $cleanupMessage = $cleanupMessage.Substring(0, 497) + "..."
+                    }
+                    Add-ProvisioningLog $machineName "cleanup" "failed" `
+                        $cleanupMessage "CleanupFailed"
+                }
+            } else {
+                Add-ProvisioningLog $machineName "cleanup" "skipped" `
+                    "Cleanup ownership could not be proven by a new VM UUID; existing VM data was left untouched" `
+                    "CleanupNotSafe"
+            }
+        } catch {
+            if ($cleanupStarted) {
+                $cleanupMessage = (
+                    "Cleanup command failed: " +
+                    (Get-RequestErrorMessage $_)
+                )
+                if ($cleanupMessage.Length -gt 500) {
+                    $cleanupMessage = $cleanupMessage.Substring(0, 497) + "..."
+                }
+                Add-ProvisioningLog $machineName "cleanup" "failed" `
+                    $cleanupMessage "CleanupFailed"
+            } else {
+                Add-ProvisioningLog $machineName "cleanup" "skipped" `
+                    "Could not verify a new VM UUID; existing VM data was left untouched" `
+                    "CleanupOwnershipUnknown"
+            }
+        }
         Write-Error "Could not create $machineName. Vagrant reported: $($result.Output)"
         exit 3
     }
@@ -630,100 +1401,66 @@ for ($index = 0; $index -lt $candidateNames.Count; $index++) {
         Add-ProvisioningLog $machineName "test-account-password" "failed" `
             "Could not verify the locally entered test-account password" `
             "TestPasswordSetupFailed"
+        throw "The test-account password could not be verified on $machineName."
     }
+
+    Add-ProvisioningLog $machineName "ansible-configuration" "started" `
+        "Applying the Linux baseline role through the local WSL Ansible controller"
+    try {
+        Invoke-AnsibleConfiguration `
+            $wslCommand.Source `
+            $vagrantCommand.Source `
+            $machineName `
+            $machineNumber
+    } catch {
+        Add-ProvisioningLog $machineName "ansible-configuration" "failed" `
+            "The Linux baseline role did not complete successfully" `
+            "AnsibleConfigurationFailed"
+        throw "Ansible configuration failed for $machineName; no baseline snapshot was created."
+    }
+    Add-ProvisioningLog $machineName "ansible-configuration" "succeeded" `
+        "The Linux baseline role completed successfully"
 
     Add-ProvisioningLog $machineName "vm-verification" "started" `
-        "Verifying VirtualBox state and guest boot"
-
-    $vmInfoOutput = & $vboxCommand.Source showvminfo `
-        "InfraSecure-$machineName" --machinereadable 2>&1
-    $vmInfoText = $vmInfoOutput | Out-String
-    $stateMatch = [regex]::Match($vmInfoText, '(?m)^VMState="([^"]+)"')
-    $uuidMatch = [regex]::Match($vmInfoText, '(?m)^UUID="([^"]+)"')
-    $memoryMatch = [regex]::Match($vmInfoText, '(?m)^memory=(\d+)')
-    $cpuMatch = [regex]::Match($vmInfoText, '(?m)^cpus=(\d+)')
-    $vmState = if ($stateMatch.Success) { $stateMatch.Groups[1].Value } else { "unknown" }
-    $vmUuid = if ($uuidMatch.Success) { $uuidMatch.Groups[1].Value } else { $null }
-    $vmMemoryMb = if ($memoryMatch.Success) { [int]$memoryMatch.Groups[1].Value } else { 0 }
-    $vmCpuCount = if ($cpuMatch.Success) { [int]$cpuMatch.Groups[1].Value } else { 0 }
-
-    $expectedIp = "192.168.56.$(29 + $machineNumber)"
-    $guestHostname = $null
-    $guestIpAddress = $null
-    $testAccountVerified = $false
-    $guestVerified = $false
-    if ($vmState -eq "running") {
-        $guestHostnameResult = Invoke-Vagrant $vagrantCommand.Source `
-            @("ssh", $machineName, "-c", "hostname") $machineConfigCount
-        $guestAddressResult = Invoke-Vagrant $vagrantCommand.Source `
-            @("ssh", $machineName, "-c", "ip -4 -o addr show") $machineConfigCount
-        $testAccountResult = Invoke-Vagrant $vagrantCommand.Source `
-            @("ssh", $machineName, "-c", "id -u test && id -nG test && sudo -iu test id -un") `
-            $machineConfigCount
-        $testAccountOutput = $testAccountResult.Output -split "\r?\n"
-        $testUserName = if ($testAccountOutput.Count -gt 0) {
-            $testAccountOutput[-1].Trim()
-        } else {
-            ""
-        }
-        $testAccountVerified = (
-            $testAccountResult.ExitCode -eq 0 -and
-            $testAccountResult.Output -match "(^|\s)sudo(\s|$)" -and
-            $testUserName -eq "test"
-        )
-        if ($guestHostnameResult.ExitCode -eq 0) {
-            $guestHostname = ($guestHostnameResult.Output -split "\r?\n" |
-                Where-Object { $_ -match "infrasecure-target\d{2}" } |
-                Select-Object -First 1)
-        }
-        if ($guestAddressResult.ExitCode -eq 0) {
-            $ipMatch = [regex]::Match(
-                $guestAddressResult.Output,
-                "(?<![\d.])$([regex]::Escape($expectedIp))/\d+"
-            )
-            if ($ipMatch.Success) {
-                $guestIpAddress = $expectedIp
-            }
-        }
-        $guestVerified = (
-            $guestHostname -eq "infrasecure-$machineName" -and
-            $guestIpAddress -eq $expectedIp -and
-            $testAccountVerified -and
-            $testPasswordSet -and
-            $vmUuid -and
-            $vmMemoryMb -gt 0 -and
-            $vmCpuCount -gt 0
-        )
+        "Verifying VirtualBox identity, guest network, SSH policy, and restricted sudo"
+    try {
+        $vmDetails = Get-VerifiedExistingVmDetails `
+            $machineName `
+            $machineNumber `
+            $vagrantCommand.Source `
+            $vboxCommand.Source
+    } catch {
+        Add-ProvisioningLog $machineName "vm-verification" "failed" `
+            "Post-Ansible guest verification failed" "VMVerificationFailed"
+        throw "Post-Ansible guest verification failed for $machineName; no baseline snapshot was created."
     }
 
-    $vmStateForDatabase = if ($guestVerified) {
-        "running"
-    } else {
-        "boot_verification_failed"
+    Add-ProvisioningLog $machineName "recovery-baseline" "started" `
+        "Creating a powered-off recovery baseline after Ansible and guest verification"
+    try {
+        $baseline = New-RecoveryBaselineSnapshot `
+            $machineName `
+            $machineNumber `
+            $vagrantCommand.Source `
+            $vboxCommand.Source `
+            $vmDetails
+    } catch {
+        Add-ProvisioningLog $machineName "recovery-baseline" "failed" `
+            "The recovery baseline could not be created and verified" `
+            "RecoveryBaselineFailed"
+        throw
     }
-    $vmDetails = [PSCustomObject]@{
-        uuid = $vmUuid
-        virtual_machine_state = $vmStateForDatabase
-        vbox_state = $vmState
-        system_status = if ($guestVerified) { "active" } else { "error" }
-        memory_mb = $vmMemoryMb
-        cpu_count = $vmCpuCount
-        guest_hostname = $guestHostname
-        guest_ip_address = $guestIpAddress
-        guest_verified = [bool]$guestVerified
-        test_user = if ($testAccountVerified) { "test" } else { $null }
-        test_user_sudo = [bool]$testAccountVerified
-        test_user_verified = [bool]$testAccountVerified
-        test_user_password_set = [bool]$testPasswordSet
-    }
+    $vmDetails.recovery_baseline_snapshot_uuid = $baseline.snapshot_uuid
+    $vmDetails.recovery_baseline_snapshot_name = $baseline.snapshot_name
+    Add-ProvisioningLog $machineName "recovery-baseline" "succeeded" `
+        "Created and verified $($baseline.snapshot_name) (UUID $($baseline.snapshot_uuid))"
 
-    $verificationStatus = if ($guestVerified) { "succeeded" } else { "failed" }
-    $verificationMessage = if ($guestVerified) {
-        "VirtualBox, guest hostname/IP, and password-enabled sudo test account were verified"
-    } else {
-        "Guest boot, VM metadata, hostname/IP, or test-account setup could not be verified"
-    }
-    $verificationError = if ($guestVerified) { "" } else { "VMVerificationFailed" }
+    $verificationStatus = "succeeded"
+    $verificationMessage = (
+        "Ansible configuration, guest identity, SSH policy, restricted sudo, " +
+        "and recovery baseline were verified"
+    )
+    $verificationError = ""
 
     try {
         $systemId = Register-ManagedSystem `
@@ -738,8 +1475,6 @@ for ($index = 0; $index -lt $candidateNames.Count; $index++) {
         if ($registrationMessage.Length -gt 500) {
             $registrationMessage = $registrationMessage.Substring(0, 497) + "..."
         }
-        Add-ProvisioningLog $machineName "dashboard-registration" "failed" `
-            $registrationMessage "RegistrationFailed"
         Write-Warning (
             "$machineName remains running. Do not try to create it again; " +
             "register its existing VM details before using Dashboard VM deletion."
@@ -748,20 +1483,14 @@ for ($index = 0; $index -lt $candidateNames.Count; $index++) {
     }
     Add-ProvisioningLog $machineName "vm-verification" `
         $verificationStatus $verificationMessage $verificationError $systemId
-    Add-ProvisioningLog $machineName "dashboard-registration" "succeeded" `
-        "Managed VM details were saved in the dashboard" "" $systemId
 
-    if (-not $guestVerified) {
-        Write-Error "$machineName is recorded, but boot/SSH/IP verification failed. Review its Dashboard logs before retrying."
-    }
     $createdCount++
     Write-Output (
-        "$machineName booted and verified at $guestIpAddress; VM UUID $vmUuid, " +
-        "$vmMemoryMb MB RAM, $vmCpuCount vCPU. Dashboard system ID: $systemId."
+        "$machineName was configured and verified at $($vmDetails.guest_ip_address); " +
+        "VM UUID $($vmDetails.uuid), recovery baseline UUID " +
+        "$($baseline.snapshot_uuid). Dashboard system ID: $systemId."
     )
-    if ($testAccountVerified -and $testPasswordSet) {
-        Write-Output "Test account 'test' is ready. Its password was entered locally and was not saved."
-    }
+    Write-Output "Test account 'test' is ready. Its password is for local console/su use, not SSH password authentication."
 }
 
 if ($RequestedTargetCount -gt $createdCount) {
@@ -772,4 +1501,10 @@ if ($RequestedTargetCount -gt $createdCount) {
 }
 if ($pendingLogFailures.Count -gt 0) {
     Write-Warning ("Some provisioning logs could not be saved:`n- " + ($pendingLogFailures -join "`n- "))
+}
+} finally {
+    if ($ownsProvisioningMutex) {
+        $provisioningMutex.ReleaseMutex()
+    }
+    $provisioningMutex.Dispose()
 }

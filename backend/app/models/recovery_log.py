@@ -1,9 +1,20 @@
 
+from sqlalchemy import Index, text
+
 from app.extensions import db
 
 
 class RecoveryLog(db.Model):
     __tablename__ = "recovery_log"
+    __table_args__ = (
+        Index(
+            "uq_recovery_log_running_system_id",
+            "system_id",
+            unique=True,
+            postgresql_where=text("recovery_status = 'running'"),
+            sqlite_where=text("recovery_status = 'running'"),
+        ),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
 

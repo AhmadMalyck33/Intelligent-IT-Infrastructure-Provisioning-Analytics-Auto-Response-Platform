@@ -11,8 +11,10 @@ from app.api.errors import api_error
 from app.extensions import db
 from app.models import ProvisioningLog, System
 from app.services.managed_vm_service import (
+    ManagedVMConflict,
     ManagedVMError,
     destroy_managed_vm,
+    inspect_managed_vm_destruction,
     start_managed_vm_provisioner,
 )
 from app.services.system_monitor_service import refresh_registered_systems
@@ -398,34 +400,124 @@ def destroy_registered_virtual_machine(system_id):
             "error": "This system is not a registered, active InfraSecure-managed VM"
         }), 409
 
-    confirmation = request.get_json(silent=True)
-    expected_confirmation = f"DESTROY {machine_name}"
-    if (
-        not isinstance(confirmation, dict)
-        or confirmation.get("confirmation") != expected_confirmation
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "A valid JSON object is required"}), 400
+    dry_run = data.get("dry_run", False)
+    force_discard_evidence = data.get("force_discard_evidence", False)
+    if not isinstance(dry_run, bool) or not isinstance(
+        force_discard_evidence,
+        bool,
     ):
         return jsonify({
-            "error": f"Confirmation must exactly match: {expected_confirmation}"
+            "error": "dry_run and force_discard_evidence must be booleans"
         }), 400
 
+    if not dry_run:
+        expected_confirmation = (
+            f"DESTROY {machine_name} AND DISCARD RETAINED EVIDENCE"
+            if force_discard_evidence
+            else f"DESTROY {machine_name}"
+        )
+        if data.get("confirmation") != expected_confirmation:
+            return jsonify({
+                "error": (
+                    "Confirmation must exactly match: "
+                    f"{expected_confirmation}"
+                )
+            }), 400
+
     execution_id = str(uuid.uuid4())
-    db.session.add(ProvisioningLog(
-        execution_id=execution_id,
-        system_id=system.id,
-        machine_name=machine_name,
-        step_name="vm-destroy",
-        status="started",
-        attempt=1,
-        message="Dashboard-confirmed VM destruction started",
-    ))
-    try:
+
+    def record_checks(plan, include_started=False):
+        for check in plan["checks"]:
+            db.session.add(ProvisioningLog(
+                execution_id=execution_id,
+                system_id=system.id,
+                machine_name=machine_name,
+                step_name=f"vm-destroy-check-{check['name']}",
+                status=check["status"],
+                attempt=1,
+                message=check["message"][:500],
+                error_type=(
+                    "VMDestructionPreflightFailed"
+                    if check["status"] == "failed"
+                    else None
+                ),
+            ))
+        if include_started:
+            db.session.add(ProvisioningLog(
+                execution_id=execution_id,
+                system_id=system.id,
+                machine_name=machine_name,
+                step_name="vm-destroy",
+                status="started",
+                attempt=1,
+                message="Dashboard-confirmed VM destruction started",
+            ))
         db.session.commit()
-    except SQLAlchemyError:
-        db.session.rollback()
-        return jsonify({"error": "Unable to record VM destruction request"}), 500
+
+    if dry_run:
+        try:
+            plan = inspect_managed_vm_destruction(
+                system,
+                force_discard_evidence=force_discard_evidence,
+            )
+            record_checks(plan)
+            db.session.add(ProvisioningLog(
+                execution_id=execution_id,
+                system_id=system.id,
+                machine_name=machine_name,
+                step_name="vm-destroy-dry-run",
+                status="succeeded",
+                attempt=1,
+                message=(
+                    "Dry run completed; no VM or evidence was destroyed"
+                ),
+            ))
+            db.session.commit()
+        except SQLAlchemyError:
+            db.session.rollback()
+            return jsonify({"error": "Unable to record VM destruction checks"}), 500
+        except ManagedVMError:
+            current_app.logger.exception("Managed VM destruction preflight failed")
+            return api_error(
+                "vm_destruction_preflight_failed",
+                "The managed virtual machine could not be inspected.",
+                502,
+            )
+
+        return jsonify({
+            "dry_run": True,
+            **plan,
+        }), 200
 
     try:
-        destroy_managed_vm(machine_name)
+        plan = destroy_managed_vm(
+            system,
+            force_discard_evidence=force_discard_evidence,
+            checks_callback=lambda result: record_checks(
+                result,
+                include_started=result["can_destroy"],
+            ),
+        )
+    except ManagedVMConflict as error:
+        return jsonify({
+            "error": "vm_destruction_blocked",
+            "message": str(error),
+            "checks": error.plan["checks"],
+            "retained_evidence_snapshots": (
+                error.plan["retained_evidence_snapshots"]
+            ),
+            "blockers": [
+                check["message"]
+                for check in error.plan["checks"]
+                if check["status"] == "failed"
+            ],
+        }), 409
+    except SQLAlchemyError:
+        db.session.rollback()
+        return jsonify({"error": "Unable to record VM destruction checks"}), 500
     except ManagedVMError:
         current_app.logger.exception("Managed VM destruction failed")
         db.session.add(ProvisioningLog(
@@ -479,4 +571,10 @@ def destroy_registered_virtual_machine(system_id):
     return jsonify({
         "message": f"Destroyed managed VM {machine_name}; inventory history was retained",
         "system": system_to_dict(system),
+        "checks": plan["checks"],
+        "discarded_evidence_snapshots": (
+            plan["retained_evidence_snapshots"]
+            if force_discard_evidence
+            else []
+        ),
     }), 200

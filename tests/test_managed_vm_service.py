@@ -1,10 +1,14 @@
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from app.extensions import db
+from app.models import System
 from app.services import managed_vm_service
 from app.services.managed_vm_service import ManagedVMError
+from app.services.vm_control import VirtualBoxControl
 
 
 def test_destroy_managed_vm_invokes_only_named_target_in_lab_directory(
@@ -14,29 +18,52 @@ def test_destroy_managed_vm_invokes_only_named_target_in_lab_directory(
 ):
     commands = []
 
-    def fake_run(command, **kwargs):
-        commands.append((command, kwargs))
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+    vm_uuid = "ab013b6b-8465-4c3b-a1f2-2b9f30fcf803"
+    system = System(
+        name="managed-target03",
+        configuration_state={
+            "vagrant_machine": "target03",
+            "vm_uuid": vm_uuid,
+        },
+    )
+
+    def fake_run_vbox(arguments, **kwargs):
+        if arguments[0] == "showvminfo":
+            output = f'UUID="{vm_uuid}"\nVMState="running"\n'
+        else:
+            output = ""
+        return subprocess.CompletedProcess(arguments, 0, stdout=output, stderr="")
+
+    def fake_run_vagrant(arguments, **kwargs):
+        commands.append((arguments, kwargs))
 
     app.config.update({
         "VAGRANT_EXECUTABLE": "vagrant-test",
         "VAGRANT_LAB_DIR": str(tmp_path),
     })
-    monkeypatch.setattr(managed_vm_service.subprocess, "run", fake_run)
+    monkeypatch.setattr(VirtualBoxControl, "run_vbox", fake_run_vbox)
+    monkeypatch.setattr(VirtualBoxControl, "run_vagrant", fake_run_vagrant)
 
     with app.app_context():
-        managed_vm_service.destroy_managed_vm("target03")
+        db.session.add(system)
+        db.session.flush()
+        managed_vm_service.destroy_managed_vm(system)
 
-    command, options = commands[0]
-    assert command == ["vagrant-test", "destroy", "target03", "-f"]
-    assert options["cwd"] == str(tmp_path)
-    assert options["env"]["INFRASURE_ADDITIONAL_TARGETS"] == "2"
+    arguments, options = commands[0]
+    assert arguments == ("destroy", "target03", "-f")
+    assert options["working_directory"] == tmp_path
+    assert options["environment"]["INFRASURE_ADDITIONAL_TARGETS"] == "2"
+    assert len(commands) == 1
 
 
 @pytest.mark.parametrize("machine_name", ["target01", "target71", "../target02"])
 def test_destroy_managed_vm_rejects_machine_outside_allowlist(app, machine_name):
+    system = SimpleNamespace(
+        id=1,
+        configuration_state={"vagrant_machine": machine_name},
+    )
     with app.app_context(), pytest.raises(ManagedVMError):
-        managed_vm_service.destroy_managed_vm(machine_name)
+        managed_vm_service.destroy_managed_vm(system)
 
 
 def test_start_managed_vm_provisioner_opens_fixed_script_in_new_console(
@@ -101,3 +128,30 @@ def test_start_managed_vm_provisioner_rejects_non_windows_host(
 
     with app.app_context(), pytest.raises(ManagedVMError, match="Windows"):
         managed_vm_service.start_managed_vm_provisioner()
+
+
+def test_start_managed_vm_provisioner_refuses_checksum_mismatch(
+    app,
+    monkeypatch,
+    tmp_path,
+):
+    launches = []
+    checksum_path = tmp_path / "provisioner.sha256"
+    checksum_path.write_text("0" * 64, encoding="ascii")
+
+    monkeypatch.setattr(managed_vm_service.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(
+        managed_vm_service,
+        "PROVISIONER_SHA256_PATH",
+        checksum_path,
+    )
+    monkeypatch.setattr(
+        managed_vm_service.subprocess,
+        "Popen",
+        lambda *args, **kwargs: launches.append((args, kwargs)),
+    )
+
+    with app.app_context(), pytest.raises(ManagedVMError, match="integrity check"):
+        managed_vm_service.start_managed_vm_provisioner()
+
+    assert launches == []

@@ -50,23 +50,26 @@ VirtualBox/Vagrant, Kali-hosted Ansible, host-based Splunk, and Ollama.
   benign labels and timestamps; unit tests pass, but no live collection or
   200-event dataset has been verified.
 - Safe, approval-oriented response and recovery components.
-- Multi-machine Ubuntu Vagrant definitions and Ansible configuration for the
-  Kali controller. A capacity-aware PowerShell provisioner preflights
+- Multi-machine Ubuntu Vagrant definitions and a Linux baseline Ansible role.
+  A capacity-aware PowerShell provisioner preflights
   VirtualBox, host-only networking, disk, RAM, Vagrant configuration, and
   available lab addresses, then can create only the resource-safe subset of
   requested VMs. It can be started directly from PowerShell or from the
   Infrastructure dashboard, which opens the same provisioner in a Windows
-  PowerShell window. Verified VMs are registered in the dashboard and
-  dashboard-managed VMs can be destroyed individually with exact confirmation.
-  Ansible configuration of those newly provisioned guests is not yet part of
-  this script.
+  PowerShell window. For each new VM, it runs the role through WSL, verifies
+  SSH policy and guest identity, creates a powered-off recovery baseline,
+  records its UUID, and then registers the VM. Password SSH authentication is
+  disabled while Vagrant key authentication remains enabled. Verified VMs are
+  registered in the dashboard and dashboard-managed VMs can be destroyed
+  individually with exact confirmation.
 
 ## Current limitations
 
 - The capacity-aware provisioner's preflight and 100-request partial-capacity
   plan are verified; an actual new-VM creation and five-machine deployment
-  have not yet been verified. End-to-end Ansible configuration and health
-  verification of newly provisioned guests remain incomplete.
+  have not yet been verified. The new WSL Ansible configuration, SSH/sudo
+  checks, and automatic baseline snapshot workflow are implemented but remain
+  unverified against a live VM.
 - All ten requested technique scenarios are implemented and unit-tested.
   Only T1059.004 had prior lab evidence, from before the latest scenario and
   telemetry changes; none of the current code has been re-run on the target.

@@ -44,6 +44,15 @@ jobs:
         with:
           node-version: "22.14.0"
 
+      - name: Install PowerShell quality modules
+        shell: pwsh
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module -Name Pester -RequiredVersion 5.7.1 `
+            -Scope CurrentUser -Force -ErrorAction Stop
+          Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.23.0 `
+            -Scope CurrentUser -Force -ErrorAction Stop
+
       - name: Install pinned dependencies
         run: |
           mkdir -p reports
@@ -82,6 +91,44 @@ jobs:
           '
           ruby -c infrastructure/Vagrantfile
           ruby -c infrastructure/multi-machine/Vagrantfile
+
+      - name: Validate Vagrantfiles when Vagrant is available
+        shell: bash
+        run: |
+          if command -v vagrant >/dev/null 2>&1; then
+            (cd infrastructure && vagrant validate)
+            (cd infrastructure/multi-machine && vagrant validate)
+          else
+            echo "Vagrant is not installed; skipping Vagrant validation."
+          fi
+
+      - name: Run provisioner Pester tests
+        shell: pwsh
+        run: |
+          $result = Invoke-Pester -Path tests/pester -PassThru
+          if ($result.FailedCount -gt 0) { exit 1 }
+
+      - name: Analyze PowerShell provisioner
+        shell: pwsh
+        run: |
+          $scriptPaths = @(
+            Get-ChildItem -LiteralPath infrastructure -Filter "*.ps1" `
+              -File -Recurse |
+              Select-Object -ExpandProperty FullName
+          )
+          $scriptPaths += @(
+            (Resolve-Path "infrastructure/multi-machine/ProvisioningHelpers.psm1").Path,
+            (Resolve-Path "tests/pester/ProvisioningHelpers.Tests.ps1").Path
+          )
+          $results = @(
+            Invoke-ScriptAnalyzer `
+              -Path $scriptPaths `
+              -Severity Error
+          )
+          if ($results.Count -gt 0) {
+            $results | Format-List
+            exit 1
+          }
 
       - name: Run unit tests with coverage
         run: |

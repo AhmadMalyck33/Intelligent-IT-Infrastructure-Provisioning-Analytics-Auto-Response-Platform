@@ -15,3 +15,13 @@
     state: restarted
   when:
     - ansible_facts.services.get('infrasecure-telemetry.service', {}).get('state', '') == 'running'
+
+- name: Validate sshd configuration
+  ansible.builtin.command:
+    cmd: sshd -t
+  changed_when: false
+
+- name: Reload SSH service
+  ansible.builtin.service:
+    name: ssh
+    state: reloaded

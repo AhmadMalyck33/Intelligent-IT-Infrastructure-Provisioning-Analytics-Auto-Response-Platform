@@ -41,6 +41,7 @@ class Config:
         ("POST", "/api/splunk/search/jobs/<string:sid>/ingest"): (10, 60),
         ("POST", "/api/evaluations/run-labeled"): (3, 60),
         ("POST", "/api/attack-runs/simulate"): (2, 300),
+        ("GET", "/api/attack-runs/<int:attack_run_id>/status"): (60, 60),
         ("POST", "/api/systems/monitor"): (6, 60),
         ("POST", "/api/systems/virtual-machines/provision"): (1, 300),
         ("POST", "/api/splunk/alerts/ssh-invalid-user"): (30, 60),
@@ -100,6 +101,51 @@ class Config:
     )
     AI_RULE_VALIDATION_TIMEOUT_SECONDS = int(
         os.getenv("AI_RULE_VALIDATION_TIMEOUT_SECONDS", "60")
+    )
+
+    # Local VirtualBox and Vagrant operation timeouts.
+    VBOX_SNAPSHOT_TAKE_TIMEOUT_SECONDS = int(
+        os.getenv("VBOX_SNAPSHOT_TAKE_TIMEOUT_SECONDS", "240")
+    )
+    VBOX_SNAPSHOT_RESTORE_TIMEOUT_SECONDS = int(
+        os.getenv("VBOX_SNAPSHOT_RESTORE_TIMEOUT_SECONDS", "240")
+    )
+    VBOX_SNAPSHOT_DELETE_TIMEOUT_SECONDS = int(
+        os.getenv("VBOX_SNAPSHOT_DELETE_TIMEOUT_SECONDS", "120")
+    )
+    VBOX_SNAPSHOT_LIST_TIMEOUT_SECONDS = int(
+        os.getenv("VBOX_SNAPSHOT_LIST_TIMEOUT_SECONDS", "30")
+    )
+    VBOX_INFO_TIMEOUT_SECONDS = int(
+        os.getenv("VBOX_INFO_TIMEOUT_SECONDS", "30")
+    )
+    VAGRANT_HALT_TIMEOUT_SECONDS = int(
+        os.getenv("VAGRANT_HALT_TIMEOUT_SECONDS", "120")
+    )
+    VAGRANT_UP_TIMEOUT_SECONDS = int(
+        os.getenv("VAGRANT_UP_TIMEOUT_SECONDS", "240")
+    )
+    VAGRANT_SSH_TIMEOUT_SECONDS = int(
+        os.getenv("VAGRANT_SSH_TIMEOUT_SECONDS", "60")
+    )
+    VAGRANT_STATUS_TIMEOUT_SECONDS = int(
+        os.getenv("VAGRANT_STATUS_TIMEOUT_SECONDS", "30")
+    )
+    VAGRANT_RESUME_TIMEOUT_SECONDS = int(
+        os.getenv("VAGRANT_RESUME_TIMEOUT_SECONDS", "120")
+    )
+    VAGRANT_DESTROY_TIMEOUT_SECONDS = int(
+        os.getenv("VAGRANT_DESTROY_TIMEOUT_SECONDS", "300")
+    )
+    SNAPSHOT_MIN_FREE_GB = float(
+        os.getenv("SNAPSHOT_MIN_FREE_GB", "10")
+    )
+    RECOVERY_RECONCILER_ON_STARTUP = (
+        os.getenv("RECOVERY_RECONCILER_ON_STARTUP", "false").lower()
+        == "true"
+    )
+    RECOVERY_STALE_MAX_AGE_MINUTES = int(
+        os.getenv("RECOVERY_STALE_MAX_AGE_MINUTES", "60")
     )
 
     # Optional local CPU-only SmolLM2 PEFT LoRA advisory; disabled by default.

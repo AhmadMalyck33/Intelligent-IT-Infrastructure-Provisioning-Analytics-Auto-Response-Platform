@@ -26,6 +26,9 @@
     state: started
     enabled: true
 
+- name: Configure SSH authentication and restricted test-account sudo
+  ansible.builtin.include_tasks: ssh_hardening.yml
+
 - name: Gather service facts for existing telemetry
   ansible.builtin.service_facts:
 

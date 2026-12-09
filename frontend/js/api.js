@@ -131,10 +131,10 @@ window.API = (() => {
             });
         },
 
-        destroyManagedVM(systemId, confirmation) {
+        destroyManagedVM(systemId, options) {
             return request(`/api/systems/${systemId}/virtual-machine`, {
                 method: "DELETE",
-                body: JSON.stringify({ confirmation })
+                body: JSON.stringify(options)
             }, 300000);
         },
 
@@ -147,9 +147,9 @@ window.API = (() => {
             return request("/api/attack-runs/");
         },
 
-        runControlledSimulation(systemId, scenario) {
+        runControlledSimulation(systemId, scenario, wait = false) {
             return request(
-                "/api/attack-runs/simulate",
+                `/api/attack-runs/simulate${wait ? "?wait=true" : ""}`,
                 {
                     method: "POST",
                     body: JSON.stringify({
@@ -159,6 +159,10 @@ window.API = (() => {
                 },
                 600000
             );
+        },
+
+        getAttackRunStatus(attackRunId) {
+            return request(`/api/attack-runs/${attackRunId}/status`);
         },
 
         // Collected security logs

@@ -76,3 +76,38 @@ def test_audit_rules_render_only_existing_cron_and_ssh_paths():
     assert "-w /home/vagrant/.ssh -p wa -k infrasecure_ssh_keys" in rendered
     assert "/home/vagrant/.ssh/authorized_keys" not in rendered
     assert "-w /var/log -p wa -k infrasecure_var_log" in rendered
+
+
+def test_ssh_hardening_validates_dropin_before_reloading_service():
+    ssh_tasks = (
+        ROLE / "tasks" / "ssh_hardening.yml"
+    ).read_text(encoding="utf-8")
+    handlers = (
+        ROLE / "handlers" / "main.yml"
+    ).read_text(encoding="utf-8")
+
+    assert "PasswordAuthentication no" in ssh_tasks
+    assert "KbdInteractiveAuthentication no" in ssh_tasks
+    assert "PermitRootLogin no" in ssh_tasks
+    assert "PubkeyAuthentication yes" in ssh_tasks
+    assert "dest: /etc/ssh/sshd_config.d/60-infrasecure-auth.conf" in ssh_tasks
+    assert "validate: /usr/sbin/sshd -t -f %s" in ssh_tasks
+    assert "cmd: sshd -t" in handlers
+    assert "name: Reload SSH service" in handlers
+    assert handlers.index("name: Validate sshd configuration") < handlers.index(
+        "name: Reload SSH service"
+    )
+
+
+def test_test_account_has_only_the_documented_sudo_command():
+    ssh_tasks = (
+        ROLE / "tasks" / "ssh_hardening.yml"
+    ).read_text(encoding="utf-8")
+    vagrantfile = (
+        ROOT / "infrastructure" / "multi-machine" / "Vagrantfile"
+    ).read_text(encoding="utf-8")
+
+    assert "test ALL=(root) NOPASSWD: /usr/bin/systemctl is-active ssh" in ssh_tasks
+    assert "validate: /usr/sbin/visudo -cf %s" in ssh_tasks
+    assert "gpasswd --delete test sudo" in vagrantfile
+    assert "usermod --append --groups sudo test" not in vagrantfile

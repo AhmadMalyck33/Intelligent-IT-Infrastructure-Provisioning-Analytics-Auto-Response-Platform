@@ -1,8 +1,9 @@
 
 import ipaddress
+from datetime import datetime, timezone
 
-from flask import Blueprint, current_app, request, jsonify
-from sqlalchemy.exc import IntegrityError
+from flask import Blueprint, current_app, request, jsonify, url_for
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.extensions import db
 from app.api.errors import api_error
@@ -14,6 +15,10 @@ from app.services.attack_simulation_service import (
 from app.services.simulation_target_service import (
     UnsupportedSimulationTarget,
     resolve_simulation_target,
+)
+from app.services.attack_run_worker import (
+    run_attack_inline,
+    submit_attack_run,
 )
 
 
@@ -181,6 +186,11 @@ def run_controlled_simulation():
             "error": "Simulation execution is available only locally"
         }), 403
 
+    wait_option = request.args.get("wait", "false").casefold()
+    if wait_option not in {"true", "false"}:
+        return jsonify({"error": "wait must be true or false"}), 400
+    wait_for_completion = wait_option == "true"
+
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
@@ -219,7 +229,7 @@ def run_controlled_simulation():
         }), 404
 
     try:
-        resolve_simulation_target(system)
+        target = resolve_simulation_target(system)
     except UnsupportedSimulationTarget:
         current_app.logger.exception("Unsupported simulation target")
         return api_error(
@@ -243,38 +253,115 @@ def run_controlled_simulation():
         }), 409
 
     try:
-        if scenario == AttackSimulationService.SSH_AUTH_SCENARIO:
-            result = AttackSimulationService.run_single_ssh_auth_failure(system)
-        else:
-            result = AttackSimulationService.run_technique_scenario(
-                system,
-                scenario,
-            )
-    except AttackSimulationError as error:
-        current_app.logger.exception(
-            "Controlled simulation failed for attack run %s",
-            error.attack_run.id,
+        attack_run = AttackSimulationService.prepare_attack_run(
+            system,
+            scenario,
         )
-        return jsonify({
-            "error": "simulation_failed",
-            "message": "The controlled simulation could not be completed.",
-            "attack_run": attack_run_to_dict(error.attack_run),
-            "failure_reason": error.attack_run.failure_reason,
-            "recovery_id": error.recovery_id,
-            "recovery": recovery_summary_to_dict(error.recovery),
-        }), 502
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception("Could not create pending attack run")
+        return api_error(
+            "attack_run_creation_failed",
+            "The controlled simulation could not be queued.",
+            500,
+        )
 
-    recovery = result["recovery"]
+    if wait_for_completion:
+        try:
+            result = run_attack_inline(
+                system,
+                attack_run,
+                scenario,
+                target.virtualbox_name,
+            )
+        except AttackSimulationError as error:
+            current_app.logger.exception(
+                "Controlled simulation failed for attack run %s",
+                error.attack_run.id,
+            )
+            return jsonify({
+                "error": "simulation_failed",
+                "message": "The controlled simulation could not be completed.",
+                "attack_run": attack_run_to_dict(error.attack_run),
+                "failure_reason": error.attack_run.failure_reason,
+                "recovery_id": error.recovery_id,
+                "recovery": recovery_summary_to_dict(error.recovery),
+            }), 502
+        except Exception:
+            current_app.logger.exception(
+                "Controlled simulation worker failed for attack run %s",
+                attack_run.id,
+            )
+            db.session.rollback()
+            attack_run = db.session.get(AttackRun, attack_run.id)
+            if attack_run is not None and attack_run.execution_status in {
+                "pending",
+                "running",
+            }:
+                attack_run.execution_status = "failed"
+                attack_run.failure_reason = "worker_error"
+                attack_run.evidence_status = "execution_unverified"
+                attack_run.completed_at = datetime.now(timezone.utc)
+                attack_run.evidence_details = {
+                    **(attack_run.evidence_details or {}),
+                    "verification_status": "execution_unverified",
+                    "worker_status": "crashed",
+                }
+                db.session.commit()
+            return api_error(
+                "simulation_failed",
+                "The controlled simulation could not be completed.",
+                502,
+            )
+
+        recovery = result["recovery"]
+        return jsonify({
+            "message": (
+                "Scenario execution completed and automatic restoration finished."
+            ),
+            "attack_run": attack_run_to_dict(result["attack_run"]),
+            "logs_collected": len(result["log_samples"]),
+            "splunk_delivery": result["splunk_delivery"],
+            "evidence": result["evidence_details"],
+            "recovery": recovery_to_dict(recovery),
+        }), 201
+
+    app = current_app._get_current_object()
+    accepted_attack_run = attack_run_to_dict(attack_run)
+    status_url = url_for(
+        "attack_runs.get_attack_run_status",
+        attack_run_id=attack_run.id,
+    )
+    try:
+        submit_attack_run(
+            app,
+            attack_run.id,
+            system.id,
+            scenario,
+            target.virtualbox_name,
+        )
+    except RuntimeError:
+        attack_run.execution_status = "failed"
+        attack_run.failure_reason = "worker_error"
+        attack_run.completed_at = datetime.now(timezone.utc)
+        attack_run.evidence_status = "execution_unverified"
+        attack_run.evidence_details = {
+            **(attack_run.evidence_details or {}),
+            "verification_status": "execution_unverified",
+            "worker_status": "unavailable",
+        }
+        db.session.commit()
+        return api_error(
+            "attack_run_worker_unavailable",
+            "The controlled simulation worker is unavailable.",
+            503,
+        )
+
     return jsonify({
-        "message": (
-            "Scenario execution completed and automatic restoration finished."
-        ),
-        "attack_run": attack_run_to_dict(result["attack_run"]),
-        "logs_collected": len(result["log_samples"]),
-        "splunk_delivery": result["splunk_delivery"],
-        "evidence": result["evidence_details"],
-        "recovery": recovery_to_dict(recovery),
-    }), 201
+        "message": "The controlled simulation was accepted for execution.",
+        "attack_run": accepted_attack_run,
+        "status_url": status_url,
+    }), 202
 
 
 # Retrieve all attack runs
@@ -290,6 +377,34 @@ def get_attack_runs():
             attack_run_to_dict(run)
             for run in attack_runs
         ]
+    }), 200
+
+
+@attack_run_bp.route("/<int:attack_run_id>/status", methods=["GET"])
+def get_attack_run_status(attack_run_id):
+    try:
+        requester = ipaddress.ip_address(request.remote_addr or "")
+    except ValueError:
+        return jsonify({
+            "error": "Simulation status is available only locally"
+        }), 403
+    if not requester.is_loopback:
+        return jsonify({
+            "error": "Simulation status is available only locally"
+        }), 403
+
+    attack_run = db.session.get(AttackRun, attack_run_id)
+    if attack_run is None:
+        return jsonify({"error": "Attack run not found"}), 404
+
+    recovery = RecoveryLog.query.filter_by(
+        attack_run_id=attack_run.id,
+    ).order_by(RecoveryLog.id.desc()).first()
+    return jsonify({
+        "status": attack_run.execution_status,
+        "failure_reason": attack_run.failure_reason,
+        "attack_run": attack_run_to_dict(attack_run),
+        "recovery": recovery_to_dict(recovery),
     }), 200
 
 

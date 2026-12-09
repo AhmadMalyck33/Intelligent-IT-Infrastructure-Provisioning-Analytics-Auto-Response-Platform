@@ -53,6 +53,7 @@ def create_recovery_context():
         "target": target,
         "recovery": recovery,
         "snapshot_name": recovery.snapshot_identifier,
+        "snapshot_uuid": "snapshot-test-uuid",
         "snapshot_created": True,
         "restoration_executed": False,
     }
@@ -80,6 +81,7 @@ def test_running_target_is_halted_for_a_cold_snapshot(
             attack_name="Cold snapshot test",
             test_name="cold_snapshot_test",
             execution_status="running",
+            execution_id="0123456789abcdef0123456789abcdef",
         )
         db.session.add(attack_run)
         db.session.commit()
@@ -92,6 +94,7 @@ def test_running_target_is_halted_for_a_cold_snapshot(
             ip_address="192.168.56.32",
         )
         operations = []
+        preflight_steps = []
 
         monkeypatch.setattr(
             AttackRunSnapshotService,
@@ -107,6 +110,22 @@ def test_running_target_is_halted_for_a_cold_snapshot(
             AttackRunSnapshotService,
             "_require_vm_state",
             classmethod(lambda cls, target, expected: None),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_list_snapshots",
+            classmethod(
+                lambda cls, target: (
+                    preflight_steps.append("snapshot-list") or []
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_check_snapshot_disk_space",
+            classmethod(
+                lambda cls, target: preflight_steps.append("disk-space")
+            ),
         )
         def fake_run_vbox(cls, *arguments):
             operations.append(("vbox", arguments))
@@ -153,6 +172,10 @@ def test_running_target_is_halted_for_a_cold_snapshot(
             "take",
             context["snapshot_name"],
         )
+        assert context["snapshot_name"] == (
+            f"InfraSecure-Attack-Run-{attack_run.id}-01234567"
+        )
+        assert preflight_steps == ["snapshot-list", "disk-space"]
         assert "--live" not in operations[1][1]
         assert operations[2] == (
             "vagrant",
@@ -189,6 +212,7 @@ def test_intermediate_vm_state_is_not_reported_as_verified_cleanup(
             attack_name="Snapshot setup failure",
             test_name="snapshot_setup_failure",
             execution_status="running",
+            execution_id="abcdef0123456789abcdef0123456789",
         )
         db.session.add(attack_run)
         db.session.commit()
@@ -231,6 +255,16 @@ def test_intermediate_vm_state_is_not_reported_as_verified_cleanup(
             "_require_vm_state",
             classmethod(lambda cls, target, expected: None),
         )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_list_snapshots",
+            classmethod(lambda cls, target: []),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_check_snapshot_disk_space",
+            classmethod(lambda cls, target: None),
+        )
         def fail_snapshot(cls, *arguments):
             raise AttackSnapshotError("Snapshot operation timed out.")
 
@@ -260,6 +294,135 @@ def test_intermediate_vm_state_is_not_reported_as_verified_cleanup(
         assert recovery.recovery_details["vm_state_after_failure"] == (
             "livesnapshotting"
         )
+
+
+def test_snapshot_name_collision_stops_before_creating_recovery_record(
+    app,
+    monkeypatch,
+):
+    with app.app_context():
+        system = System(
+            name="Snapshot-Test-Target",
+            hostname="infrasecure-target03",
+            ip_address="192.168.56.32",
+            environment="lab",
+            status="active",
+        )
+        db.session.add(system)
+        db.session.commit()
+        attack_run = AttackRun(
+            system_id=system.id,
+            technique_id="T1059.004",
+            technique_name="Unix Shell",
+            attack_name="Snapshot collision test",
+            test_name="snapshot_collision_test",
+            execution_status="running",
+            execution_id="0123456789abcdef0123456789abcdef",
+        )
+        db.session.add(attack_run)
+        db.session.commit()
+        target = SimpleNamespace(
+            machine_name="target03",
+            virtualbox_name="InfraSecure-target03",
+            expected_vm_uuid="test-uuid",
+        )
+        snapshot_name = (
+            f"InfraSecure-Attack-Run-{attack_run.id}-01234567"
+        )
+        commands = []
+
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_inspect_vm",
+            classmethod(lambda cls, target: ("poweroff", "test-uuid")),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_vagrant_state",
+            classmethod(lambda cls, target: "poweroff"),
+        )
+
+        def fake_run_vbox(cls, *arguments):
+            commands.append(arguments)
+            return SimpleNamespace(
+                stdout=(
+                    f'SnapshotName-1-1="{snapshot_name}"\n'
+                    'SnapshotUUID-1-1="existing-snapshot-uuid"\n'
+                )
+            )
+
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_run_vbox",
+            classmethod(fake_run_vbox),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_check_snapshot_disk_space",
+            classmethod(
+                lambda cls, target: pytest.fail(
+                    "Disk checks must not run after a name collision"
+                )
+            ),
+        )
+
+        with pytest.raises(AttackSnapshotError, match="already exists"):
+            AttackRunSnapshotService.begin_for_attack(
+                system,
+                attack_run,
+                target,
+            )
+
+        assert commands == [
+            (
+                "snapshot",
+                "InfraSecure-target03",
+                "list",
+                "--machinereadable",
+            )
+        ]
+        assert RecoveryLog.query.count() == 0
+
+
+def test_insufficient_machine_folder_space_is_a_snapshot_error(
+    app,
+    monkeypatch,
+    tmp_path,
+):
+    from app.services.attack_simulation_service import AttackSimulationService
+
+    target = SimpleNamespace(virtualbox_name="InfraSecure-target03")
+    config_file = tmp_path / "target03.vbox"
+    checked_paths = []
+    monkeypatch.setattr(
+        AttackRunSnapshotService,
+        "_run_vbox",
+        classmethod(
+            lambda cls, *arguments: SimpleNamespace(
+                stdout=f'CfgFile="{config_file}"\n'
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "app.services.attack_run_snapshot_service.shutil.disk_usage",
+        lambda path: (
+            checked_paths.append(path)
+            or SimpleNamespace(free=9 * (1024 ** 3))
+        ),
+    )
+    app.config["SNAPSHOT_MIN_FREE_GB"] = 10
+
+    with app.app_context():
+        with pytest.raises(
+            AttackSnapshotError,
+            match="Insufficient free disk space",
+        ) as error:
+            AttackRunSnapshotService._check_snapshot_disk_space(target)
+
+    assert AttackSimulationService._failure_reason(error.value, "snapshot") == (
+        "snapshot_error"
+    )
+    assert checked_paths == [tmp_path]
 
 
 def test_snapshot_uuid_is_found_in_nested_snapshot_tree(app, monkeypatch):
@@ -379,8 +542,14 @@ def test_acknowledged_hec_deletes_snapshot_only_after_power_state_restore(
     monkeypatch,
 ):
     operations = []
+    snapshot_commands = []
     with app.app_context():
         context = create_recovery_context()
+
+        def record_snapshot_delete(*arguments):
+            operations.append("delete_snapshot")
+            snapshot_commands.append(arguments)
+
         monkeypatch.setattr(
             AttackRunSnapshotService,
             "_restore_snapshot",
@@ -396,7 +565,7 @@ def test_acknowledged_hec_deletes_snapshot_only_after_power_state_restore(
         monkeypatch.setattr(
             AttackRunSnapshotService,
             "_run_vbox",
-            staticmethod(lambda *args: operations.append("delete_snapshot")),
+            staticmethod(record_snapshot_delete),
         )
 
         recovery = AttackRunSnapshotService.restore_after_attack(
@@ -409,6 +578,14 @@ def test_acknowledged_hec_deletes_snapshot_only_after_power_state_restore(
         )
 
         assert operations == ["restore", "power_state", "delete_snapshot"]
+        assert snapshot_commands == [
+            (
+                "snapshot",
+                "InfraSecure-target03",
+                "delete",
+                "snapshot-test-uuid",
+            )
+        ]
         assert recovery.recovery_status == "completed"
         assert recovery.recovery_details["snapshot_retained"] is False
 
@@ -541,6 +718,7 @@ def test_snapshot_restore_returns_to_original_power_state(
         "target": target,
         "original_vm_state": original_state,
         "snapshot_name": "InfraSecure-Attack-Run-test",
+        "snapshot_uuid": "snapshot-test-uuid",
         "marker_created": False,
         "restoration_executed": False,
     }
@@ -603,6 +781,7 @@ def test_live_snapshot_restore_resumes_saved_guest_state(
         "target": target,
         "original_vm_state": "running",
         "snapshot_name": "InfraSecure-Attack-Run-test",
+        "snapshot_uuid": "snapshot-test-uuid",
         "snapshot_includes_memory": True,
         "marker_created": True,
         "marker_path": "/home/vagrant/.infrasecure-restore-check-test",
@@ -656,6 +835,77 @@ def test_live_snapshot_restore_resumes_saved_guest_state(
             "-c",
             "test ! -e /home/vagrant/.infrasecure-restore-check-test",
         ),
+    ]
+
+
+def test_snapshot_restore_uses_the_snapshot_uuid(
+    app,
+    monkeypatch,
+):
+    vbox_commands = []
+    inspected_states = iter(["poweroff", "running"])
+    target = SimpleNamespace(
+        machine_name="target03",
+        virtualbox_name="InfraSecure-target03",
+        expected_vm_uuid="test-vm-uuid",
+    )
+    context = {
+        "target": target,
+        "original_vm_state": "running",
+        "snapshot_name": "InfraSecure-Attack-Run-test",
+        "snapshot_uuid": "test-snapshot-uuid",
+        "marker_created": False,
+        "restoration_executed": False,
+    }
+
+    with app.app_context():
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_inspect_vm",
+            classmethod(
+                lambda cls, target: (
+                    next(inspected_states),
+                    "test-vm-uuid",
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_require_vm_state",
+            classmethod(lambda cls, target, expected: None),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_run_vbox",
+            classmethod(
+                lambda cls, *arguments: vbox_commands.append(arguments)
+            ),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_run_vagrant",
+            classmethod(
+                lambda cls, target, *arguments: SimpleNamespace(stdout="")
+            ),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_verify_guest",
+            classmethod(lambda cls, target: None),
+        )
+
+        AttackRunSnapshotService._restore_snapshot(
+            context,
+            verify_marker=False,
+        )
+
+    assert vbox_commands == [
+        (
+            "snapshot",
+            "InfraSecure-target03",
+            "restore",
+            "test-snapshot-uuid",
+        )
     ]
 
 

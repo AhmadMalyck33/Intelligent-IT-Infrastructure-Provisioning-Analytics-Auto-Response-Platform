@@ -18,6 +18,7 @@ shared key used by a browser client.
 | 3 | 🟡 MEDIUM | `backend/app/api/splunk_routes.py` | 218-252 | The alert callback relied only on the API-wide key instead of having independent webhook authentication. | 8/10 |
 | 4 | 🟡 MEDIUM | `backend/app/services/splunk_service.py` | 132-142, 172-187 | Search-job IDs were interpolated into Splunk REST paths without strict validation. | 8/10 |
 | 5 | 🟡 MEDIUM | `frontend/js/api.js` | 13-25, 39-48 | The shared API key is retained in `sessionStorage` and is readable by same-origin JavaScript, including injected or compromised dashboard code. | 9/10 |
+| 6 | 🟠 HIGH | `infrastructure/Vagrantfile`, `infrastructure/multi-machine/Vagrantfile`, `backend/app/services/managed_vm_service.py` | 11, 37, 15-46 | A writable repository mount exposed backend secrets and let a guest alter the host PowerShell provisioner launched with the API key in its environment. | 9/10 |
 
 ## Findings, fixes, and regression tests
 
@@ -90,6 +91,32 @@ alone. Keep the dashboard and API loopback-only, protect the dashboard against
 XSS, and do not treat the browser key as a boundary against same-origin script
 compromise. For multi-user or remotely reachable use, replace the shared key
 with a backend-held credential or short-lived, user-scoped authentication.
+
+### 6. Guest VMs could access and alter the host project tree — addressed
+
+**Evidence:** Both Vagrant configurations mounted the repository into each
+guest with write access. The project includes `backend/.env`, and the host
+dashboard launches `Invoke-InfraSecureProvision.ps1` with PowerShell's
+`-ExecutionPolicy Bypass` and `INFRASECURE_API_KEY` in its process environment.
+A guest able to modify the mounted script could therefore target the host
+provisioner and its credential.
+
+**Fix:** Both Vagrantfiles now disable synced folders. Guest setup is inline;
+the multi-machine configuration transfers only the selected SSH public key,
+and Ansible's `copy`/`template` tasks transfer their specific role assets from
+the controller when used. Repository searches found no remaining guest-side
+reader of `/workspace/IT-Infrastructure-Platform`, so no broad or replacement
+project copy is needed. Before launching the managed provisioner, the backend
+validates the script's SHA-256 against the committed
+`infrastructure/multi-machine/provisioner.sha256` and refuses to start on a
+missing, malformed, or mismatched digest.
+Existing guests must be reloaded for Vagrant to detach any previously mounted
+folder; editing the configuration alone does not change a running VM.
+
+**Regression tests:** `test_vagrant_shared_folder_security.py` parses the
+synced-folder declarations in both Vagrantfiles and rejects active shares of
+the repository root or known `.env` locations. The managed VM service tests
+verify that a checksum mismatch prevents process launch.
 
 ## Controls verified
 

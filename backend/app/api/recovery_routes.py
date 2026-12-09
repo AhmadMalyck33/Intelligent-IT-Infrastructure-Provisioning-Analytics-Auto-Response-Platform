@@ -9,6 +9,7 @@ from app.api.errors import api_error
 from app.extensions import db
 from app.models import RecoveryLog, AttackRun, System
 from app.services.snapshot_recovery_service import (
+    BaselineRestoreConfirmationRequired,
     RecoveryApprovalRequired,
     RecoveryExecutionError,
     RecoveryRequestError,
@@ -234,12 +235,26 @@ def restore_approved_snapshot():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Request body must be a JSON object"}), 400
+    restore_to_baseline = data.get("restore_to_baseline", False)
+    if not isinstance(restore_to_baseline, bool):
+        return jsonify({"error": "restore_to_baseline must be a boolean"}), 400
 
     try:
         recovery = SnapshotRecoveryService.execute_approved_restore(
             data.get("system_id"),
             data.get("snapshot_identifier"),
             data.get("approval_confirmation"),
+            restore_to_baseline=restore_to_baseline,
+        )
+    except BaselineRestoreConfirmationRequired:
+        current_app.logger.info(
+            "Recovery restore was blocked pending explicit baseline selection"
+        )
+        return api_error(
+            "baseline_restore_confirmation_required",
+            "A retained per-run snapshot exists. Set restore_to_baseline=true "
+            "to explicitly restore the registered baseline.",
+            409,
         )
     except RecoveryApprovalRequired:
         current_app.logger.exception("Recovery approval was rejected")

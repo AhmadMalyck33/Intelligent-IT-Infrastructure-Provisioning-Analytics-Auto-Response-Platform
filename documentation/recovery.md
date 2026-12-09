@@ -22,12 +22,61 @@ the run fails. HEC acknowledgement is only a delivery signal and is never
 treated as proof that the scenario action occurred. Recovery details retain
 the execution ID and explain why a snapshot was kept.
 
+Newly provisioned managed VMs receive the
+`InfraSecure-Recovery-Baseline` only after the Ansible role succeeds and guest
+identity/security checks pass. The provisioner halts the VM, creates and
+verifies the snapshot UUID, restarts and re-verifies the VM, and stores the
+snapshot name and UUID in `System.configuration_state`. It never replaces an
+existing baseline snapshot.
+
+Automatic snapshot names include the attack-run ID and the first eight
+characters of its execution ID, preventing collisions with retained snapshots
+after a database reset. Before snapshot creation, the service refuses to
+proceed if the VM's VirtualBox machine folder has less than
+`SNAPSHOT_MIN_FREE_GB` free (default: 10 GB). To review completed retained
+snapshots older than 30 days, run from `backend`:
+
+```powershell
+python .\scripts\cleanup_retained_snapshots.py --older-than-days 30
+```
+
+This is a dry run. Adding `--apply` prompts for the exact VM name once per VM,
+rechecks the snapshot list, and deletes only matching snapshot UUIDs. The
+corresponding recovery record is retained and marked no longer retained.
+
 These behaviors have unit-test coverage with mocked Vagrant/VirtualBox
 commands, including setup and restoration failure cases. They have **not**
 been verified live as an automatic per-simulation workflow in this code
-revision. That is distinct from the explicitly approved manual `target02`
-restore documented below, which has live guest-verification evidence.
+revision. The historical `target02` restore documented below is not evidence
+that a system is currently eligible for the managed-VM recovery endpoint.
 Fallback reprovisioning is not implemented.
+
+## Crash-safe recovery reconciliation
+
+A recovery record left in `running` after a process or host crash is not proof
+that restoration completed. The database enforces at most one running recovery
+per system with a partial unique index. Concurrent snapshot/recovery requests
+that lose this race return the existing already-running error.
+
+Run the reconciler from `backend` to mark old `running` records as
+`interrupted` and inspect their VirtualBox VM state and any remaining
+`InfraSecure-Attack-Run-*` snapshots:
+
+```powershell
+python .\scripts\reconcile_recoveries.py --max-age-minutes 60
+```
+
+The command records inspection results and timestamps in `recovery_details`.
+It does not restore VMs, delete snapshots, or infer that recovery succeeded.
+Inspection failures are recorded as partial inspection results while the stale
+recovery is still marked `interrupted`. Startup reconciliation is disabled by
+default; it can be enabled with `RECOVERY_RECONCILER_ON_STARTUP=true` and its
+age threshold set with `RECOVERY_STALE_MAX_AGE_MINUTES`.
+
+`abandon_stale_attack_runs.py` keeps its default dry-run behavior. When invoked
+with `--apply`, it first reconciles stale recovery records linked to the
+explicitly selected `--run-id` values, then applies the existing stale-run
+disposition. It still performs no VM restoration or snapshot deletion.
 
 The existing recovery record 1 is a test-only API fixture. Its status says
 `completed`, but its details say `test_only=true` and
@@ -64,28 +113,48 @@ been executed and the VM is powered off.
 ## Guarded restore workflow
 
 The guarded local endpoint is `POST /api/recovery/restore-approved`. It only
-accepts system 5, the verified snapshot name, and this exact confirmation:
+accepts a verified, InfraSecure-managed VirtualBox VM, its registered
+`InfraSecure-Recovery-Baseline` UUID, and a confirmation phrase built from the
+registered VirtualBox VM name:
 
 ```text
-RESTORE InfraSecure-target02 FROM InfraSecure-Recovery-Baseline
+RESTORE InfraSecure-targetNN FROM InfraSecure-Recovery-Baseline
 ```
 
-If invoked after explicit approval, the workflow boots the existing VM without
-provisioning, creates a harmless persistent marker, halts it, restores the
-named snapshot, boots it again, verifies the guest hostname/IP and Vagrant SSH
-commands, verifies that the marker disappeared, and halts the VM. The
-host-only TCP/22 probe is not required because Vagrant SSH uses the VM's
-forwarded management path. It records each result; a database record by itself
-is not treated as proof.
+If any `InfraSecure-Attack-Run-*` snapshot remains on that VM, restore is
+refused unless the caller explicitly includes `"restore_to_baseline": true`.
+This does not permit restoring a per-run snapshot; only the registered
+baseline can be restored. The endpoint verifies VM UUID, power state, Vagrant
+status, and the nested snapshot list before execution. It then boots the
+existing VM without provisioning, creates a harmless persistent marker, halts
+it, restores the stored baseline UUID, boots it again, verifies guest
+hostname/IP and Vagrant SSH access, verifies that the marker disappeared, and
+halts the VM. The host-only TCP/22 probe is not required because Vagrant SSH
+uses the VM's forwarded management path. A database record by itself is not
+treated as proof.
+
+Example request (replace the VM name, system ID, and phrase for the selected
+managed system):
+
+```json
+{
+  "system_id": 123,
+  "snapshot_identifier": "InfraSecure-Recovery-Baseline",
+  "approval_confirmation": "RESTORE InfraSecure-target03 FROM InfraSecure-Recovery-Baseline",
+  "restore_to_baseline": true
+}
+```
 
 The endpoint must not be invoked until the user separately approves restoring
-this exact VM and snapshot. The approved restore verified:
+the exact selected VM and baseline. The historical approved restore verified:
 
 1. The VM was powered off and the named snapshot existed.
 2. The exact confirmation phrase and a loopback API client were required.
 3. Only that snapshot was restored. Marker removal, hostname, private IP,
    Vagrant SSH access, and powered-off cleanup were verified.
 
-Recovery has been **executed and guest-verified** in the isolated lab.
-Record 2 is `completed`, with the original host-only probe timeout retained
-for audit context. A new restore attempt is not required.
+Recovery record 2 documents a historical **executed and guest-verified**
+restore in the isolated lab, with the original host-only probe timeout retained
+for audit context. That old target is not eligible for the generalized
+endpoint unless it is registered as a verified managed VM with a matching
+baseline UUID. A new historical restore attempt is not required.

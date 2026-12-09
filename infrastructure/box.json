@@ -1,0 +1,7 @@
+{
+  "name": "bento/ubuntu-24.04",
+  "version": "202510.26.0",
+  "architecture": "amd64",
+  "checksum_type": "sha256",
+  "checksum": "14ae82e423c270d1c03907faf90691b0fbd673b16bfc369a949808e4e6991b82"
+}

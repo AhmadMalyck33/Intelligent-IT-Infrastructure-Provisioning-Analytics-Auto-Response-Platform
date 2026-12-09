@@ -1,7 +1,130 @@
 
+import subprocess
+
 from app.services import system_monitor_service
 from app.api import system_routes
-from app.models import ProvisioningLog
+from app.extensions import db
+from app.models import AttackRun, ProvisioningLog, RecoveryLog
+from app.services.vm_control import VirtualBoxControl
+
+
+_REGISTERED_VM_UUID = "ab013b6b-8465-4c3b-a1f2-2b9f30fcf803"
+
+
+def _successful_destroy_plan(machine_name, force_discard_evidence=False):
+    snapshots = []
+    checks = [
+        {
+            "name": "virtualbox-identity",
+            "status": "succeeded",
+            "passed": True,
+            "message": "VirtualBox VM UUID matches the registered UUID.",
+        },
+        {
+            "name": "running-recovery",
+            "status": "succeeded",
+            "passed": True,
+            "message": "No recovery operation is running.",
+        },
+        {
+            "name": "running-attack",
+            "status": "succeeded",
+            "passed": True,
+            "message": "No attack run is running.",
+        },
+        {
+            "name": "snapshot-inventory",
+            "status": "succeeded",
+            "passed": True,
+            "message": "VirtualBox snapshot inventory was read successfully.",
+        },
+        {
+            "name": "retained-evidence-snapshots",
+            "status": "succeeded",
+            "passed": True,
+            "message": "No retained evidence snapshots were found.",
+        },
+    ]
+    return {
+        "machine_name": machine_name,
+        "vm_name": f"InfraSecure-{machine_name}",
+        "expected_vm_uuid": _REGISTERED_VM_UUID,
+        "observed_vm_uuid": _REGISTERED_VM_UUID,
+        "vm_state": "running",
+        "retained_evidence_snapshots": snapshots,
+        "running_recovery_ids": [],
+        "running_attack_run_ids": [],
+        "force_discard_evidence": force_discard_evidence,
+        "can_destroy": True,
+        "checks": checks,
+        "would_destroy": {
+            "machine_name": machine_name,
+            "virtualbox_name": f"InfraSecure-{machine_name}",
+            "vm_uuid": _REGISTERED_VM_UUID,
+            "virtual_disk": True,
+            "retained_evidence_snapshots": snapshots,
+        },
+    }
+
+
+def _mock_successful_destroy(monkeypatch, calls):
+    def fake_destroy(system, force_discard_evidence=False, checks_callback=None):
+        machine_name = system.configuration_state["vagrant_machine"]
+        plan = _successful_destroy_plan(machine_name, force_discard_evidence)
+        if checks_callback:
+            checks_callback(plan)
+        calls.append(machine_name)
+        return plan
+
+    monkeypatch.setattr(system_routes, "destroy_managed_vm", fake_destroy)
+
+
+def _create_managed_system(client, machine_name, vm_uuid=_REGISTERED_VM_UUID):
+    machine_number = int(machine_name.removeprefix("target"))
+    response = client.post("/api/systems/", json={
+        "name": f"Managed-{machine_name}",
+        "hostname": f"infrasecure-{machine_name}",
+        "ip_address": f"192.168.56.{29 + machine_number}",
+        "configuration_state": {
+            "managed_by": "infrasecure-provisioner",
+            "vagrant_machine": machine_name,
+            "virtual_machine_state": "running",
+            "vm_uuid": vm_uuid,
+        },
+    })
+    assert response.status_code in (200, 201)
+    return response.get_json()["system"]["id"]
+
+
+def _mock_virtualbox_destroy_tools(
+    monkeypatch,
+    observed_uuid=_REGISTERED_VM_UUID,
+    snapshot_output="",
+):
+    vagrant_calls = []
+
+    def fake_run_vbox(arguments, **kwargs):
+        if arguments[0] == "showvminfo":
+            output = (
+                f'UUID="{observed_uuid}"\n'
+                'VMState="running"\n'
+            )
+        else:
+            output = snapshot_output
+        return subprocess.CompletedProcess(
+            arguments,
+            0,
+            stdout=output,
+            stderr="",
+        )
+
+    def fake_run_vagrant(arguments, **kwargs):
+        vagrant_calls.append(arguments)
+        return subprocess.CompletedProcess(arguments, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(VirtualBoxControl, "run_vbox", fake_run_vbox)
+    monkeypatch.setattr(VirtualBoxControl, "run_vagrant", fake_run_vagrant)
+    return vagrant_calls
 
 
 def test_dashboard_cors_allows_local_dashboard_ports(client):
@@ -203,15 +326,12 @@ def test_destroy_managed_vm_requires_exact_confirmation(client, monkeypatch):
             "managed_by": "infrasecure-provisioner",
             "vagrant_machine": "target02",
             "virtual_machine_state": "running",
+            "vm_uuid": _REGISTERED_VM_UUID,
         },
     })
     system_id = created.get_json()["system"]["id"]
     destroy_calls = []
-    monkeypatch.setattr(
-        system_routes,
-        "destroy_managed_vm",
-        lambda machine_name: destroy_calls.append(machine_name),
-    )
+    _mock_successful_destroy(monkeypatch, destroy_calls)
 
     response = client.delete(
         f"/api/systems/{system_id}/virtual-machine",
@@ -229,11 +349,7 @@ def test_destroy_vm_rejects_unmanaged_system(client, monkeypatch):
     })
     system_id = created.get_json()["system"]["id"]
     destroy_calls = []
-    monkeypatch.setattr(
-        system_routes,
-        "destroy_managed_vm",
-        lambda machine_name: destroy_calls.append(machine_name),
-    )
+    _mock_successful_destroy(monkeypatch, destroy_calls)
 
     response = client.delete(
         f"/api/systems/{system_id}/virtual-machine",
@@ -253,15 +369,12 @@ def test_destroy_managed_vm_retains_inventory_record(client, monkeypatch):
             "managed_by": "infrasecure-provisioner",
             "vagrant_machine": "target03",
             "virtual_machine_state": "running",
+            "vm_uuid": _REGISTERED_VM_UUID,
         },
     })
     system_id = created.get_json()["system"]["id"]
     destroy_calls = []
-    monkeypatch.setattr(
-        system_routes,
-        "destroy_managed_vm",
-        lambda machine_name: destroy_calls.append(machine_name),
-    )
+    _mock_successful_destroy(monkeypatch, destroy_calls)
 
     response = client.delete(
         f"/api/systems/{system_id}/virtual-machine",
@@ -311,11 +424,14 @@ def test_destroy_managed_vm_failure_keeps_inventory_active(
             "managed_by": "infrasecure-provisioner",
             "vagrant_machine": "target04",
             "virtual_machine_state": "running",
+            "vm_uuid": _REGISTERED_VM_UUID,
         },
     })
     system_id = created.get_json()["system"]["id"]
 
-    def fail_destroy(machine_name):
+    def fail_destroy(system, force_discard_evidence=False, checks_callback=None):
+        if checks_callback:
+            checks_callback(_successful_destroy_plan("target04"))
         raise system_routes.ManagedVMError(
             "C:\\private\\vagrant.exe destroy target04\n"
             "Traceback (most recent call last):\n"
@@ -345,6 +461,162 @@ def test_destroy_managed_vm_failure_keeps_inventory_active(
         step_name="vm-destroy",
     ).all()
     assert [log.status for log in destroy_logs] == ["started", "failed"]
+
+
+def test_destroy_vm_refuses_virtualbox_uuid_mismatch(client, monkeypatch):
+    mismatched_uuid = "bc013b6b-8465-4c3b-a1f2-2b9f30fcf803"
+    system_id = _create_managed_system(client, "target05")
+    vagrant_calls = _mock_virtualbox_destroy_tools(
+        monkeypatch,
+        observed_uuid=mismatched_uuid,
+    )
+
+    response = client.delete(
+        f"/api/systems/{system_id}/virtual-machine",
+        json={"confirmation": "DESTROY target05"},
+    )
+
+    assert response.status_code == 409
+    assert "UUID does not match" in response.get_json()["blockers"][0]
+    assert vagrant_calls == []
+    identity_log = ProvisioningLog.query.filter_by(
+        system_id=system_id,
+        step_name="vm-destroy-check-virtualbox-identity",
+    ).one()
+    assert identity_log.status == "failed"
+
+
+def test_destroy_vm_refuses_while_recovery_is_running(client, monkeypatch):
+    system_id = _create_managed_system(client, "target06")
+    db.session.add(RecoveryLog(
+        system_id=system_id,
+        recovery_type="snapshot",
+        recovery_method="restore",
+        recovery_status="running",
+    ))
+    db.session.commit()
+    vagrant_calls = _mock_virtualbox_destroy_tools(monkeypatch)
+
+    response = client.delete(
+        f"/api/systems/{system_id}/virtual-machine",
+        json={
+            "confirmation": (
+                "DESTROY target06 AND DISCARD RETAINED EVIDENCE"
+            ),
+            "force_discard_evidence": True,
+        },
+    )
+
+    assert response.status_code == 409
+    assert any("recovery record" in message for message in response.get_json()["blockers"])
+    assert vagrant_calls == []
+    recovery_log = ProvisioningLog.query.filter_by(
+        system_id=system_id,
+        step_name="vm-destroy-check-running-recovery",
+    ).one()
+    assert recovery_log.status == "failed"
+
+
+def test_destroy_vm_refuses_while_attack_run_is_running(client, monkeypatch):
+    system_id = _create_managed_system(client, "target07")
+    db.session.add(AttackRun(
+        system_id=system_id,
+        technique_id="T1003",
+        technique_name="Credential Access",
+        execution_status="running",
+    ))
+    db.session.commit()
+    vagrant_calls = _mock_virtualbox_destroy_tools(monkeypatch)
+
+    response = client.delete(
+        f"/api/systems/{system_id}/virtual-machine",
+        json={"confirmation": "DESTROY target07"},
+    )
+
+    assert response.status_code == 409
+    assert any("attack run" in message for message in response.get_json()["blockers"])
+    assert vagrant_calls == []
+
+
+def test_destroy_vm_requires_explicit_confirmation_to_discard_snapshots(
+    client,
+    monkeypatch,
+):
+    snapshot_name = "InfraSecure-Attack-Run-31-abc12345"
+    snapshot_output = (
+        'SnapshotName="InfraSecure-Recovery-Baseline"\n'
+        'SnapshotUUID="11111111-1111-1111-1111-111111111111"\n'
+        f'SnapshotName-1-2="{snapshot_name}"\n'
+        'SnapshotUUID-1-2="22222222-2222-2222-2222-222222222222"\n'
+    )
+    system_id = _create_managed_system(client, "target08")
+    vagrant_calls = _mock_virtualbox_destroy_tools(
+        monkeypatch,
+        snapshot_output=snapshot_output,
+    )
+
+    refused = client.delete(
+        f"/api/systems/{system_id}/virtual-machine",
+        json={"confirmation": "DESTROY target08"},
+    )
+
+    assert refused.status_code == 409
+    assert refused.get_json()["retained_evidence_snapshots"] == [snapshot_name]
+    assert vagrant_calls == []
+
+    approved_confirmation = (
+        "DESTROY target08 AND DISCARD RETAINED EVIDENCE"
+    )
+    approved = client.delete(
+        f"/api/systems/{system_id}/virtual-machine",
+        json={
+            "confirmation": approved_confirmation,
+            "force_discard_evidence": True,
+        },
+    )
+
+    assert approved.status_code == 200
+    assert approved.get_json()["discarded_evidence_snapshots"] == [snapshot_name]
+    assert vagrant_calls == [("destroy", "target08", "-f")]
+    evidence_log = ProvisioningLog.query.filter_by(
+        system_id=system_id,
+        step_name="vm-destroy-check-retained-evidence-snapshots",
+    ).order_by(ProvisioningLog.id.desc()).first()
+    assert evidence_log.status == "succeeded"
+    assert snapshot_name in evidence_log.message
+
+
+def test_destroy_dry_run_reports_plan_without_destroying_vm(client, monkeypatch):
+    snapshot_output = (
+        'SnapshotName-1="InfraSecure-Attack-Run-42-abc12345"\n'
+        'SnapshotUUID-1="33333333-3333-3333-3333-333333333333"\n'
+    )
+    system_id = _create_managed_system(client, "target09")
+    vagrant_calls = _mock_virtualbox_destroy_tools(
+        monkeypatch,
+        snapshot_output=snapshot_output,
+    )
+
+    response = client.delete(
+        f"/api/systems/{system_id}/virtual-machine",
+        json={"dry_run": True},
+    )
+
+    assert response.status_code == 200
+    plan = response.get_json()
+    assert plan["dry_run"] is True
+    assert plan["can_destroy"] is False
+    assert plan["would_destroy"]["virtual_disk"] is True
+    assert plan["retained_evidence_snapshots"] == [
+        "InfraSecure-Attack-Run-42-abc12345"
+    ]
+    assert vagrant_calls == []
+    check_logs = ProvisioningLog.query.filter(
+        ProvisioningLog.system_id == system_id,
+        ProvisioningLog.step_name.like("vm-destroy-check-%"),
+    ).all()
+    assert len(check_logs) == 5
+
 
 def test_create_system_without_name(client):
     response = client.post("/api/systems/", json={

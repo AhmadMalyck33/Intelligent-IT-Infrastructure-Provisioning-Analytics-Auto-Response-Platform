@@ -2,7 +2,9 @@ import json
 import re
 import shlex
 import subprocess
+import time
 from datetime import datetime, timezone
+from threading import Event
 
 import pytest
 from sqlalchemy import text
@@ -282,7 +284,7 @@ def test_safe_shell_simulation_records_verified_run_logs_and_splunk_ack(
         acknowledge_event,
     )
 
-    response = client.post("/api/attack-runs/simulate", json={
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
         "system_id": system_id,
         "scenario": "safe_shell_telemetry",
     })
@@ -351,7 +353,7 @@ def test_missing_marker_is_recorded_without_claiming_scenario_failure(
         with_event=False,
     )
 
-    response = client.post("/api/attack-runs/simulate", json={
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
         "system_id": system_id,
         "scenario": "safe_shell_telemetry",
     })
@@ -415,7 +417,7 @@ def test_single_ssh_auth_failure_is_recorded_without_false_mitre_mapping(
         lambda *args, **kwargs: {"status": "acknowledged"},
     )
 
-    response = client.post("/api/attack-runs/simulate", json={
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
         "system_id": system_id,
         "scenario": "single_ssh_auth_failure",
     })
@@ -460,7 +462,7 @@ def test_missing_ssh_auth_log_does_not_claim_telemetry_verification(
         with_event=False,
     )
 
-    response = client.post("/api/attack-runs/simulate", json={
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
         "system_id": system_id,
         "scenario": "single_ssh_auth_failure",
     })
@@ -518,7 +520,7 @@ def test_action_specific_auditd_evidence_is_correlated_and_deduplicated(
         ),
     )
 
-    response = client.post("/api/attack-runs/simulate", json={
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
         "system_id": system_id,
         "scenario": "account_discovery",
     })
@@ -582,7 +584,7 @@ def test_action_audit_evidence_is_partial_when_signature_does_not_match(
         lambda *args, **kwargs: {"status": "acknowledged"},
     )
 
-    response = client.post("/api/attack-runs/simulate", json={
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
         "system_id": system_id,
         "scenario": "account_discovery",
     })
@@ -629,7 +631,7 @@ def test_unrelated_host_audit_event_does_not_verify_scenario(
         lambda *args, **kwargs: {"status": "acknowledged"},
     )
 
-    response = client.post("/api/attack-runs/simulate", json={
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
         "system_id": system_id,
         "scenario": "account_discovery",
     })
@@ -731,7 +733,7 @@ def test_hec_failure_does_not_undo_verified_simulation(
         reject_event,
     )
 
-    response = client.post("/api/attack-runs/simulate", json={
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
         "system_id": system_id,
         "scenario": "safe_shell_telemetry",
     })
@@ -764,7 +766,7 @@ def test_managed_target_uses_its_vagrant_machine_and_environment(
         lambda *args, **kwargs: {"status": "acknowledged"},
     )
 
-    response = client.post("/api/attack-runs/simulate", json={
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
         "system_id": system_id,
         "scenario": "safe_shell_telemetry",
     })
@@ -785,7 +787,7 @@ def test_destroyed_managed_target_is_not_simulation_eligible(client):
         virtual_machine_state="destroyed",
     )
 
-    response = client.post("/api/attack-runs/simulate", json={
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
         "system_id": system_id,
         "scenario": "safe_shell_telemetry",
     })
@@ -795,7 +797,7 @@ def test_destroyed_managed_target_is_not_simulation_eligible(client):
 
 def test_simulation_rejects_non_loopback_request(client):
     response = client.post(
-        "/api/attack-runs/simulate",
+        "/api/attack-runs/simulate?wait=true",
         json={
             "system_id": 1,
             "scenario": "safe_shell_telemetry",
@@ -809,7 +811,7 @@ def test_simulation_rejects_non_loopback_request(client):
 def test_simulation_rejects_target_outside_first_supported_lab_ip(client):
     system_id = create_lab_target(client, ip_address="192.168.56.31")
 
-    response = client.post("/api/attack-runs/simulate", json={
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
         "system_id": system_id,
         "scenario": "safe_shell_telemetry",
     })
@@ -820,7 +822,7 @@ def test_simulation_rejects_target_outside_first_supported_lab_ip(client):
 def test_simulation_rejects_unknown_scenario(client):
     system_id = create_lab_target(client)
 
-    response = client.post("/api/attack-runs/simulate", json={
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
         "system_id": system_id,
         "scenario": "arbitrary_command",
     })
@@ -911,7 +913,7 @@ def test_technique_scenario_records_metadata_and_cleanup(
         lambda *args, **kwargs: {"status": "acknowledged"},
     )
 
-    response = client.post("/api/attack-runs/simulate", json={
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
         "system_id": system_id,
         "scenario": scenario,
     })
@@ -998,7 +1000,7 @@ def test_recovery_lock_failure_reason_is_persisted(
         "begin_for_attack",
         staticmethod(reject_lock),
     )
-    response = client.post("/api/attack-runs/simulate", json={
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
         "system_id": system_id,
         "scenario": "safe_shell_telemetry",
     })
@@ -1036,7 +1038,7 @@ def test_restoration_failure_reason_is_persisted(
         "restore_after_attack",
         staticmethod(fail_restoration),
     )
-    response = client.post("/api/attack-runs/simulate", json={
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
         "system_id": system_id,
         "scenario": "safe_shell_telemetry",
     })
@@ -1124,3 +1126,55 @@ def test_vagrant_failure_includes_bounded_command_output(
             target,
             20,
         )
+
+
+def test_attack_status_stays_running_until_snapshot_recovery_finishes(
+    app,
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    system_id = create_lab_target(client)
+    install_vagrant_mock(monkeypatch, app, tmp_path)
+    original_restore = AttackRunSnapshotService.restore_after_attack
+    restoration_started = Event()
+    release_restoration = Event()
+
+    def wait_during_restoration(context, splunk_delivery):
+        restoration_started.set()
+        assert release_restoration.wait(5)
+        return original_restore(context, splunk_delivery)
+
+    monkeypatch.setattr(
+        AttackRunSnapshotService,
+        "restore_after_attack",
+        staticmethod(wait_during_restoration),
+    )
+
+    response = client.post("/api/attack-runs/simulate", json={
+        "system_id": system_id,
+        "scenario": "safe_shell_telemetry",
+    })
+    assert response.status_code == 202
+    attack_run_id = response.get_json()["attack_run"]["id"]
+
+    try:
+        assert restoration_started.wait(5)
+        progress = client.get(
+            f"/api/attack-runs/{attack_run_id}/status"
+        ).get_json()
+        assert progress["status"] == "running"
+        assert progress["recovery"]["recovery_status"] == "running"
+    finally:
+        release_restoration.set()
+
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        progress = client.get(
+            f"/api/attack-runs/{attack_run_id}/status"
+        ).get_json()
+        if progress["status"] == "completed":
+            break
+        time.sleep(0.02)
+    assert progress["status"] == "completed"
+    assert progress["recovery"]["recovery_status"] == "completed"

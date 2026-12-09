@@ -13,21 +13,26 @@ if str(BACKEND_PATH) not in sys.path:
 from app import create_app
 from app.extensions import db
 from app.models import AttackRun, LogSample
+from app.services.recovery_reconciler import reconcile_stale_recoveries
 
 
 STALE_STATUSES = frozenset({"pending", "running"})
 
 
 def parse_run_id(value):
+    return parse_positive_integer(value, "run ID")
+
+
+def parse_positive_integer(value, label):
     try:
         run_id = int(value)
     except (TypeError, ValueError) as error:
         raise argparse.ArgumentTypeError(
-            "run ID must be a positive integer"
+            f"{label} must be a positive integer"
         ) from error
     if run_id < 1:
         raise argparse.ArgumentTypeError(
-            "run ID must be a positive integer"
+            f"{label} must be a positive integer"
         )
     return run_id
 
@@ -50,6 +55,18 @@ def build_parser():
         "--apply",
         action="store_true",
         help="Persist the reviewed status and reason changes.",
+    )
+    parser.add_argument(
+        "--max-age-minutes",
+        type=lambda value: parse_positive_integer(
+            value,
+            "maximum age",
+        ),
+        default=60,
+        help=(
+            "Minimum age for related running recoveries to reconcile when "
+            "--apply is used (default: 60)."
+        ),
     )
     return parser
 
@@ -113,6 +130,16 @@ def main(argv=None):
         if not args.apply:
             print("Dry run only. No database rows were changed.")
             return 0
+
+        reconciliation = reconcile_stale_recoveries(
+            args.max_age_minutes,
+            attack_run_ids=args.run_id,
+        )
+        print(
+            "Reconciled "
+            f"{reconciliation['reconciled_count']} related stale recovery "
+            "record(s); no VM restore or snapshot deletion was performed."
+        )
 
         for run, reason in planned:
             reason_line = f"[Abandoned disposition] {reason}"

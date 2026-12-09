@@ -1,3 +1,4 @@
+import math
 import os
 import re
 import shlex
@@ -7,9 +8,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from flask import current_app
+from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
 from app.models import RecoveryLog
+from app.services.vm_control import VMControlError, VirtualBoxControl
 
 
 class AttackSnapshotError(RuntimeError):
@@ -47,7 +50,27 @@ class AttackRunSnapshotService:
                 "Vagrant and VirtualBox report different target VM states."
             )
 
-        snapshot_name = f"InfraSecure-Attack-Run-{attack_run.id}"
+        execution_id = attack_run.execution_id
+        if (
+            not isinstance(execution_id, str)
+            or re.fullmatch(r"[0-9a-f]{32}", execution_id) is None
+        ):
+            raise AttackSnapshotError(
+                "The attack run has no valid execution ID for snapshot naming."
+            )
+        snapshot_name = (
+            f"InfraSecure-Attack-Run-{attack_run.id}-{execution_id[:8]}"
+        )
+        if any(
+            snapshot["name"] == snapshot_name
+            for snapshot in cls._list_snapshots(target)
+        ):
+            raise AttackSnapshotError(
+                f"A snapshot named '{snapshot_name}' already exists; "
+                "refusing to create another."
+            )
+        cls._check_snapshot_disk_space(target)
+
         snapshot_includes_memory = False
         marker_path = (
             f"/home/vagrant/.infrasecure-restore-check-{attack_run.id}"
@@ -78,7 +101,19 @@ class AttackRunSnapshotService:
             },
         )
         db.session.add(recovery)
-        db.session.commit()
+        try:
+            db.session.commit()
+        except IntegrityError as error:
+            db.session.rollback()
+            if RecoveryLog.query.filter_by(
+                system_id=system.id,
+                recovery_status="running",
+            ).first():
+                raise AttackSnapshotError(
+                    "A snapshot or recovery operation is already running "
+                    "for this VM."
+                ) from error
+            raise
 
         context = {
             "target": target,
@@ -290,11 +325,12 @@ class AttackRunSnapshotService:
             snapshot_cleanup_error = None
             if acknowledged:
                 try:
+                    snapshot_uuid = cls._snapshot_uuid(context)
                     cls._run_vbox(
                         "snapshot",
                         context["target"].virtualbox_name,
                         "delete",
-                        context["snapshot_name"],
+                        snapshot_uuid,
                     )
                     snapshot_retained = False
                 except AttackSnapshotError as error:
@@ -390,6 +426,7 @@ class AttackRunSnapshotService:
     @classmethod
     def _restore_snapshot(cls, context, verify_marker):
         target = context["target"]
+        snapshot_uuid = cls._snapshot_uuid(context)
         state, vm_uuid = cls._inspect_vm(target)
         if (
             target.expected_vm_uuid
@@ -405,7 +442,7 @@ class AttackRunSnapshotService:
             "snapshot",
             target.virtualbox_name,
             "restore",
-            context["snapshot_name"],
+            snapshot_uuid,
         )
         context["restoration_executed"] = True
         restored_state, restored_vm_uuid = cls._inspect_vm(target)
@@ -460,6 +497,17 @@ class AttackRunSnapshotService:
             cls._require_vm_state(context["target"], "poweroff")
 
     @classmethod
+    def _snapshot_uuid(cls, context):
+        snapshot_uuid = context.get("snapshot_uuid")
+        if not snapshot_uuid:
+            snapshot_uuid = cls._find_snapshot_uuid(
+                context["target"],
+                context["snapshot_name"],
+            )
+            context["snapshot_uuid"] = snapshot_uuid
+        return snapshot_uuid
+
+    @classmethod
     def _verify_guest(cls, target):
         output = cls._run_vagrant(
             target,
@@ -489,17 +537,17 @@ class AttackRunSnapshotService:
             target,
             "status",
             target.machine_name,
+            "--machine-readable",
         ).stdout
-        match = re.search(
-            rf"\b{re.escape(target.machine_name)}\s+(running|poweroff)\b",
+        state = VirtualBoxControl.parse_vagrant_status(
             output,
-            re.IGNORECASE,
+            target.machine_name,
         )
-        if match is None:
+        if state not in {"running", "poweroff"}:
             raise AttackSnapshotError(
                 "Vagrant could not verify the target VM power state."
             )
-        return match.group(1).lower()
+        return state
 
     @classmethod
     def _inspect_vm(cls, target):
@@ -533,100 +581,97 @@ class AttackRunSnapshotService:
 
     @classmethod
     def _find_snapshot_uuid(cls, target, snapshot_name):
+        for snapshot in cls._list_snapshots(target):
+            if snapshot["name"] == snapshot_name and snapshot["uuid"]:
+                return snapshot["uuid"]
+        raise AttackSnapshotError(
+            "VirtualBox did not list the newly created baseline snapshot."
+        )
+
+    @classmethod
+    def _list_snapshots(cls, target):
         output = cls._run_vbox(
             "snapshot",
             target.virtualbox_name,
             "list",
             "--machinereadable",
         ).stdout
-        names = {}
-        uuids = {}
-        for line in output.splitlines():
-            name_match = re.fullmatch(
-                r'SnapshotName(?:-(\d+(?:-\d+)*))?="([^"]+)"',
-                line,
-            )
-            uuid_match = re.fullmatch(
-                r'SnapshotUUID(?:-(\d+(?:-\d+)*))?="([^"]+)"',
-                line,
-            )
-            if name_match:
-                names[name_match.group(1) or "0"] = name_match.group(2)
-            elif uuid_match:
-                uuids[uuid_match.group(1) or "0"] = uuid_match.group(2)
+        return VirtualBoxControl.parse_snapshot_list(output)
 
-        for index, name in names.items():
-            if name == snapshot_name and index in uuids:
-                return uuids[index]
-        raise AttackSnapshotError(
-            "VirtualBox did not list the newly created baseline snapshot."
+    @classmethod
+    def _check_snapshot_disk_space(cls, target):
+        vm_info = cls._run_vbox(
+            "showvminfo",
+            target.virtualbox_name,
+            "--machinereadable",
+        ).stdout
+        config_file = re.search(
+            r'^CfgFile="([^"]+)"$',
+            vm_info,
+            re.MULTILINE,
         )
+        if config_file is None:
+            raise AttackSnapshotError(
+                "VirtualBox did not report the VM machine-folder path."
+            )
+
+        config_path = config_file.group(1).replace(r'\"', '"')
+        config_path = config_path.replace("\\\\", "\\")
+        machine_folder = Path(config_path).parent
+        if not machine_folder.is_dir():
+            raise AttackSnapshotError(
+                "The VirtualBox VM machine folder is unavailable."
+            )
+
+        minimum_free_gb = current_app.config.get(
+            "SNAPSHOT_MIN_FREE_GB",
+            10,
+        )
+        if (
+            isinstance(minimum_free_gb, bool)
+            or not isinstance(minimum_free_gb, (int, float))
+            or not math.isfinite(minimum_free_gb)
+            or minimum_free_gb < 0
+        ):
+            raise AttackSnapshotError(
+                "The configured minimum snapshot free space is invalid."
+            )
+        try:
+            free_gb = shutil.disk_usage(machine_folder).free / (1024 ** 3)
+        except OSError as error:
+            raise AttackSnapshotError(
+                "Could not check free space in the VirtualBox VM machine folder."
+            ) from error
+        if free_gb < minimum_free_gb:
+            raise AttackSnapshotError(
+                "Insufficient free disk space in the VirtualBox machine "
+                f"folder ({free_gb:.2f} GB available; "
+                f"{minimum_free_gb:.2f} GB required)."
+            )
 
     @classmethod
     def _run_vbox(cls, *arguments):
-        executable = (
-            current_app.config.get("VBOXMANAGE_EXECUTABLE")
-            or shutil.which("VBoxManage")
-            or shutil.which("VBoxManage.exe")
-        )
-        if not executable and Path(
-            r"C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
-        ).is_file():
-            executable = r"C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
-        if not executable:
-            raise AttackSnapshotError("VBoxManage was not found.")
-
-        return cls._run_command(
-            [str(executable), *arguments],
-            Path(__file__).resolve().parents[3],
-        )
+        try:
+            return VirtualBoxControl.run_vbox(arguments)
+        except VMControlError as error:
+            raise AttackSnapshotError(
+                "A required VirtualBox command could not be completed."
+            ) from error
 
     @classmethod
     def _run_vagrant(cls, target, *arguments):
-        executable = (
-            current_app.config.get("VAGRANT_EXECUTABLE")
-            or shutil.which("vagrant")
-        )
-        if not executable and Path(
-            r"C:\Program Files\Vagrant\bin\vagrant.exe"
-        ).is_file():
-            executable = r"C:\Program Files\Vagrant\bin\vagrant.exe"
-        if not executable:
-            raise AttackSnapshotError("Vagrant was not found.")
-
         environment = dict(os.environ)
         if target.additional_targets is not None:
             environment["INFRASURE_ADDITIONAL_TARGETS"] = str(
                 target.additional_targets
             )
-        return cls._run_command(
-            [str(executable), *arguments],
-            target.lab_directory,
-            environment,
-        )
-
-    @staticmethod
-    def _run_command(command, working_directory, environment=None):
-        timeout = current_app.config.get(
-            "VAGRANT_CONTROL_TIMEOUT",
-            240,
-        )
         try:
-            result = subprocess.run(
-                command,
-                cwd=str(working_directory),
-                env=environment,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
+            return VirtualBoxControl.run_vagrant(
+                arguments,
+                working_directory=target.lab_directory,
+                environment=environment,
             )
-        except (OSError, subprocess.SubprocessError) as error:
+        except VMControlError as error:
             raise AttackSnapshotError(
                 "A required VirtualBox or Vagrant command could not be completed."
             ) from error
-        if result.returncode != 0:
-            raise AttackSnapshotError(
-                "A required VirtualBox or Vagrant command failed."
-            )
-        return result

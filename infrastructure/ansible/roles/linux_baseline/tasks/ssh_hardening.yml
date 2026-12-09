@@ -1,0 +1,26 @@
+---
+- name: Install InfraSecure SSH authentication policy
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/60-infrasecure-auth.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+      PubkeyAuthentication yes
+    validate: /usr/sbin/sshd -t -f %s
+  notify:
+    - Validate sshd configuration
+    - Reload SSH service
+
+- name: Install restricted sudo access for the test account
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/90-infrasecure-test
+    owner: root
+    group: root
+    mode: "0440"
+    content: |
+      test ALL=(root) NOPASSWD: /usr/bin/systemctl is-active ssh
+    validate: /usr/sbin/visudo -cf %s

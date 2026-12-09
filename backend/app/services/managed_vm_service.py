@@ -38,6 +38,11 @@ class ManagedVMConflict(ManagedVMError):
         self.plan = plan
 
 
+def _provisioner_sha256(script_bytes):
+    normalized_bytes = script_bytes.replace(b"\r\n", b"\n")
+    return hashlib.sha256(normalized_bytes).hexdigest()
+
+
 def _verify_provisioner_integrity():
     if not PROVISIONER_SCRIPT_PATH.is_file():
         raise ManagedVMError("The InfraSecure VM provisioner was not found")
@@ -50,9 +55,9 @@ def _verify_provisioner_integrity():
             raise ManagedVMError(
                 "The InfraSecure VM provisioner checksum is invalid"
             )
-        actual_digest = hashlib.sha256(
+        actual_digest = _provisioner_sha256(
             PROVISIONER_SCRIPT_PATH.read_bytes()
-        ).hexdigest()
+        )
     except OSError as error:
         raise ManagedVMError(
             "The InfraSecure VM provisioner integrity check could not be completed"

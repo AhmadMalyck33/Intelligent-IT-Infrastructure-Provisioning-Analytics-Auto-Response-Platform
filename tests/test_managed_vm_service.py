@@ -11,6 +11,16 @@ from app.services.managed_vm_service import ManagedVMError
 from app.services.vm_control import VirtualBoxControl
 
 
+def test_provisioner_checksum_normalizes_windows_line_endings():
+    lf_script = b"first line\nsecond line\n"
+    crlf_script = lf_script.replace(b"\n", b"\r\n")
+
+    assert (
+        managed_vm_service._provisioner_sha256(lf_script)
+        == managed_vm_service._provisioner_sha256(crlf_script)
+    )
+
+
 def test_destroy_managed_vm_invokes_only_named_target_in_lab_directory(
     app,
     monkeypatch,

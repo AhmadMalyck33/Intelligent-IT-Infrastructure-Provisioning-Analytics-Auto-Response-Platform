@@ -2,7 +2,12 @@
 
 The Colab notebook in this folder targets Llama 3.2 3B QLoRA and requires an allocated CUDA GPU. The current laptop has an Intel UHD 620 and no CUDA GPU, and Colab reports zero compute units. With only about 2.4 GiB of RAM currently free, `train_cpu_lora.py` instead applies standard float32 LoRA to the public `HuggingFaceTB/SmolLM2-135M-Instruct` model on the CPU.
 
-This is a much smaller, different model; it does **not** fine-tune the existing Ollama `llama3.2:3b` model. The training and evaluation scripts use `local_files_only=True` and therefore require a cached base checkpoint; they do not download data or model files. Dataset files, adapter weights, reports, and predictions stay on the laptop under `training/outputs/`.
+This is a much smaller, different model; it does **not** fine-tune the
+existing Ollama `llama3.2:3b` model. The training and evaluation scripts use
+`local_files_only=True` and therefore require a cached base checkpoint; they
+do not download data or model files. The synthetic source and splits are
+versioned under `training/datasets/`; generated adapter weights, reports, and
+predictions stay under the ignored `training/outputs/` directory.
 
 ## Setup on Windows
 
@@ -17,22 +22,63 @@ From the repository root in PowerShell:
 
 ## Run
 
-Use the prepared sanitized splits:
+The versioned dataset package is `SYNTHETIC`, contains no real lab telemetry,
+and is not 600 independent observations: its 600 split rows are three
+deterministic prompt variants of 200 synthetic source records. The source and
+all splits are listed in `training/dataset_manifest.json`. Training and
+evaluation refuse to write metric reports unless each input path, row count,
+source class, and SHA-256 matches that manifest.
+
+After a run, check that each saved metric report resolves to manifest entries:
+
+```powershell
+& '.\training\.venv\Scripts\python.exe' '.\training\check_dataset_manifest.py' `
+  --reports-dir '.\training\outputs\<RUN_FOLDER>'
+```
+
+Historical reports created before `dataset_files` references were added fail
+this check by design; their input files cannot be linked to the new package
+manifest and they must not be presented as reproducible results.
+
+Train against the manifested files (choose a new output directory):
 
 ```powershell
 & '.\training\.venv\Scripts\python.exe' '.\training\train_cpu_lora.py' `
-  --train '<DATA_DIR>\train.jsonl' `
-  --validation '<DATA_DIR>\validation.jsonl' `
-  --test '<DATA_DIR>\test.jsonl' `
   --epochs 8 --learning-rate 0.0001 --lora-rank 8 --lora-alpha 16 `
   --lora-dropout 0.05 --gradient-accumulation-steps 4 `
   --class-balance-power 0.5 `
   --max-length 512 --max-new-tokens 96 --seed 42 --threads 4 `
-  --early-stopping-patience 2 --early-stopping-min-delta 0.001
+  --early-stopping-patience 2 --early-stopping-min-delta 0.001 `
+  --output-dir '.\training\outputs\<NEW_RUN_FOLDER>'
 ```
 
-Replace `<DATA_DIR>` in the commands with the directory containing the prepared
-`train.jsonl`, `validation.jsonl`, and `test.jsonl` files.
+The defaults point to the manifested package splits under
+`training/datasets/infrasecure_synthetic_600/splits/`. Use `--train`,
+`--validation`, and `--test` to select another manifested split set. A
+sanitized real-lab or synthetic JSONL file can be registered with
+`training/register_dataset.py`; the manifest stores metadata and hashes, not
+the dataset contents.
+
+The supplied package labels negative examples with category `benign`, while
+the model schema uses `None` for a negative classification. The loader maps
+that label to `None` in memory only; it does not edit the versioned JSONL
+files, and reports record the mapping. The package splits are covered by a
+loader test. This validates data compatibility, not a model-training run.
+
+To regenerate these splits without overwriting existing files, use a new
+output directory:
+
+```powershell
+& '.\training\.venv\Scripts\python.exe' `
+  '.\training\regenerate_synthetic_dataset.py' `
+  --source '.\training\datasets\infrasecure_synthetic_600\source\cybersecurity_event_dataset_200.jsonl' `
+  --output-dir '.\training\datasets\infrasecure_synthetic_600\regenerated_20261210' `
+  --seed 20261210
+```
+
+The wrapper records the regenerated file paths, source, row counts, hashes,
+creation script, and package commit in the manifest. Each output directory
+must be new; choose another name if it already exists.
 
 The CPU dependency versions are pinned in `requirements-cpu.txt`; the
 PyTorch line is the CPU-only wheel. The base checkpoint is pinned to Hugging
@@ -51,7 +97,8 @@ Invalid output is never converted into a valid classification: it is counted as 
 
 ## Audit findings and changes
 
-- The prepared source has 200 records split into 160 training, 20 validation, and 20 test examples. All prepared records mapped back to their source labels, techniques, severities, and explanations after accounting for private-IP redaction; the source labels themselves have not been independently reviewed for correctness. The data are generic cybersecurity prose, not collected Ubuntu/Splunk events.
+- **SYNTHETIC:** The earlier reported experiments used synthetic generic cybersecurity prose, not collected Ubuntu/Splunk events. The exact files and split counts used for those metrics were not recovered. The supplied 600-row package is a different dataset and is explicitly not an exact match for those earlier results.
+- The new package's source has 200 records and its splits have 480 training, 60 validation, and 60 test rows. Each of the 200 source records has three deterministic prompt variants, kept in the same split; the 600 rows are not 600 independent observations. The package is labelled `SYNTHETIC`, and its source and split file SHA-256 values and row counts are recorded in `training/dataset_manifest.json`. Hashes, counts, split regeneration, and metric-manifest checks have tests. The original source-row creation script and commit are unavailable in the supplied package; this provenance gap is recorded rather than guessed.
 - The source has 150 detected and 50 benign records. Training has 120 detected and 40 benign examples; each attack category has only eight training examples. Balanced binary loss reduces the benign/detected imbalance, but does not solve the scarcity of examples per category.
 - Sample IDs and normalized event text were checked across splits; no exact duplicate leakage or near-duplicate event-text pairs at the audited 0.60 similarity threshold were found. The prepared sources are disjoint by ID.
 - A tokenizer audit using the stricter prompt found a longest full example of 336 tokens. The 512-token limit does not truncate these examples; training also verifies that the prompt token sequence is a prefix of each prompt-plus-answer sequence.
@@ -63,19 +110,24 @@ Invalid output is never converted into a valid classification: it is counted as 
 
 ### Standalone evaluation
 
-After training, evaluate a saved adapter against the same split without retraining:
+After training, evaluate a saved adapter against the same manifested split
+without retraining:
 
 ```powershell
 & '.\training\.venv\Scripts\python.exe' '.\training\evaluate_cpu_lora.py' `
   --adapter-dir '.\training\outputs\<run-folder>\adapter' `
-  --train '<DATA_DIR>\train.jsonl' `
-  --validation '<DATA_DIR>\validation.jsonl' `
-  --test '<DATA_DIR>\test.jsonl'
+  --output-dir '.\training\outputs\<NEW_EVALUATION_FOLDER>'
 ```
 
 The evaluator checks split disjointness, loads the base checkpoint and adapter from local disk, and evaluates both models on exactly the same test rows. It creates a new `evaluation_<timestamp>` folder with `evaluation.json` and `test_predictions.jsonl`; it refuses to overwrite an existing folder. The JSON report includes the all-example and valid-only confusion matrices, per-class results, and invalid raw outputs.
 
 ## Latest local experiment
+
+> **SYNTHETIC historical result:** The earlier reported 180-example
+> train/validation data and 20-example holdout were generated generic
+> cybersecurity prose, not lab telemetry. Their exact files are unavailable,
+> and the new 600-row package is not claimed to reproduce these metrics. No
+> model was trained for the dataset-manifest task.
 
 The final offline run is
 `outputs/smollm2_135m_cpu_lora_20261208_104406_softbalance_valf1_complete/`.
@@ -346,3 +398,369 @@ run. See the [consolidated requirements audit](../documentation/consolidated-req
 for the recorded collection status. New results should be added alongside
 the historical holdout results only after the export passes the group-count
 checks and all three models complete successfully.
+
+## Colab: real-window Llama 3.2 grouped CV
+
+[`InfraSecure_Llama32_RealWindows_Colab.ipynb`](./InfraSecure_Llama32_RealWindows_Colab.ipynb)
+is a **prepared, unrun** notebook for the same Llama 3.2 3B Instruct family
+as the app's default `llama3.2:3b`. It accepts only the real provenance JSONL
+from [`export_grouped_cv_events.py`](../backend/scripts/export_grouped_cv_events.py);
+attack labels/categories come from the completed `AttackRun` technique ID,
+and benign labels come from completed benign-workload run provenance. Model
+targets contain only `label` and `category`.
+
+The notebook performs run-grouped, category-aware five-fold CV, fails on
+shortcut flags, cross-run event-ID/text duplicates, common sensitive
+identifiers, insufficient groups, and categories missing from a training
+fold. It compares a most-frequent baseline and TF-IDF/logistic-regression
+baseline on the same held-out runs, then saves one new QLoRA adapter per fold.
+The separate
+[`compare_llama32_grouped_folds.py`](./compare_llama32_grouped_folds.py)
+verifies the export hash and test-group assignments before comparing the base
+checkpoint and matching fold adapter on identical test rows. Invalid generated
+output count/rate is reported separately from label and category accuracy.
+Prediction reports omit event text and raw generated text.
+
+The app's configured model is the default Ollama tag `llama3.2:3b`; the
+notebook uses gated Hugging Face `meta-llama/Llama-3.2-3B-Instruct`. This is
+the same model family/size and instruct variant, but exact Ollama weight,
+quantization, and chat-template equivalence is not established. Colab is a
+third-party service: review and sanitize the real export locally before
+uploading it, and do not upload secrets or identifiers. The notebook requires
+an explicit manual approval flag and does not change existing adapters.
+
+**Ollama loading is not done.** The notebook saves Hugging Face PEFT adapters;
+it does not convert them or load them into Ollama. A separate compatibility
+and conversion validation against the installed Ollama base is still
+required. No real grouped export is currently present in this repository;
+the most recent recorded audit had 16 attack windows and zero benign
+workload windows. Therefore training and adapter comparison remain
+unavailable until enough eligible real run groups exist. The notebook and
+comparison script were not run; no new model metrics are claimed.
+
+## Separate synthetic-600 Llama 3.2 QLoRA experiment
+
+[`llama32_synthetic600_experiment.py`](./llama32_synthetic600_experiment.py)
+is an isolated training driver for the existing 600-row **SYNTHETIC** dataset.
+It is not the earlier SmolLM2 workflow, does not alter application inference,
+and does not replace the Ollama `llama3.2:3b` tag. The pinned Hugging Face
+checkpoint is `meta-llama/Llama-3.2-3B-Instruct` revision
+`0cb88a4f764b7a12671c53f0838cd831a0843b95` (`LlamaForCausalLM`, model type
+`llama`). The installed Ollama reference was inspected as a Llama-family
+3.2B GGUF `Q4_K_M`; the local manifest does not prove that it came from this
+exact Hugging Face revision, so the experiment claims compatible family and
+size, not identical weights.
+
+The prepared package contains 480/60/60 train/validation/test rows derived
+from 160/20/20 source records, respectively. All three variants of each
+source event are kept in one split. The driver validates the source and split
+hashes against `dataset_manifest.json`, IDs, schema, labels, and group
+boundaries before any training. The test split is absent from training and
+checkpoint selection; base and adapter test inference happens only after the
+validation-selected adapter has been saved. `training/llama32_synthetic600_config.json`
+records the declared settings. Runtime software versions, CUDA/GPU identity,
+actual hashes, adapter settings, and metrics are saved alongside each run.
+
+### Validate without training
+
+Run this first from the repository root; it does not load model weights,
+contact Ollama, or start training:
+
+```powershell
+python '.\training\llama32_synthetic600_experiment.py' `
+  --validate-only `
+  --validation-report '.\training\llama32_synthetic600_dataset_validation.json'
+```
+
+The validation report is a reusable deliverable. The command refuses to
+overwrite it; choose a new path after the first successful generation.
+
+### GPU runtime and training
+
+Training requires a CUDA GPU, compatible CUDA-enabled PyTorch, accepted
+Meta Llama license, and Hugging Face access to the pinned gated checkpoint.
+The current local Python environment has no PyTorch installed and no CUDA
+runtime; **training has not been run and no adapter or model metrics exist**.
+Do not install the CUDA experiment dependencies into the app's Python
+environment. The experiment supports Python 3.10–3.13 and requires PyTorch
+>=2.6,<3. The requirements pin Transformers 4.51.3, PEFT 0.15.2, Accelerate
+1.6.0, bitsandbytes 0.51.0, Safetensors 0.5.3, Hugging Face Hub 0.36.0, and
+Tokenizers 0.21.1. The bitsandbytes 0.51.0 release declares Python >=3.10 and
+PyTorch >=2.6,<3; its documented Linux CUDA support includes SM75-class
+hardware. The driver checks these package pins, PyTorch version, CUDA-enabled
+GPU, native bitsandbytes CUDA backend and matching CUDA binary, and executes a
+small real NF4 forward operation before it creates a run directory or
+downloads model weights. These are compatibility gates, not evidence that the
+reported Colab T4 environment has passed them; only run the live checks on
+that Colab runtime.
+
+**Current first-run instructions:** use the [dedicated synthetic-600 Colab
+guide](./llama32_synthetic600_colab/README.md) and
+[`llama32_synthetic600_colab_bundle.zip`](./llama32_synthetic600_colab_bundle.zip).
+It supersedes the older bundle recipe and cell order below; do not use the
+legacy steps for the prepared first run.
+
+#### Legacy Colab procedure (superseded; use the dedicated guide)
+
+The historical bundle recipe and cells below are retained for context only.
+They are superseded by the dedicated guide and bundle above. In particular,
+do not use an old normal-resolver `pip install` command: follow the guide's
+`--no-deps` install and PyTorch before/after assertion so Colab's CUDA-enabled
+Torch is not replaced.
+
+```powershell
+$env:LLAMA32_COLAB_BUNDLE = Join-Path $env:TEMP 'llama32_synthetic600_colab.zip'
+@'
+import os
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+
+files = [
+    "training/llama32_synthetic600_experiment.py",
+    "training/dataset_provenance.py",
+    "training/dataset_manifest.json",
+    "training/requirements-llama32-qlora.txt",
+    "training/datasets/infrasecure_synthetic_600/source/cybersecurity_event_dataset_200.jsonl",
+    "training/datasets/infrasecure_synthetic_600/splits/train.jsonl",
+    "training/datasets/infrasecure_synthetic_600/splits/validation.jsonl",
+    "training/datasets/infrasecure_synthetic_600/splits/test.jsonl",
+]
+root = Path.cwd()
+archive = Path(os.environ["LLAMA32_COLAB_BUNDLE"])
+with ZipFile(archive, "w", ZIP_DEFLATED) as output:
+    for relative_name in files:
+        source = root / relative_name
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        output.write(source, relative_name)
+print(archive)
+'@ | python -
+```
+
+#### Colab steps
+
+1. In Colab choose **Runtime → Change runtime type → T4 GPU** and start a
+   fresh runtime. T4 availability is not guaranteed by Colab.
+2. Accept Meta's gated model terms on the Hugging Face model page using the
+   account for your token. In Colab's **Secrets** panel, add `HF_TOKEN` and
+   grant the notebook access. Never print the token or put it in the ZIP.
+3. Upload `llama32_synthetic600_colab.zip` using the Colab Files pane, then
+   extract it:
+
+   ```python
+   from pathlib import Path
+   from zipfile import ZipFile
+
+   archive = "/content/llama32_synthetic600_colab.zip"  # actual uploaded name
+   destination = Path("/content/infra")
+   with ZipFile(archive) as source:
+       if any(".." in Path(name).parts for name in source.namelist()):
+           raise ValueError("Unexpected path in uploaded experiment bundle")
+       source.extractall(destination)
+   %cd /content/infra
+   ```
+
+4. Inspect Python/GPU first, then install only the pinned experiment packages:
+
+   ```python
+   import json
+   import subprocess
+   import sys
+   import torch
+
+   print("Python:", sys.version)
+   print("PyTorch:", torch.__version__)
+   print("CUDA runtime:", torch.version.cuda)
+   assert (3, 10) <= sys.version_info[:2] <= (3, 13), (
+       "Use Python 3.10–3.13; do not replace Python in-place."
+   )
+   torch_before = {
+       "version": str(torch.__version__),
+       "cuda": torch.version.cuda,
+   }
+   !nvidia-smi
+   %pip install --no-deps -r training/requirements-llama32-qlora.txt
+
+   torch_after = json.loads(subprocess.check_output(
+       [
+           sys.executable,
+           "-c",
+           "import json, torch; print(json.dumps({'version': "
+           "str(torch.__version__), 'cuda': torch.version.cuda}))",
+       ],
+       text=True,
+   ))
+   assert torch_after == torch_before, (
+       "PyTorch changed; stop and reconnect a fresh CUDA runtime."
+   )
+   ```
+
+5. Check the actual package versions, GPU, and quantization kernel. This
+   small smoke test uses random in-memory values only; it does not fetch or
+   train a model:
+
+   ```python
+   import os
+   import torch
+   import bitsandbytes
+   from google.colab import userdata
+   from training.llama32_synthetic600_experiment import (
+       _validate_cuda_qlora_runtime,
+       _validate_training_package_versions,
+   )
+
+   os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
+   assert os.environ["HF_TOKEN"], "HF_TOKEN secret is not available"
+   print(_validate_training_package_versions())
+   print("PyTorch:", torch.__version__)
+   print("PyTorch CUDA runtime:", torch.version.cuda)
+   assert torch.version.cuda, "Colab PyTorch is not CUDA-enabled"
+   assert torch.cuda.is_available(), "No CUDA GPU is available"
+   assert torch.cuda.device_count() == 1, "Expected exactly one visible GPU"
+   assert torch.version.cuda == "13.0", "This profile targets CUDA 13.0"
+   gpu_name = torch.cuda.get_device_name(0)
+   print("GPU:", gpu_name)
+   assert "T4" in gpu_name, "Requested T4 was not allocated"
+   dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+   print(_validate_cuda_qlora_runtime(torch, bitsandbytes, dtype))
+   ```
+
+6. Confirm gated access and pinned architecture using only the small model
+   config, then validate the dataset:
+
+   ```python
+   from transformers import AutoConfig
+   from training.llama32_synthetic600_experiment import (
+       MODEL_ID, MODEL_REVISION, validate_model_architecture
+   )
+
+   config = AutoConfig.from_pretrained(
+       MODEL_ID, revision=MODEL_REVISION, token=os.environ["HF_TOKEN"]
+   )
+   print(validate_model_architecture(config))
+   !python training/llama32_synthetic600_experiment.py --validate-only
+   ```
+
+   Stop if access returns 401/403, versions differ from the lock, the GPU
+   check fails, or the architecture/dataset checks fail.
+
+7. Select a unique output directory. The driver adds `run_status.json`,
+   refuses every existing folder, labels failed starts `in_progress`, and
+   marks success only after evaluation is written. It never resumes or
+   overwrites a partial/completed experiment.
+
+   ```python
+   from datetime import datetime, timezone
+   from pathlib import Path
+
+   run_dir = Path("training/outputs") / (
+       "llama32_synthetic600_" +
+       datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+   )
+   assert not run_dir.exists(), "Choose a new run directory"
+   !python training/llama32_synthetic600_experiment.py --output-dir {run_dir}
+   ```
+
+   Training downloads the pinned gated model weights and may take a long
+   time. If the runtime stops or the command fails, keep the incomplete
+   directory and use a different run name; inspect its status/checkpoints
+   before deciding what to do next.
+
+8. Colab `/content` is ephemeral. After a successful run, mount Drive and
+   copy the completed run folder to a new destination:
+
+   ```python
+   from google.colab import drive
+   import shutil
+
+   drive.mount("/content/drive")
+   saved = Path("/content/drive/MyDrive/InfraSecure/experiments") / run_dir.name
+   saved.parent.mkdir(parents=True, exist_ok=True)
+   shutil.copytree(run_dir, saved)  # refuses to overwrite an existing folder
+   print(saved)
+   ```
+
+The default experiment profile uses seed `20261212`, three epochs, learning
+rate `1e-4`, batch size 1 with gradient accumulation 8, max sequence length
+512, 4-bit NF4 with double quantization, and rank-16 LoRA. It saves the PEFT
+adapter under `adapter/` and refuses to reuse an existing run directory.
+The exact run config, dependency/runtime versions, dataset hashes, validation
+report, and test predictions are written to that new directory. The package
+split seed is `20261210`; both seeds are recorded separately.
+Python/Torch/CUDA and transitive tokenizer/HF client versions plus GPU name,
+memory, device count, and compute capability are recorded in the run config.
+The run sets seeds but does not request fully deterministic CUDA kernels;
+repeat runs can differ across GPU/runtime/library versions.
+`run_status.json` stays `in_progress` after an interrupted or failed run and
+becomes `completed` only after `evaluation.json` is written. Never reuse an
+incomplete run directory; choose a new timestamped path. Checkpoints and
+adapters from existing runs are preserved.
+
+Expected output files include `adapter/adapter_config.json`,
+`adapter/adapter_model.safetensors`, tokenizer files, `training_config.json`,
+`dataset_validation.json`, `test_predictions.jsonl`, `evaluation.json`, and
+`checkpoints/checkpoint-*/trainer_state.json` (training/evaluation log
+history). Trainer progress is also shown in the Colab cell; there is no
+separate plain-text training log.
+
+The report includes detection accuracy/precision/recall/F1, category
+per-class metrics and confusion matrices, and invalid-output rate. Invalid
+responses count as incorrect in all-example scores and are also reported
+separately from valid-only metrics. Base and adapter use exactly the same 60
+test rows (20 independent source records). These synthetic results are only
+pipeline/adaptor experiments; they are not evidence of real-lab or
+real-world detection performance.
+
+### Compare the unchanged Ollama baseline
+
+After retrieving a completed experiment output directory to the local machine
+with Ollama running, evaluate the unchanged application model on the identical
+test set:
+
+```powershell
+python '.\training\evaluate_llama32_ollama_baseline.py' `
+  --experiment-dir '.\training\outputs\llama32_synthetic600'
+```
+
+The evaluator is restricted to loopback HTTP at port 11434, requires the
+`llama3.2:3b` tag, checks the inspected manifest digest and Llama/3.2B/Q4_K_M
+metadata, and checks `OLLAMA_MODEL` from the process environment or
+`backend/.env`. The evaluator records the model identity and refuses a changed
+tag, and records the Ollama server version from `/api/version`. API,
+connection, and malformed metadata/response-shape errors abort evaluation and
+write a separate `ollama_base_api_failure.json`; malformed model-generated
+text remains an invalid prediction. A successful evaluation report is
+written only after all 60 responses complete. The expected tag digest is the
+SHA-256 of the locally inspected manifest file; because the Ollama service was
+unavailable during preparation, its `/api/tags` digest could not be compared
+live. If the API
+returns a different digest, stop and inspect before changing the pin.
+The backend uses `OLLAMA_MODEL` when present and otherwise defaults to
+`llama3.2:3b`. The evaluator checks the process environment and `backend/.env`;
+if the backend is launched with a service-manager-only override, verify that
+setting separately and run the evaluator with the same environment.
+
+### PEFT adapter and Ollama compatibility
+
+The training output is a Hugging Face PEFT LoRA adapter, not an Ollama model
+and not a replacement for the application's configured tag. Its loading and
+inference are exercised by the post-training HF test evaluation, but direct
+PEFT-adapter import into Ollama is not claimed or tested here. A potential Ollama path is to load the PEFT adapter onto the exact pinned HF
+base **in non-quantized FP16/BF16**, merge it, convert the merged model to GGUF
+with a pinned compatible `llama.cpp` revision, and import the GGUF using a
+**new, experimental Ollama tag**. The merge base should be the same HF
+revision; the 4-bit training copy itself should not be assumed mergeable or
+identical to a full-precision base. Then smoke-test output and record the
+produced GGUF/model digests. Do not use the application tag for this
+experiment, do not alter `OLLAMA_MODEL`, and do not claim Ollama integration
+until the full conversion/import/inference procedure succeeds. Conversion is
+a manual, unverified follow-up and is intentionally not automated by the
+training driver.
+
+All prepared Llama-32 files are separate from the existing SmolLM2 adapter
+directories and from backend inference code. The original source-record
+generator/commit is unavailable, the 600 rows are only variants of 200
+synthetic records, and each attack category has very few independent source
+records. The test set is therefore small and synthetic; collect and
+independently label real lab telemetry before making any operational
+performance claim.

@@ -1,0 +1,10 @@
+# Install this isolated stack without dependencies so pip cannot replace Colab
+# PyTorch: python -m pip install --no-deps -r requirements-llama32-qlora.txt
+# The driver checks the installed PyTorch version and CUDA/NF4 runtime.
+transformers==4.51.3
+peft==0.15.2
+accelerate==1.6.0
+bitsandbytes==0.51.0
+safetensors==0.5.3
+huggingface-hub==0.36.0
+tokenizers==0.21.1

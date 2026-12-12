@@ -45,8 +45,7 @@ class BaselineComparison(db.Model):
 
     baseline_confidence_score = db.Column(
         db.Float,
-        nullable=False,
-        default=0.0
+        nullable=True,
     )
 
     # Comparison results

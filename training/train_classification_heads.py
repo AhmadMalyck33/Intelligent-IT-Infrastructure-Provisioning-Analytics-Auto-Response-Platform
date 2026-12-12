@@ -12,6 +12,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .dataset_provenance import (
+        dataset_references,
+        validate_metric_report,
+    )
+else:
+    from dataset_provenance import dataset_references, validate_metric_report
+
 
 MODEL_ID = "HuggingFaceTB/SmolLM2-135M-Instruct"
 MODEL_REVISION = "12fd25f77366fa6b3b4b768ec3050bf629380bac"
@@ -19,7 +27,12 @@ HEAD_ARTIFACT_TYPE = "frozen_smollm2_linear_head"
 HEAD_ARTIFACT_VERSION = "1"
 NAIVE_BAYES_ARTIFACT_TYPE = "word_ngram_multinomial_naive_bayes"
 NAIVE_BAYES_ARTIFACT_VERSION = "1"
-DEFAULT_DATA_DIR = Path.home() / "Downloads" / "infrasecure_training_data_200"
+DEFAULT_DATA_DIR = (
+    Path(__file__).resolve().parent
+    / "datasets"
+    / "infrasecure_synthetic_600"
+    / "splits"
+)
 DEFAULT_OUTPUT_ROOT = Path(__file__).resolve().parent / "outputs"
 EVENT_PREFIX = re.compile(
     r"^\s*classify this event based only on its evidence:\s*",
@@ -34,6 +47,7 @@ FEATURE_EXTRACTION_METHOD = (
 
 if __package__:
     from .train_cpu_lora import (
+        DATASET_TARGET_NORMALIZATION,
         VALID_CATEGORIES,
         extract_input_ids,
         format_prompt_messages,
@@ -42,6 +56,7 @@ if __package__:
     )
 else:
     from train_cpu_lora import (
+        DATASET_TARGET_NORMALIZATION,
         VALID_CATEGORIES,
         extract_input_ids,
         format_prompt_messages,
@@ -804,6 +819,11 @@ def main() -> None:
     ):
         raise ValueError("Classifier training options are out of range")
 
+    dataset_files = dataset_references({
+        "train": args.train,
+        "validation": args.validation,
+        "test": args.test,
+    })
     output_dir = args.output_dir
     if output_dir is None:
         run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -845,9 +865,14 @@ def main() -> None:
         splits,
         args.test,
     )
+    validate_metric_report(reference_report)
+    if reference_report["dataset_files"] != dataset_files:
+        raise ValueError(
+            "Reference evaluation does not match the manifested dataset files"
+        )
     dataset_hashes = {
-        split: sha256_file(getattr(args, split))
-        for split in ("train", "validation", "test")
+        split: reference["sha256"]
+        for split, reference in dataset_files.items()
     }
     if reference_report["dataset_sha256"] != dataset_hashes:
         raise ValueError(
@@ -1142,6 +1167,11 @@ def main() -> None:
         "offline": True,
         "device": "cpu",
         "dataset_sha256": dataset_hashes,
+        "dataset_files": dataset_files,
+        "dataset_target_normalization": DATASET_TARGET_NORMALIZATION,
+        "dataset_source": next(
+            iter(dataset_files.values())
+        )["source"],
         "split_sizes": {
             split_name: len(rows)
             for split_name, rows in splits.items()
@@ -1216,12 +1246,21 @@ def main() -> None:
             "firewall, blocking, attack, or recovery operations."
         ),
     }
+    validate_metric_report(report)
     (output_dir / "evaluation.json").write_text(
         json.dumps(report, indent=2),
         encoding="utf-8",
     )
+    confusion_report = {
+        "dataset_files": dataset_files,
+        "dataset_target_normalization": DATASET_TARGET_NORMALIZATION,
+        "dataset_sha256": dataset_hashes,
+        "dataset_source": report["dataset_source"],
+        "confusion_matrices": report["confusion_matrices"],
+    }
+    validate_metric_report(confusion_report)
     (output_dir / "confusion_matrices.json").write_text(
-        json.dumps(report["confusion_matrices"], indent=2),
+        json.dumps(confusion_report, indent=2),
         encoding="utf-8",
     )
     print(f"Saved classifier weights, reports, and predictions to {output_dir}")

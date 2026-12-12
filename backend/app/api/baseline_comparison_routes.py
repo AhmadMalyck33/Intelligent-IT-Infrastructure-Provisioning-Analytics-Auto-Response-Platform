@@ -17,9 +17,19 @@ baseline_comparison_bp = Blueprint(
 
 
 def serialize_comparison(comparison):
+    details = comparison.comparison_details or {}
+    baseline_kind = details.get("baseline_kind")
+    if (
+        baseline_kind is None
+        and comparison.baseline_rule_name
+        == "No-alert baseline (always negative)"
+    ):
+        baseline_kind = "sanity_check_only_legacy"
+
     return {
         "id": comparison.id,
         "evaluation_id": comparison.evaluation_id,
+        "baseline_kind": baseline_kind,
         "baseline_rule_name": comparison.baseline_rule_name,
         "baseline_detection_query": comparison.baseline_detection_query,
         "baseline_detection_rate": comparison.baseline_detection_rate,

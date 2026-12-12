@@ -1,0 +1,122 @@
+{
+  "dataset": {
+    "cross_split_source_groups": 0,
+    "dataset_version": "1.0.0",
+    "expected_source_records": 200,
+    "limitations": [
+      "The 600 split rows are three deterministic prompt variants of 200 synthetic source records, not 600 independent observations.",
+      "The original source-record creation script and commit were not available in the supplied package."
+    ],
+    "manifest_path": "training/dataset_manifest.json",
+    "package_split_seed": 20261210,
+    "source_records_with_all_variants": 200,
+    "source_sha256": "fca314d7c314c8bf919f16601c57baceaa041b751354fac7db32efa30d58f6b2",
+    "splits": {
+      "test": {
+        "category_counts": {
+          "Brute Force Attack": 3,
+          "Command Injection": 3,
+          "Cross-Site Scripting (XSS)": 3,
+          "Data Exfiltration Indicators": 3,
+          "Denial of Service (DoS)": 3,
+          "Directory Traversal": 3,
+          "Malware Execution Indicators": 3,
+          "Network Reconnaissance": 3,
+          "None": 15,
+          "Port Scanning": 3,
+          "SQL Injection": 3,
+          "SSH Brute Force": 3,
+          "Suspicious File Modification": 3,
+          "Suspicious PowerShell Execution": 3,
+          "Suspicious Privilege Escalation": 3,
+          "Unauthorized Access": 3
+        },
+        "rows": 60,
+        "sha256": "01a97b088812031deb4bd49b5e1f8ae8516f5d4db03b3385a89835aefb02954a",
+        "source_groups": 20,
+        "source_label_counts": {
+          "attack": 45,
+          "benign": 15
+        }
+      },
+      "train": {
+        "category_counts": {
+          "Brute Force Attack": 24,
+          "Command Injection": 24,
+          "Cross-Site Scripting (XSS)": 24,
+          "Data Exfiltration Indicators": 24,
+          "Denial of Service (DoS)": 24,
+          "Directory Traversal": 24,
+          "Malware Execution Indicators": 24,
+          "Network Reconnaissance": 24,
+          "None": 120,
+          "Port Scanning": 24,
+          "SQL Injection": 24,
+          "SSH Brute Force": 24,
+          "Suspicious File Modification": 24,
+          "Suspicious PowerShell Execution": 24,
+          "Suspicious Privilege Escalation": 24,
+          "Unauthorized Access": 24
+        },
+        "rows": 480,
+        "sha256": "1f272967f5d304a765c07fc62873a40d564dc2cabef3b8d59fca0a3ebcb64355",
+        "source_groups": 160,
+        "source_label_counts": {
+          "attack": 360,
+          "benign": 120
+        }
+      },
+      "validation": {
+        "category_counts": {
+          "Brute Force Attack": 3,
+          "Command Injection": 3,
+          "Cross-Site Scripting (XSS)": 3,
+          "Data Exfiltration Indicators": 3,
+          "Denial of Service (DoS)": 3,
+          "Directory Traversal": 3,
+          "Malware Execution Indicators": 3,
+          "Network Reconnaissance": 3,
+          "None": 15,
+          "Port Scanning": 3,
+          "SQL Injection": 3,
+          "SSH Brute Force": 3,
+          "Suspicious File Modification": 3,
+          "Suspicious PowerShell Execution": 3,
+          "Suspicious Privilege Escalation": 3,
+          "Unauthorized Access": 3
+        },
+        "rows": 60,
+        "sha256": "03fccb25d599fe87fadc471e138fc68db3860369ce0f73f48f88c3cc9a1dd2da",
+        "source_groups": 20,
+        "source_label_counts": {
+          "attack": 45,
+          "benign": 15
+        }
+      }
+    },
+    "variants_per_source_record": 3
+  },
+  "experiment_id": "infrasecure_synthetic_600",
+  "model": {
+    "architecture": "LlamaForCausalLM",
+    "exact_upstream_checkpoint_match_verified": false,
+    "hugging_face_id": "meta-llama/Llama-3.2-3B-Instruct",
+    "hugging_face_revision": "0cb88a4f764b7a12671c53f0838cd831a0843b95",
+    "ollama_model_manifest_sha256": "sha256:a52a4a87c5affc63e344f4974f75bcc5b478b40e641df57d0f40941dfc406c94",
+    "model_type": "llama",
+    "ollama_application_tag": "llama3.2:3b",
+    "ollama_model_config_digest": "sha256:34bb5ab01051a11372a91f95f3fbbc51173eed8e7f13ec395b9ae9b8bd0e242b",
+    "ollama_model_layer_digest": "sha256:dde5aa3fc5ffc17176b5e8bdc82f587b24b2678c6c66101bf7da77af9f7ccdff",
+    "ollama_quantization": "Q4_K_M"
+  },
+  "provenance": "SYNTHETIC",
+  "real_lab_performance_claim": false,
+  "schema_version": 1,
+  "validation": {
+    "all_source_variants_confined_to_one_split": true,
+    "chat_schema_and_targets_verified": true,
+    "manifest_hashes_and_row_counts_verified": true,
+    "source_ids_and_variants_verified": true,
+    "test_rows_used_for_training_or_selection": false
+  }
+}

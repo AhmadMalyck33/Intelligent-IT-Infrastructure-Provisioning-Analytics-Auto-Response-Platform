@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "experiment_id": "infrasecure_synthetic_600_llama32_qlora",
+  "provenance": "SYNTHETIC",
+  "real_lab_performance_claim": false,
+  "dataset": {
+    "package": "infrasecure_synthetic_600",
+    "manifest": "training/dataset_manifest.json",
+    "split_seed": 20261210,
+    "rows": {
+      "train": 480,
+      "validation": 60,
+      "test": 60
+    },
+    "independent_source_records": {
+      "train": 160,
+      "validation": 20,
+      "test": 20
+    },
+    "group_variants_by_source": true,
+    "test_used_for_training_or_selection": false
+  },
+  "base_model": {
+    "hugging_face_id": "meta-llama/Llama-3.2-3B-Instruct",
+    "revision": "0cb88a4f764b7a12671c53f0838cd831a0843b95",
+    "architecture": "LlamaForCausalLM",
+    "model_type": "llama",
+    "config_assertions": {
+      "hidden_size": 3072,
+      "num_hidden_layers": 28,
+      "num_attention_heads": 24,
+      "num_key_value_heads": 8,
+      "vocab_size": 128256
+    },
+    "ollama_family_compatible": "llama3.2:3b",
+    "exact_ollama_checkpoint_match_verified": false
+  },
+  "training": {
+    "seed": 20261212,
+    "epochs": 3,
+    "learning_rate": 0.0001,
+    "per_device_train_batch_size": 1,
+    "gradient_accumulation_steps": 8,
+    "effective_batch_size": 8,
+    "max_length": 512,
+    "max_new_tokens": 128,
+    "warmup_ratio": 0.05,
+    "evaluation_strategy": "epoch",
+    "checkpoint_selection": "lowest validation loss",
+    "test_evaluation": "after training and checkpoint selection only",
+    "full_determinism": false,
+    "nondeterminism_note": "Seeds are set, but CUDA kernels and library/runtime differences can still change results.",
+    "loss": "assistant completion tokens only",
+    "optimizer": "paged_adamw_8bit",
+    "quantization": {
+      "method": "QLoRA",
+      "bits": 4,
+      "type": "nf4",
+      "double_quantization": true,
+      "compute_dtype": "bfloat16 when supported, otherwise float16"
+    }
+  },
+  "adapter": {
+    "format": "PEFT LoRA",
+    "rank": 16,
+    "alpha": 32,
+    "dropout": 0.05,
+    "bias": "none",
+    "target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj",
+      "gate_proj",
+      "up_proj",
+      "down_proj"
+    ],
+    "output_subdirectory": "adapter"
+  },
+  "output_policy": {
+    "default_output_root": "training/outputs/llama32_synthetic600",
+    "existing_output_directory": "refuse",
+    "run_status_marker": "run_status.json (in_progress until all reports are saved)",
+    "incomplete_run": "Preserve and choose a new output directory; no resume or overwrite",
+    "completed_run": "Preserve adapter/checkpoints and choose a new output directory",
+    "existing_smollm2_or_other_adapters_modified": false,
+    "application_ollama_model_replaced": false
+  },
+  "dependencies": {
+    "requirements": "training/requirements-llama32-qlora.txt",
+    "python_supported": "3.10 through 3.12",
+    "pinned_packages": {
+      "transformers": "4.51.3",
+      "peft": "0.15.2",
+      "accelerate": "1.6.0",
+      "bitsandbytes": "0.45.5",
+      "safetensors": "0.5.3"
+    },
+    "torch": "Use Colab's existing CUDA-enabled build; do not replace it blindly, and record its exact version in training_config.json"
+  },
+  "ollama_reference": {
+    "tag": "llama3.2:3b",
+    "manifest_sha256": "sha256:a52a4a87c5affc63e344f4974f75bcc5b478b40e641df57d0f40941dfc406c94",
+    "config_digest": "sha256:34bb5ab01051a11372a91f95f3fbbc51173eed8e7f13ec395b9ae9b8bd0e242b",
+    "model_layer_digest": "sha256:dde5aa3fc5ffc17176b5e8bdc82f587b24b2678c6c66101bf7da77af9f7ccdff",
+    "source": "SHA-256 of locally installed Ollama tag manifest file",
+    "same_hugging_face_weights_verified": false
+  }
+}

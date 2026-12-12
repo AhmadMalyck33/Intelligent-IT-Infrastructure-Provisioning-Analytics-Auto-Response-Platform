@@ -62,6 +62,17 @@ restoration and original power-state verification, full HEC acknowledgement,
 and `evidence_status=verified`; otherwise it remains available with a recorded
 retention reason.
 
+The generic logger marker is collected from the run's time-bounded journal
+window using its unique execution ID, then matched against the complete marker
+message and expected host/time window. Collection does not depend on
+`SYSLOG_IDENTIFIER` matching the logger tag.
+
+For auditd-required scenarios, `journal_evidence` describes the generic
+simulation marker (or SSH-specific action evidence); facility-22 action records
+are reported separately under `auditd_evidence`, even though both originate
+from systemd journal collection. Thus a missing generic marker can coexist with
+verified auditd action evidence. The dashboard labels this state explicitly.
+
 These scenarios and cleanup paths have mocked unit-test coverage. The
 repository records a live `target03` attempt of `temporary_local_account` that
 failed before matching journal evidence was collected. The available audit
@@ -146,21 +157,25 @@ not verify execution of any attack scenario or the formal evaluation.
 
 | Technique | Name | Status |
 |---|---|---|
-| T1059.004 | Command and Scripting Interpreter: Unix Shell | Implemented; current lab verification pending |
+| T1059.004 | Command and Scripting Interpreter: Unix Shell | Implemented; run 39 completed, but journal marker was missing and HEC was not attempted |
 | T1053.003 | Scheduled Task/Job: Cron | Implemented; live-lab verification pending |
 | T1070.002 | Indicator Removal: Clear Linux or Mac System Logs | Implemented; live-lab verification pending |
-| T1136.001 | Create Account: Local Account | Implemented; live-lab verification pending |
+| T1136.001 | Create Account: Local Account | Implemented; run 40: auditd evidence, HEC acknowledged, restoration verified |
 | T1087.001 | Account Discovery: Local Account | Implemented; live-lab verification pending |
-| T1082 | System Information Discovery | Implemented; live-lab verification pending |
+| T1082 | System Information Discovery | Implemented; run 41: auditd evidence, HEC acknowledged, restoration verified |
 | T1016 | System Network Configuration Discovery | Implemented; live-lab verification pending |
 | T1057 | Process Discovery | Implemented; live-lab verification pending |
 | T1098.004 | Account Manipulation: SSH Authorized Keys | Implemented; live-lab verification pending |
-| T1548.003 | Abuse Elevation Control Mechanism: Sudo and Sudo Caching | Implemented; live-lab verification pending |
+| T1548.003 | Abuse Elevation Control Mechanism: Sudo and Sudo Caching | Implemented; run 42: auditd evidence, HEC acknowledged, restoration verified |
 
-All ten techniques have code implementations and unit tests, but none has
-been run live in this code revision. Audit forwarding is verified separately;
-it does not count as scenario execution. T1059.004 has historical lab
-evidence from the earlier implementation. The separate
+All ten techniques have code implementations and unit tests. User-run
+records 40-42 verify execution, scenario-specific auditd evidence, HEC
+acknowledgement, and restoration for T1136.001, T1082, and T1548.003. Run 39
+completed the T1059.004 action but did not collect its unique journal marker;
+the record contains no collector error explaining why. The other six
+techniques remain live-lab verification pending. HEC acknowledgement does not
+count as held-out rule detection. Audit forwarding is also verified
+independently. The separate
 `single_ssh_auth_failure` scenario remains `UNMAPPED`; do not map one failed
 login to T1110.
 
@@ -310,10 +325,19 @@ To run the one-attempt SSH authentication scenario instead, set
   callback. The callback rejects non-loopback callers, test-only events,
   mismatched provenance, and source addresses outside its fixed allowlist.
   Duplicate Splunk event IDs are persisted once.
-- The callback has been verified in dry-run mode. It created a pending
-  `TEMPORARY_SSH_BLOCK` response record linked to the Splunk event. The
-  dashboard reports the approval requirement and execution status in separate
-  columns; a pending dry-run is not displayed as an executed response.
+- Response decisions now require a completed stored evaluation explicitly
+  linked by `result.evaluation_id`. The callback verifies that evaluation
+  belongs to the configured lab target and gates on its stored
+  `confidence_score` using `AUTO_RESPONSE_CONFIDENCE_THRESHOLD` (default
+  `0.8`). Missing or null scores and scores below threshold are suppressed.
+  The LLM's self-reported confidence is not used.
+- `AUTO_RESPONSE_EXECUTION_ENABLED` remains false by default. Eligible alerts
+  are logged as dry-run decisions with the stored score, threshold, technique,
+  target, and reason; dry-run does not change firewall state. The webhook
+  configuration must include the stored evaluation ID for a score-based
+  decision; without it, the event is logged as suppressed. This code change
+  was tested with mocked evaluation records and did not verify the live
+  Splunk webhook or firewall path.
 - The generic `/api/auto-responses/` CRUD API is logging-only: it cannot set
   an executed status, execution timestamps, or `action_executed=true`.
   Execution state is written only by the fixed response executor after its
@@ -359,9 +383,11 @@ To run the one-attempt SSH authentication scenario instead, set
   user-approved response action was verified at the network layer, but
   automatic execution from a Splunk alert remains disabled and unverified.
   Detection evaluation is a two-sample in-sample smoke test only. Per-run
-  snapshot/restore is implemented and covered by mocked unit tests, but has
-  not been exercised against a live VM in this code revision. The separate
-  manual recovery workflow remains specific to `target02`.
+  snapshot/restore is implemented and covered by mocked unit tests. User-run
+  records 40-42 report post-restore verification and removed snapshots; run 39
+  reports verified restoration with its snapshot retained because evidence
+  was missing. These runs do not verify all failure paths. The separate manual
+  recovery workflow remains specific to `target02`.
 
 ## FYP presentation explanation
 

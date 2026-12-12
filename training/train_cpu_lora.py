@@ -10,12 +10,25 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .dataset_provenance import (
+        dataset_references,
+        validate_metric_report,
+    )
+else:
+    from dataset_provenance import dataset_references, validate_metric_report
+
 
 MODEL_ID = "HuggingFaceTB/SmolLM2-135M-Instruct"
 MODEL_REVISION = "12fd25f77366fa6b3b4b768ec3050bf629380bac"
 ARTIFACT_TYPE = "peft_lora_adapter"
 ARTIFACT_VERSION = "1"
-DEFAULT_DATA_DIR = Path.home() / "Downloads" / "infrasecure_training_data_200"
+DEFAULT_DATA_DIR = (
+    Path(__file__).resolve().parent
+    / "datasets"
+    / "infrasecure_synthetic_600"
+    / "splits"
+)
 DEFAULT_OUTPUT_ROOT = Path(__file__).resolve().parent / "outputs"
 EXPECTED_MESSAGES = ("system", "user", "assistant")
 TARGET_FIELDS = {"detected", "category", "severity", "explanation"}
@@ -38,6 +51,7 @@ VALID_CATEGORIES = {
     "Unauthorized Access",
     "None",
 }
+DATASET_TARGET_NORMALIZATION = {"benign": "None"}
 
 
 def artifact_metadata() -> dict[str, Any]:
@@ -147,6 +161,7 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
             except json.JSONDecodeError as error:
                 raise ValueError(f"Invalid JSON at {path}:{line_number}") from error
             validate_row(row, path, line_number)
+            normalize_dataset_target(row)
             rows.append(row)
 
     if not rows:
@@ -189,15 +204,33 @@ def validate_row(row: Any, path: Path, line_number: int) -> None:
         raise ValueError(f"Target text fields must be strings at {location}")
     if target["severity"] not in VALID_SEVERITIES:
         raise ValueError(f"Unsupported severity at {location}")
-    if target["category"] not in VALID_CATEGORIES:
+    benign_alias = target["category"] == "benign" and not target["detected"]
+    if target["category"] not in VALID_CATEGORIES and not benign_alias:
         raise ValueError(f"Unsupported category at {location}")
-    if target["detected"] != (target["category"] != "None"):
+    if target["detected"] != (
+        target["category"] not in {"None", "benign"}
+    ):
         raise ValueError(
             f"detected and category disagree at {location}"
         )
     if not target["detected"] and target["severity"] != "low":
         raise ValueError(
             f"Benign examples must have low severity at {location}"
+        )
+
+
+def normalize_dataset_target(row: dict[str, Any]) -> None:
+    target_message = row["messages"][-1]
+    target = json.loads(target_message["content"])
+    normalized_category = DATASET_TARGET_NORMALIZATION.get(
+        target["category"]
+    )
+    if normalized_category is not None:
+        target["category"] = normalized_category
+        target_message["content"] = json.dumps(
+            target,
+            ensure_ascii=False,
+            separators=(",", ":"),
         )
 
 
@@ -751,6 +784,11 @@ def main() -> None:
     ):
         raise ValueError("Training, LoRA, generation, and early-stopping options are out of range")
 
+    dataset_files = dataset_references({
+       "train": args.train,
+       "validation": args.validation,
+       "test": args.test,
+    })
     output_dir = args.output_dir
     if output_dir is None:
         run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1033,10 +1071,14 @@ def main() -> None:
         "validation_rows": len(splits["validation"]),
         "test_rows": len(splits["test"]),
         "dataset_sha256": {
-            "train": sha256_file(args.train),
-            "validation": sha256_file(args.validation),
-            "test": sha256_file(args.test),
+            split: reference["sha256"]
+            for split, reference in dataset_files.items()
         },
+        "dataset_files": dataset_files,
+        "dataset_target_normalization": DATASET_TARGET_NORMALIZATION,
+        "dataset_source": next(
+            iter(dataset_files.values())
+        )["source"],
         "longest_tokenized_example": maximum_tokens,
         "target_schema": sorted(TARGET_FIELDS),
         "training_detection_counts": {
@@ -1081,6 +1123,7 @@ def main() -> None:
             "peft": peft.__version__,
         },
     }
+    validate_metric_report(metadata)
     with (output_dir / "evaluation.json").open("w", encoding="utf-8") as handle:
         json.dump(metadata, handle, indent=2)
     print(f"Saved adapter and evaluation artifacts to {output_dir}")

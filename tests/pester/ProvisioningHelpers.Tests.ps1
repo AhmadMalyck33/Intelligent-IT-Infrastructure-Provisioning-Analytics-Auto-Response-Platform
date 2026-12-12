@@ -137,4 +137,28 @@ SnapshotUUID-1-1="4f5b27ab-2ec4-4fdc-b41b-7f42812fbc23"
             throw "The nested snapshot UUID was not parsed correctly."
         }
     }
+
+    It "treats only VirtualBox's exact no-snapshots error as an empty result" {
+        if (
+            -not (Test-InfraSecureNoSnapshotsResponse `
+                -ExitCode 1 `
+                -Output "This machine does not have any snapshots")
+        ) {
+            throw "The exact no-snapshots response should be accepted."
+        }
+        if (
+            Test-InfraSecureNoSnapshotsResponse `
+                -ExitCode 1 `
+                -Output "Could not inspect snapshot storage"
+        ) {
+            throw "An unrelated snapshot error must remain a failure."
+        }
+        if (
+            Test-InfraSecureNoSnapshotsResponse `
+                -ExitCode 0 `
+                -Output "This machine does not have any snapshots"
+        ) {
+            throw "A successful command must not be reclassified as an error."
+        }
+    }
 }

@@ -90,7 +90,9 @@ def test_ssh_hardening_validates_dropin_before_reloading_service():
     assert "KbdInteractiveAuthentication no" in ssh_tasks
     assert "PermitRootLogin no" in ssh_tasks
     assert "PubkeyAuthentication yes" in ssh_tasks
-    assert "dest: /etc/ssh/sshd_config.d/60-infrasecure-auth.conf" in ssh_tasks
+    assert "path: /etc/ssh/sshd_config.d/60-infrasecure-auth.conf" in ssh_tasks
+    assert "state: absent" in ssh_tasks
+    assert "dest: /etc/ssh/sshd_config.d/00-infrasecure-auth.conf" in ssh_tasks
     assert "validate: /usr/sbin/sshd -t -f %s" in ssh_tasks
     assert "cmd: sshd -t" in handlers
     assert "name: Reload SSH service" in handlers

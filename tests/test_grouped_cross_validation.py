@@ -41,6 +41,12 @@ def export_rows(attack_groups=5, benign_groups=5):
                 "event_id": f"cursor-{run_id}",
                 "raw_event_text": f"telemetry {label} {' '.join(words)}",
                 "label": label,
+                "category": (
+                    "T1059.004" if label == "attack" else "None"
+                ),
+                "technique_id": (
+                    "T1059.004" if label == "attack" else "BENIGN"
+                ),
                 "provenance": (
                     "attack_run" if label == "attack"
                     else "benign_workload_run"
@@ -171,6 +177,11 @@ def test_export_integrity_rejects_host_source_and_provenance_mismatches():
     wrong_provenance[0]["provenance"] = "benign_workload_run"
     with pytest.raises(ValueError, match="Provenance and label disagree"):
         cv.validate_export_rows(wrong_provenance)
+
+    wrong_category = [dict(row) for row in rows]
+    wrong_category[0]["category"] = "None"
+    with pytest.raises(ValueError, match="Category disagrees with run provenance"):
+        cv.validate_export_rows(wrong_category)
 
 
 def test_export_integrity_rejects_cross_run_duplicates_and_shortcuts():

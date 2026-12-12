@@ -5,27 +5,41 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .dataset_provenance import (
+        dataset_references,
+        validate_metric_report,
+    )
+else:
+    from dataset_provenance import dataset_references, validate_metric_report
+
 
 MODEL_ID = "HuggingFaceTB/SmolLM2-135M-Instruct"
 MODEL_REVISION = "12fd25f77366fa6b3b4b768ec3050bf629380bac"
+DEFAULT_DATA_DIR = (
+    Path(__file__).resolve().parent
+    / "datasets"
+    / "infrasecure_synthetic_600"
+    / "splits"
+)
 
 if __package__:
     from .train_cpu_lora import (
+        DATASET_TARGET_NORMALIZATION,
         invalid_prediction_examples,
         load_splits,
         predict,
         save_predictions,
         score_predictions,
-        sha256_file,
     )
 else:
     from train_cpu_lora import (
+        DATASET_TARGET_NORMALIZATION,
         invalid_prediction_examples,
         load_splits,
         predict,
         save_predictions,
         score_predictions,
-        sha256_file,
     )
 
 
@@ -37,17 +51,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--train",
         type=Path,
-        default=Path.home() / "Downloads" / "infrasecure_training_data_200" / "train.jsonl",
+        default=DEFAULT_DATA_DIR / "train.jsonl",
     )
     parser.add_argument(
         "--validation",
         type=Path,
-        default=Path.home() / "Downloads" / "infrasecure_training_data_200" / "validation.jsonl",
+        default=DEFAULT_DATA_DIR / "validation.jsonl",
     )
     parser.add_argument(
         "--test",
         type=Path,
-        default=Path.home() / "Downloads" / "infrasecure_training_data_200" / "test.jsonl",
+        default=DEFAULT_DATA_DIR / "test.jsonl",
     )
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--max-new-tokens", type=int, default=96)
@@ -60,6 +74,11 @@ def main() -> None:
     if args.max_new_tokens < 1 or args.threads < 1:
         raise ValueError("max-new-tokens and threads must be positive")
 
+    dataset_files = dataset_references({
+        "train": args.train,
+        "validation": args.validation,
+        "test": args.test,
+    })
     adapter_dir = args.adapter_dir.resolve()
     if not adapter_dir.is_dir():
         raise FileNotFoundError(f"Adapter directory not found: {adapter_dir}")
@@ -162,10 +181,14 @@ def main() -> None:
         "max_new_tokens": args.max_new_tokens,
         "threads": args.threads,
         "dataset_sha256": {
-            "train": sha256_file(args.train),
-            "validation": sha256_file(args.validation),
-            "test": sha256_file(args.test),
+            split: reference["sha256"]
+            for split, reference in dataset_files.items()
         },
+        "dataset_files": dataset_files,
+        "dataset_target_normalization": DATASET_TARGET_NORMALIZATION,
+        "dataset_source": next(
+            iter(dataset_files.values())
+        )["source"],
         "evaluation": {
             "base_model": base_metrics,
             "fine_tuned_model": tuned_metrics,
@@ -197,6 +220,7 @@ def main() -> None:
             "independent confirmation of source-label correctness."
         ),
     }
+    validate_metric_report(report)
     with (output_dir / "evaluation.json").open("w", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2)
     print(f"Saved evaluation report and predictions to {output_dir}")

@@ -45,11 +45,14 @@ rechecks the snapshot list, and deletes only matching snapshot UUIDs. The
 corresponding recovery record is retained and marked no longer retained.
 
 These behaviors have unit-test coverage with mocked Vagrant/VirtualBox
-commands, including setup and restoration failure cases. They have **not**
-been verified live as an automatic per-simulation workflow in this code
-revision. The historical `target02` restore documented below is not evidence
-that a system is currently eligible for the managed-VM recovery endpoint.
-Fallback reprovisioning is not implemented.
+commands, including setup and restoration failure cases. User-run records
+40-42 report completed recovery, successful post-restore verification, and
+removed snapshots for three scenarios. Run 39 reports verified restoration but
+retains its snapshot because evidence was missing. These records verify the
+per-simulation path for those runs, not every failure path or current VM
+eligibility. The historical `target02` restore documented below remains a
+separate manually approved workflow. Fallback reprovisioning is not
+implemented.
 
 ## Crash-safe recovery reconciliation
 

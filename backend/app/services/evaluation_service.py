@@ -1,8 +1,10 @@
+import json
 import ipaddress
 import math
 import re
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 import requests
 from flask import current_app
@@ -26,6 +28,20 @@ class InvalidEvaluationDataset(ValueError):
 
 class SplunkEvaluationError(RuntimeError):
     """Raised when Splunk cannot execute or return an evaluation search."""
+
+
+class BaselineRuleConfigurationError(RuntimeError):
+    """Raised when a checked-in baseline rule catalog is invalid."""
+
+
+BASELINE_RULE_DIRECTORY = Path(__file__).resolve().parents[1] / "data"
+BASELINE_RULE_CATALOGS = {
+    "splunk_style_rule": (
+        BASELINE_RULE_DIRECTORY / "splunk_style_baseline_rules.json"
+    ),
+    "manual_rule": BASELINE_RULE_DIRECTORY / "manual_baseline_rules.json",
+}
+SAFE_BASELINE_TERM = re.compile(r"[A-Za-z0-9_./:= -]{1,120}\Z")
 
 
 class EvaluationWorkflowService:
@@ -318,7 +334,14 @@ class EvaluationWorkflowService:
         return sorted(train_run_ids), sorted(test_run_ids)
 
     @classmethod
-    def _build_run_queries(cls, index_name, host, phrase, run, splunk_source):
+    def _build_run_queries(
+        cls,
+        index_name,
+        host,
+        search_expression,
+        run,
+        splunk_source,
+    ):
         started_at = cls._as_utc(run.started_at, "Attack run start")
         completed_at = cls._as_utc(run.completed_at, "Attack run end")
         if completed_at <= started_at:
@@ -342,11 +365,11 @@ class EvaluationWorkflowService:
             f"{search_base} {time_bounds} | stats count AS event_count"
         )
         detection_query = (
-            f'{search_base} "{phrase}" {time_bounds} '
+            f"{search_base} {search_expression} {time_bounds} "
             "| stats count AS hit_count"
         )
         time_to_detect_query = (
-            f'{search_base} "{phrase}" {time_bounds} '
+            f"{search_base} {search_expression} {time_bounds} "
             "| stats min(_time) AS first_detection_time"
         )
         return (
@@ -356,6 +379,307 @@ class EvaluationWorkflowService:
             detection_query,
             time_to_detect_query,
         )
+
+    @classmethod
+    def _load_baseline_catalog(cls, baseline_kind):
+        catalog_path = BASELINE_RULE_CATALOGS[baseline_kind]
+        try:
+            catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise BaselineRuleConfigurationError(
+                "A baseline rule catalog could not be loaded"
+            ) from error
+
+        if (
+            not isinstance(catalog, dict)
+            or catalog.get("format_version") != 1
+            or not isinstance(catalog.get("rules"), dict)
+        ):
+            raise BaselineRuleConfigurationError(
+                "A baseline rule catalog has an unsupported format"
+            )
+
+        rules = {}
+        for technique_id, rule in catalog["rules"].items():
+            if (
+                not isinstance(technique_id, str)
+                or re.fullmatch(r"T[0-9]{4}(?:\.[0-9]{3})?", technique_id)
+                is None
+                or not isinstance(rule, dict)
+                or rule.get("technique_id") != technique_id
+            ):
+                raise BaselineRuleConfigurationError(
+                    "A baseline rule has an invalid technique mapping"
+                )
+
+            rule_name = rule.get("rule_name")
+            match_mode = rule.get("match_mode")
+            terms = rule.get("terms")
+            if (
+                not isinstance(rule_name, str)
+                or not rule_name.strip()
+                or match_mode not in {"all", "any"}
+                or not isinstance(terms, list)
+                or not terms
+                or any(
+                    not isinstance(term, str)
+                    or SAFE_BASELINE_TERM.fullmatch(term) is None
+                    for term in terms
+                )
+            ):
+                raise BaselineRuleConfigurationError(
+                    "A baseline rule has invalid search terms"
+                )
+
+            authoring_time = rule.get("authoring_time_seconds")
+            if baseline_kind == "manual_rule" and authoring_time is not None:
+                if (
+                    isinstance(authoring_time, bool)
+                    or not isinstance(authoring_time, (int, float))
+                    or not math.isfinite(authoring_time)
+                    or authoring_time < 0
+                ):
+                    raise BaselineRuleConfigurationError(
+                        "A manual rule has an invalid authoring duration"
+                    )
+
+            operator = " OR " if match_mode == "any" else " "
+            search_expression = "(" + operator.join(
+                f'"{term}"' for term in terms
+            ) + ")"
+            rules[technique_id] = {
+                "rule_name": rule_name.strip(),
+                "search_expression": search_expression,
+                "authoring_time_seconds": authoring_time,
+                "source_file": catalog_path.name,
+            }
+
+        return rules
+
+    @classmethod
+    def _load_baseline_rules(cls):
+        catalogs = {
+            baseline_kind: cls._load_baseline_catalog(baseline_kind)
+            for baseline_kind in BASELINE_RULE_CATALOGS
+        }
+        if set(catalogs["splunk_style_rule"]) != set(catalogs["manual_rule"]):
+            raise BaselineRuleConfigurationError(
+                "Baseline catalogs must cover the same techniques"
+            )
+        return catalogs
+
+    @staticmethod
+    def _build_baseline_rule_text(
+        index_name,
+        host,
+        splunk_source,
+        search_expression,
+    ):
+        return (
+            f'search index={index_name} sourcetype=_json '
+            f'source="{splunk_source}" host="{host}" '
+            f"{search_expression}"
+        )
+
+    @classmethod
+    def _evaluate_baseline_rule(
+        cls,
+        *,
+        baseline_kind,
+        rule,
+        source,
+        index_name,
+        test_windows,
+        groups,
+        train_test_split,
+    ):
+        rule_text = cls._build_baseline_rule_text(
+            index_name,
+            source["host"],
+            source["splunk_source"],
+            rule["search_expression"],
+        )
+        true_positive = false_positive = true_negative = false_negative = 0
+        detection_delays = []
+        unmeasured_attack_windows = []
+        baseline_windows = []
+
+        for evaluation_window in test_windows:
+            run_id = evaluation_window["attack_run_id"]
+            group = groups[run_id]
+            (
+                started_at,
+                completed_at,
+                _total_query,
+                detection_query,
+                time_to_detect_query,
+            ) = cls._build_run_queries(
+                index_name,
+                source["host"],
+                rule["search_expression"],
+                group["run"],
+                source["splunk_source"],
+            )
+            total_count = evaluation_window["event_count"]
+            hit_count = cls._execute_count_query(
+                detection_query,
+                "hit_count",
+            )
+            if hit_count > total_count:
+                raise SplunkEvaluationError(
+                    "Splunk baseline hit count exceeded the window event count"
+                )
+
+            missed_count = total_count - hit_count
+            if group["is_positive"]:
+                true_positive += hit_count
+                false_negative += missed_count
+            else:
+                false_positive += hit_count
+                true_negative += missed_count
+
+            baseline_window = {
+                "attack_run_id": run_id,
+                "label": evaluation_window["label"],
+                "started_at": started_at.isoformat(),
+                "completed_at": completed_at.isoformat(),
+                "event_count": total_count,
+                "hit_count": hit_count,
+                "miss_count": missed_count,
+                "detection_query": detection_query,
+            }
+            if group["is_positive"]:
+                first_detection_epoch = cls._execute_min_time_query(
+                    time_to_detect_query,
+                )
+                if first_detection_epoch is None:
+                    reason = (
+                        "No event matched the baseline rule in this "
+                        "attack window."
+                        if hit_count == 0
+                        else (
+                            "Splunk reported baseline hits but returned no "
+                            "minimum event timestamp."
+                        )
+                    )
+                    delay_seconds = None
+                    first_detection_timestamp = None
+                    unmeasured_attack_windows.append({
+                        "attack_run_id": run_id,
+                        "reason": reason,
+                    })
+                else:
+                    start_epoch = started_at.timestamp()
+                    end_epoch = completed_at.timestamp()
+                    if not start_epoch <= first_detection_epoch <= end_epoch:
+                        raise SplunkEvaluationError(
+                            "Splunk returned a baseline detection timestamp "
+                            "outside the attack-run window"
+                        )
+                    delay_seconds = first_detection_epoch - start_epoch
+                    first_detection_timestamp = datetime.fromtimestamp(
+                        first_detection_epoch,
+                        tz=timezone.utc,
+                    ).isoformat()
+                    detection_delays.append(delay_seconds)
+
+                baseline_window.update({
+                    "time_to_detect_query": time_to_detect_query,
+                    "first_detection_timestamp": first_detection_timestamp,
+                    "time_to_detect_seconds": delay_seconds,
+                    "time_to_detect_unavailable_reason": reason
+                    if first_detection_epoch is None
+                    else None,
+                })
+            baseline_windows.append(baseline_window)
+
+        metrics = cls._metrics(
+            true_positive,
+            false_positive,
+            true_negative,
+            false_negative,
+        )
+        mean_delay = (
+            sum(detection_delays) / len(detection_delays)
+            if detection_delays
+            else None
+        )
+        speed_score = (
+            max(0.0, 1.0 - mean_delay / cls.SPEED_REFERENCE_SECONDS)
+            if mean_delay is not None
+            else None
+        )
+        confidence_score = None
+        if (
+            speed_score is not None
+            and metrics["recall"] is not None
+            and metrics["false_positive_rate"] is not None
+        ):
+            confidence_score = (
+                cls.CONFIDENCE_RECALL_WEIGHT * metrics["recall"]
+                + cls.CONFIDENCE_SPECIFICITY_WEIGHT
+                * (1.0 - metrics["false_positive_rate"])
+                + cls.CONFIDENCE_SPEED_WEIGHT * speed_score
+            )
+        confusion_matrix = {
+            "true_positive": true_positive,
+            "false_positive": false_positive,
+            "true_negative": true_negative,
+            "false_negative": false_negative,
+        }
+        comparison_details = {
+            "baseline_kind": baseline_kind,
+            "rule_source": rule["source_file"],
+            "rule_text": rule_text,
+            "technique_id": source["run"].technique_id,
+            "evaluation_method": "splunk_rest_attack_run_window_holdout",
+            "evaluation_scope": "attack_run_grouped_train_test",
+            "generalization_claim": False,
+            "windows": baseline_windows,
+            "confusion_matrix": confusion_matrix,
+            "metrics": metrics,
+            "detection_delay": {
+                "mean_seconds": mean_delay,
+                "measured_attack_windows": len(detection_delays),
+                "unmeasured_windows": unmeasured_attack_windows,
+                "unavailable_reason": (
+                    None
+                    if mean_delay is not None
+                    else (
+                        "No attack test window returned a matching event "
+                        "timestamp."
+                    )
+                ),
+            },
+            "confidence_score": {
+                "value": confidence_score,
+                "measured": confidence_score is not None,
+                "unavailable_reason": (
+                    None
+                    if confidence_score is not None
+                    else (
+                        "A measured attack-window detection delay is required."
+                    )
+                ),
+            },
+            "train_test_split": train_test_split,
+        }
+        if baseline_kind == "manual_rule":
+            comparison_details["manual_authoring_time_seconds"] = (
+                rule["authoring_time_seconds"]
+            )
+
+        return {
+            "baseline_rule_name": rule["rule_name"],
+            "baseline_detection_query": rule_text,
+            "baseline_detection_rate": metrics["recall"] or 0.0,
+            "baseline_false_positive_rate": (
+                metrics["false_positive_rate"] or 0.0
+            ),
+            "baseline_time_to_detect": mean_delay,
+            "baseline_confidence_score": confidence_score,
+            "comparison_details": comparison_details,
+        }
 
     @classmethod
     def _execute_single_result_query(cls, query):
@@ -636,6 +960,19 @@ class EvaluationWorkflowService:
             groups,
             source["run"].id,
         )
+        baseline_catalogs = cls._load_baseline_rules()
+        source_technique_id = source["run"].technique_id
+        if source_technique_id in baseline_catalogs["splunk_style_rule"]:
+            positive_techniques = {
+                groups[run_id]["run"].technique_id
+                for run_id, group in groups.items()
+                if group["is_positive"]
+            }
+            if positive_techniques != {source_technique_id}:
+                raise InvalidEvaluationDataset(
+                    "Per-technique baseline evaluation requires all "
+                    "positive attack runs to use the source technique"
+                )
         if source["sample"].id in {
             event["sample_id"]
             for run_id in test_run_ids
@@ -661,7 +998,7 @@ class EvaluationWorkflowService:
             ) = cls._build_run_queries(
                 index_name,
                 source["host"],
-                phrase,
+                f'"{phrase}"',
                 run,
                 source["splunk_source"],
             )
@@ -896,12 +1233,38 @@ class EvaluationWorkflowService:
                 "unavailable_reason": confidence_unavailable_reason,
             },
             "confidence_score_measured": confidence_score is not None,
-            "baseline": {
+            "always_negative_sanity_check": {
                 "name": "No-alert baseline (always negative)",
+                "role": "sanity_check_only",
                 "confusion_matrix": baseline_confusion,
                 "metrics": baseline_metrics,
             },
         }
+
+        baseline_results = []
+        for baseline_kind, rules in baseline_catalogs.items():
+            rule_config = rules.get(source_technique_id)
+            if rule_config is None:
+                continue
+            baseline_results.append(cls._evaluate_baseline_rule(
+                baseline_kind=baseline_kind,
+                rule=rule_config,
+                source=source,
+                index_name=index_name,
+                test_windows=test_windows,
+                groups=groups,
+                train_test_split=details["train_test_split"],
+            ))
+        details["baseline_comparison_status"] = (
+            "completed"
+            if len(baseline_results) == 2
+            else "unavailable_for_source_technique"
+        )
+        if len(baseline_results) != 2:
+            details["baseline_comparison_unavailable_reason"] = (
+                "No paired per-technique baseline rules are configured "
+                "for the source technique."
+            )
 
         evaluated_at = datetime.now(timezone.utc)
         evaluation = Evaluation(
@@ -919,36 +1282,30 @@ class EvaluationWorkflowService:
         db.session.add(evaluation)
         db.session.flush()
 
-        baseline_comparison = BaselineComparison(
-            evaluation_id=evaluation.id,
-            baseline_rule_name="No-alert baseline (always negative)",
-            baseline_detection_query=None,
-            baseline_detection_rate=baseline_metrics["recall"] or 0.0,
-            baseline_false_positive_rate=(
-                baseline_metrics["false_positive_rate"] or 0.0
-            ),
-            baseline_time_to_detect=None,
-            baseline_confidence_score=0.0,
-            detection_rate_difference=(
-                metrics["recall"] or 0.0
-            ) - (baseline_metrics["recall"] or 0.0),
-            false_positive_rate_difference=(
-                metrics["false_positive_rate"] or 0.0
-            ) - (baseline_metrics["false_positive_rate"] or 0.0),
-            time_to_detect_difference=None,
-            comparison_details={
-                "evaluation_scope": details["evaluation_scope"],
-                "generalization_claim": False,
-                "evaluated_confusion_matrix": confusion_matrix,
-                "evaluated_metrics": metrics,
-                "baseline_confusion_matrix": baseline_confusion,
-                "baseline_metrics": baseline_metrics,
-                "train_test_split": details["train_test_split"],
-                "evaluated_confidence_score": confidence_score,
-                "confidence_score_measured": confidence_score is not None,
-            },
-            compared_at=evaluated_at,
-        )
-        db.session.add(baseline_comparison)
+        baseline_comparisons = []
+        for baseline_result in baseline_results:
+            comparison = BaselineComparison(
+                evaluation_id=evaluation.id,
+                **baseline_result,
+                compared_at=evaluated_at,
+            )
+            comparison.detection_rate_difference = (
+                evaluation.detection_rate
+                - comparison.baseline_detection_rate
+            )
+            comparison.false_positive_rate_difference = (
+                evaluation.false_positive_rate
+                - comparison.baseline_false_positive_rate
+            )
+            comparison.time_to_detect_difference = (
+                evaluation.time_to_detect
+                - comparison.baseline_time_to_detect
+                if evaluation.time_to_detect is not None
+                and comparison.baseline_time_to_detect is not None
+                else None
+            )
+            db.session.add(comparison)
+            baseline_comparisons.append(comparison)
+
         db.session.commit()
-        return evaluation, baseline_comparison
+        return evaluation, baseline_comparisons

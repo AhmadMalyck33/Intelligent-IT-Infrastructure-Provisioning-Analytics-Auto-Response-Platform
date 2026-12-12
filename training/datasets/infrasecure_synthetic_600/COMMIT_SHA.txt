@@ -1,0 +1,2 @@
+0c09b3cf41d16da7100cdd5ebc6327905b409599
+This is the full 40-character Git SHA for this generated package version.

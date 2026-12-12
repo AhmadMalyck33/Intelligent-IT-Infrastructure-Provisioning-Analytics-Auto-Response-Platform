@@ -107,7 +107,8 @@ and Ansible's `copy`/`template` tasks transfer their specific role assets from
 the controller when used. Repository searches found no remaining guest-side
 reader of `/workspace/IT-Infrastructure-Platform`, so no broad or replacement
 project copy is needed. Before launching the managed provisioner, the backend
-validates the script's SHA-256 against the committed
+validates a combined SHA-256 of the script and its imported helper module
+against the committed
 `infrastructure/multi-machine/provisioner.sha256` and refuses to start on a
 missing, malformed, or mismatched digest.
 Existing guests must be reloaded for Vagrant to detach any previously mounted
@@ -116,7 +117,8 @@ folder; editing the configuration alone does not change a running VM.
 **Regression tests:** `test_vagrant_shared_folder_security.py` parses the
 synced-folder declarations in both Vagrantfiles and rejects active shares of
 the repository root or known `.env` locations. The managed VM service tests
-verify that a checksum mismatch prevents process launch.
+verify that a checksum mismatch prevents process launch and that modifications
+to the imported helper module invalidate the combined digest.
 
 ## Controls verified
 

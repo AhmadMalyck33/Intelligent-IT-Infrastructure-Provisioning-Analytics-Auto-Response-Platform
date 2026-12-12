@@ -33,22 +33,35 @@ window.Dashboard = (() => {
         recoveries: [],
         summary: null,
         splunk: null,
+        aiModelStatus: null,
+        aiWorkflowMessage: null,
+        analyzingLogIds: new Set(),
+        validatingRuleIds: new Set(),
+        selectedRuleId: null,
         health: null,
         errors: []
     };
     let controlledSimulationInProgress = false;
 
     const mitreTechniqueCatalog = [
-        ["T1059.004", "Unix Shell"],
-        ["T1053.003", "Cron"],
-        ["T1070.002", "Clear Linux or Mac System Logs"],
-        ["T1136.001", "Local Account"],
-        ["T1087.001", "Local Account Discovery"],
-        ["T1082", "System Information Discovery"],
-        ["T1016", "System Network Configuration Discovery"],
-        ["T1057", "Process Discovery"],
-        ["T1098.004", "SSH Authorized Keys"],
-        ["T1548.003", "Sudo and Sudo Caching"]
+        ["T1059.004", "Unix Shell", ["TA0002"]],
+        ["T1053.003", "Cron", ["TA0002", "TA0003", "TA0004"]],
+        ["T1070.002", "Clear Linux or Mac System Logs", ["TA0005"]],
+        ["T1136.001", "Local Account", ["TA0003"]],
+        ["T1087.001", "Local Account Discovery", ["TA0007"]],
+        ["T1082", "System Information Discovery", ["TA0007"]],
+        ["T1016", "System Network Configuration Discovery", ["TA0007"]],
+        ["T1057", "Process Discovery", ["TA0007"]],
+        ["T1098.004", "SSH Authorized Keys", ["TA0003", "TA0004"]],
+        ["T1548.003", "Sudo and Sudo Caching", ["TA0004"]]
+    ];
+
+    const mitreTacticCatalog = [
+        ["TA0002", "Execution"],
+        ["TA0003", "Persistence"],
+        ["TA0004", "Privilege Escalation"],
+        ["TA0005", "Defense Evasion"],
+        ["TA0007", "Discovery"]
     ];
 
     const viewInformation = {
@@ -131,7 +144,7 @@ window.Dashboard = (() => {
             value === "" ||
             !Number.isFinite(Number(value))
         ) {
-            return "—";
+            return "Not measured";
         }
 
         return `${(Number(value) * 100).toFixed(2)}%`;
@@ -144,7 +157,7 @@ window.Dashboard = (() => {
             value === "" ||
             !Number.isFinite(Number(value))
         ) {
-            return "—";
+            return "Not measured";
         }
 
         const number = Number(value);
@@ -231,9 +244,29 @@ window.Dashboard = (() => {
         const labels = {
             action_verified: "Action verified",
             marker_collected: "Marker only",
-            missing: "Missing"
+            missing: "No marker"
         };
         return labels[status] || formatStatus(status);
+    }
+
+    function getJournalEvidenceTitle(item) {
+        const journal = item.evidence_details?.journal_evidence;
+        const auditdStatus = String(
+            item.evidence_details?.auditd_evidence?.status || ""
+        ).toLowerCase();
+        if (
+            String(journal?.status || "").toLowerCase() === "missing" &&
+            auditdStatus === "action_verified"
+        ) {
+            return (
+                "The generic journal marker was not found; " +
+                "scenario-specific auditd evidence was verified separately."
+            );
+        }
+        return safeValue(
+            journal?.provenance,
+            "Run-specific journal action or marker evidence."
+        );
     }
 
     function getHecStatus(item) {
@@ -409,10 +442,10 @@ window.Dashboard = (() => {
             `Run #${attackRun.id}`,
             `scenario execution: ${getExecutionStatus(attackRun)}`,
             `local evidence: ${getRunVerification(attackRun)}`,
-            `journal evidence: ${getJournalEvidenceStatus(attackRun)}`,
+            `journal marker/action: ${getJournalEvidenceStatus(attackRun)}`,
             `auditd: ${getAuditdStatus(attackRun)}`,
             `HEC delivery: ${getHecStatus(attackRun)}`,
-            `Splunk detection: ${detection.status}`,
+            `Held-out Splunk detection: ${detection.status}`,
             `recovery verification: ${getRecoveryVerification(recovery)}`,
             `snapshot retention: ${getSnapshotRetention(recovery)}`
         ].join(" | ");
@@ -658,6 +691,18 @@ window.Dashboard = (() => {
         }
     }
 
+    async function loadAIModelStatus() {
+        try {
+            state.aiModelStatus = await window.API.getAIModelStatus();
+        } catch (error) {
+            state.aiModelStatus = {
+                status: "unavailable",
+                model_available: false,
+                message: error.message
+            };
+        }
+    }
+
     // --------------------------------------------------
     // Load all backend resources
     // --------------------------------------------------
@@ -681,7 +726,8 @@ window.Dashboard = (() => {
             loadResource("recoveries", "getRecoveries", "recoveries"),
             loadResource("summary", "getResultsSummary", null),
             loadResource("splunk", "getSplunkConnection", null),
-            loadResource("health", "getHealth", null)
+            loadResource("health", "getHealth", null),
+            loadAIModelStatus()
         ];
 
         await Promise.all(requests);
@@ -1186,7 +1232,7 @@ window.Dashboard = (() => {
                     render: (item) =>
                         statusBadge(
                             getJournalEvidenceStatus(item),
-                            item.evidence_details?.journal_evidence?.provenance
+                            getJournalEvidenceTitle(item)
                         )
                 },
 
@@ -1459,7 +1505,7 @@ window.Dashboard = (() => {
 
 function renderMitreCoverage() {
     const techniqueRecords = mitreTechniqueCatalog.map(
-        ([techniqueId, techniqueName]) => {
+        ([techniqueId, techniqueName, tacticIds]) => {
             const runs = state.attacks.filter(
                 (attack) =>
                     String(attack.technique_id || "")
@@ -1471,6 +1517,7 @@ function renderMitreCoverage() {
             return {
                 technique_id: techniqueId,
                 technique_name: techniqueName,
+                tactic_ids: tacticIds,
                 run_count: sourceError("attacks") ? "—" : runs.length,
                 coverage_status: coverage.status,
                 detection_summary: coverage.detectionSummary
@@ -1505,11 +1552,137 @@ function renderMitreCoverage() {
             "No configured MITRE scenarios are available."
         )
     );
+
+    renderTechniqueTacticHeatmap();
+}
+
+function renderTechniqueTacticHeatmap() {
+    const records = window.DashboardEvidence.buildTechniqueTacticHeatmap({
+        techniques: mitreTechniqueCatalog.map(
+            ([id, name, tacticIds]) => ({
+                id,
+                name,
+                tactic_ids: tacticIds
+            })
+        ),
+        tactics: mitreTacticCatalog,
+        attackRuns: state.attacks,
+        evaluations: state.evaluations,
+        evidenceUnavailable: Boolean(
+            sourceError("attacks") || sourceError("evaluations")
+        )
+    });
+    const statusLabels = {
+        detected: "Detected",
+        missed: "Missed",
+        partial: "Partial / false positive",
+        untested: "Untested",
+        unavailable: "Unavailable",
+        not_applicable: "—"
+    };
+    const columns = [
+        {
+            render: (item) =>
+                `${item.technique_id} - ${item.technique_name}`
+        },
+        ...mitreTacticCatalog.map(([tacticId]) => ({
+            render: (item) => {
+                const evidence = item.cells[tacticId];
+                const cell = document.createElement("div");
+                cell.className = `heatmap-cell heatmap-${evidence.status}`;
+
+                const status = document.createElement("span");
+                status.className = "heatmap-cell-status";
+                status.textContent = statusLabels[evidence.status];
+                cell.appendChild(status);
+
+                if (evidence.status !== "not_applicable") {
+                    const support = document.createElement("small");
+                    support.className = "heatmap-cell-support";
+                    support.textContent =
+                        evidence.attack_runs === null
+                            ? "Run support unavailable"
+                            : `${evidence.attack_runs} attack / `
+                                + `${evidence.benign_runs} benign runs`;
+                    cell.appendChild(support);
+                    cell.setAttribute(
+                        "aria-label",
+                        `${statusLabels[evidence.status]}; ${support.textContent}`
+                    );
+                } else {
+                    cell.setAttribute("aria-label", "Not applicable");
+                }
+                return cell;
+            }
+        }))
+    ];
+
+    renderTable(
+        "mitre-heatmap-table",
+        records,
+        columns,
+        "No technique records available."
+    );
 }
 
     // --------------------------------------------------
     // AI detection rules
     // --------------------------------------------------
+
+    function setAIWorkflowMessage(text, status = "") {
+        state.aiWorkflowMessage = text
+            ? { text, status }
+            : null;
+        const message = getElement("ai-workflow-message");
+
+        if (!message) return;
+
+        message.textContent = text || "";
+        message.className = text
+            ? `dashboard-message show ${status}`.trim()
+            : "dashboard-message";
+    }
+
+    function renderAIModelStatus() {
+        const status = state.aiModelStatus || {};
+        const heading = getElement("ai-model-status");
+        const details = getElement("ai-model-details");
+        const ready = (
+            status.status === "available" &&
+            status.model_available === true
+        );
+        const modelName = safeValue(status.configured_model, "Not configured");
+
+        if (heading) {
+            heading.textContent = ready
+                ? `Ready · ${modelName}`
+                : `Unavailable · ${modelName}`;
+            heading.className = ready
+                ? "ai-model-status ready"
+                : "ai-model-status unavailable";
+        }
+
+        if (details) {
+            const classifier = status.models?.optional_advisory_classifier;
+            const classifierStatus = classifier?.status || "not reported";
+            details.textContent = ready
+                ? `Local Ollama is available. The app uses this base model for candidate-rule generation. Optional SmolLM2 classifier: ${classifierStatus}. Generated rules require review and are not activated as alerts.`
+                : safeValue(
+                    status.message,
+                    status.status === "available"
+                        ? "The configured model is not installed in Ollama."
+                        : "Start local Ollama and verify the configured model."
+                );
+        }
+
+        const message = getElement("ai-workflow-message");
+        if (message && state.aiWorkflowMessage) {
+            message.textContent = state.aiWorkflowMessage.text;
+            message.className = (
+                `dashboard-message show ${state.aiWorkflowMessage.status}`
+            ).trim();
+        }
+    }
 
     function renderAIRules() {
         const candidateRules = state.rules.filter((rule) =>
@@ -1566,7 +1739,10 @@ function renderMitreCoverage() {
             });
         }
 
-        showRuleDetail(null);
+        const selectedRule = state.rules.find(
+            (rule) => String(rule.id) === String(state.selectedRuleId)
+        );
+        showRuleDetail(selectedRule || null);
     }
 
     function showRuleDetail(rule) {
@@ -1612,6 +1788,70 @@ function renderMitreCoverage() {
 
             content.appendChild(wrapper);
         });
+
+        const analysis = rule.analysis_result || {};
+        if (analysis.detected !== undefined) {
+            const classification = document.createElement("div");
+            const heading = document.createElement("strong");
+            const paragraph = document.createElement("p");
+            heading.textContent = "AI analysis";
+            paragraph.textContent = [
+                `Detected: ${analysis.detected ? "yes" : "no"}`,
+                `Severity: ${safeValue(analysis.severity)}`,
+                `Explanation: ${safeValue(analysis.explanation)}`,
+                `Remediation: ${safeValue(analysis.remediation)}`
+            ].join(" · ");
+            classification.append(heading, paragraph);
+            content.appendChild(classification);
+        }
+
+        const classifier = analysis.classifier;
+        if (classifier && classifier.status) {
+            const classifierBlock = document.createElement("div");
+            const heading = document.createElement("strong");
+            const paragraph = document.createElement("p");
+            heading.textContent = "Optional advisory classifier";
+            paragraph.textContent = classifier.prediction
+                ? `${classifier.status}: ${classifier.prediction.category} · ${classifier.prediction.severity}. Requires human review.`
+                : `${classifier.status}${classifier.error_code
+                    ? ` (${classifier.error_code})`
+                    : ""}. Requires human review.`;
+            classifierBlock.append(heading, paragraph);
+            content.appendChild(classifierBlock);
+        }
+
+        const validation = analysis.rule_validation;
+        if (validation) {
+            const validationBlock = document.createElement("div");
+            const heading = document.createElement("strong");
+            const paragraph = document.createElement("p");
+            heading.textContent = "Splunk rule validation";
+            paragraph.textContent = validation.splunk_syntax_verified
+                ? `Search accepted by Splunk. Source event match: ${
+                    validation.sample_event_matched === true
+                        ? "yes"
+                        : validation.sample_event_matched === false
+                            ? "no"
+                            : "not confirmed"
+                }.`
+                : "Candidate only. Run a read-only Splunk validation before review.";
+            validationBlock.append(heading, paragraph);
+            content.appendChild(validationBlock);
+
+            if (validation.valid === true && rule.source_log_sample_id) {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.className = "text-button";
+                button.dataset.validateAiRule = rule.id;
+                button.disabled = state.validatingRuleIds.has(Number(rule.id));
+                button.textContent = validation.splunk_syntax_verified
+                    ? "Recheck in Splunk"
+                    : state.validatingRuleIds.has(Number(rule.id))
+                        ? "Validating in Splunk..."
+                        : "Validate read-only search in Splunk";
+                content.appendChild(button);
+            }
+        }
     }
 
     // --------------------------------------------------
@@ -1798,6 +2038,8 @@ function renderEvaluations() {
         sourceError("comparisons") ? "—" : state.comparisons.length
     );
 
+    renderAIEventOutcomes();
+
     renderTable(
         "evaluations-table",
         state.evaluations,
@@ -1922,6 +2164,195 @@ function renderEvaluations() {
             "No baseline comparison records available."
         )
     );
+
+    renderPerTechniqueBaselineComparisons();
+}
+
+function renderAIEventOutcomes() {
+    const unavailableResource = ["rules", "attacks", "logs"].find(
+        (resource) => sourceError(resource)
+    );
+    const readinessMessage = getElement(
+        "evaluation-readiness-message"
+    );
+    if (unavailableResource) {
+        if (readinessMessage) {
+            readinessMessage.textContent =
+                `Run-linked readiness is unavailable because ${unavailableResource} could not be loaded.`;
+        }
+        renderTable(
+            "ai-event-outcomes-table",
+            [],
+            Array(8).fill({}),
+            emptyMessage(
+                unavailableResource,
+                "Run-linked AI outcomes are unavailable."
+            )
+        );
+        return;
+    }
+
+    const evidence = window.DashboardEvidence;
+    if (
+        typeof evidence?.buildAIEventOutcomes !== "function" ||
+        typeof evidence?.summarizeEvaluationReadiness !== "function"
+    ) {
+        if (readinessMessage) {
+            readinessMessage.textContent =
+                "The AI outcome view needs newer dashboard files. Reload the page; other dashboard sections can still load.";
+        }
+        renderTable(
+            "ai-event-outcomes-table",
+            [],
+            Array(8).fill({}),
+            "Reload the page to update the AI outcome view."
+        );
+        return;
+    }
+
+    const outcomes = evidence.buildAIEventOutcomes({
+        rules: state.rules,
+        attackRuns: state.attacks,
+        logs: state.logs
+    });
+    const readiness = evidence.summarizeEvaluationReadiness({
+        rules: state.rules,
+        attackRuns: state.attacks,
+        logs: state.logs
+    });
+
+    if (readinessMessage) {
+        const readinessState = readiness.minimum_counts_met
+            ? "Minimum run-group counts are present, but each rule still needs "
+                + "matching host, journal-source, and provenance validation."
+            : "Formal grouped evaluation is not ready: "
+                + `the dashboard currently finds ${readiness.verified_attack_run_groups} `
+                + "verified attack-source run group(s) and "
+                + `${readiness.benign_workload_run_groups} explicitly recorded benign-workload `
+                + `run group(s). At least ${readiness.minimum_run_groups_per_class} independent `
+                + "groups per class are required, on a compatible host and journal source. "
+                + "A single matched event confirms pipeline behavior only; it is not a performance metric.";
+        readinessMessage.textContent = readinessState;
+    }
+
+    renderTable(
+        "ai-event-outcomes-table",
+        outcomes,
+        [
+            {
+                render: (item) =>
+                    `#${safeValue(item.id)} · ${safeValue(item.rule_name)}`
+            },
+            {
+                render: (item) =>
+                    item.run_id === null || item.run_id === undefined
+                        ? "Run link unavailable"
+                        : `#${item.run_id}`
+            },
+            {
+                render: (item) => item.run
+                    ? `${safeValue(item.run.technique_id)} · `
+                        + `${safeValue(item.run.test_name || item.run.attack_name)}`
+                    : "Run details unavailable"
+            },
+            {
+                render: (item) => item.model_detected === null
+                    ? "Not recorded"
+                    : `${item.model_detected ? "Detected" : "Not detected"}`
+                        + (item.severity ? ` · ${item.severity}` : "")
+            },
+            {
+                render: (item) =>
+                    item.syntax_verified ? "Verified" : "Not verified"
+            },
+            {
+                render: (item) => {
+                    if (item.source_event_matched === null) return "Not checked";
+                    if (!item.source_event_matched) return "No match";
+                    return item.matching_event_count === null
+                        ? "Matched"
+                        : `Matched (${item.matching_event_count})`;
+                }
+            },
+            {
+                render: (item) => safeValue(item.status, "Unavailable")
+            },
+            {
+                render: (item) => formatDate(item.created_at)
+            }
+        ],
+        "No AI rules are linked to analyzed log events yet. Analyze an eligible verified lab event from Logs to see its run-level outcome here."
+    );
+}
+
+function renderPerTechniqueBaselineComparisons() {
+    const records =
+        window.DashboardEvidence.buildPerTechniqueBaselineComparisons({
+            evaluations: state.evaluations,
+            comparisons: state.comparisons,
+            attackRuns: state.attacks,
+            evidenceUnavailable: Boolean(
+                sourceError("evaluations") ||
+                sourceError("comparisons") ||
+                sourceError("attacks")
+            )
+        });
+    const formatMetric = window.DashboardEvidence.formatEvidenceMetric;
+        const evidenceError =
+            sourceError("evaluations") ||
+            sourceError("comparisons") ||
+            sourceError("attacks");
+
+    renderTable(
+        "technique-comparisons-table",
+        records,
+        [
+            { render: (item) => `#${item.evaluation_id}` },
+            {
+                render: (item) =>
+                    `${item.technique_id} - ${item.technique_name}`
+            },
+            { key: "baseline_label" },
+            {
+                render: (item) =>
+                    `${item.run_support.attack_runs} attack / `
+                    + `${item.run_support.benign_runs} benign`
+            },
+            {
+                render: (item) =>
+                    formatMetric(item.ai_recall, "percentage")
+            },
+            {
+                render: (item) =>
+                    formatMetric(item.baseline_recall, "percentage")
+            },
+            {
+                render: (item) =>
+                    formatMetric(
+                        item.ai_false_positive_rate,
+                        "percentage"
+                    )
+            },
+            {
+                render: (item) =>
+                    formatMetric(
+                        item.baseline_false_positive_rate,
+                        "percentage"
+                    )
+            },
+            {
+                render: (item) =>
+                    formatMetric(item.ai_delay_seconds, "seconds")
+            },
+            {
+                render: (item) =>
+                    formatMetric(item.baseline_delay_seconds, "seconds")
+            }
+        ],
+        evidenceError
+            ? `Unable to load per-technique evidence: ${evidenceError.message}`
+            : "No paired per-technique baseline comparisons are recorded."
+    );
 }
 
 
@@ -1988,6 +2419,8 @@ function renderResponses() {
                         label = details.action_executed === true
                             ? "Test only; action executed"
                             : "Test only; not executed";
+                    } else if (status === "suppressed") {
+                        label = "Suppressed";
                     } else if (
                         status === "completed" &&
                         details.action_executed === true &&
@@ -2009,9 +2442,17 @@ function renderResponses() {
                     } else {
                         label = formatStatus(status || "Unavailable");
                     }
+                    const reason = details.reason
+                        ? `; ${safeValue(details.reason, "No reason recorded")}`
+                        : "";
+                    const statusDescription =
+                        `Recorded execution status: ${safeValue(
+                            item.execution_status,
+                            "unavailable"
+                        )}${reason}`;
                     return statusBadge(
                         label,
-                        `Recorded execution status: ${safeValue(item.execution_status, "unavailable")}`
+                        statusDescription
                     );
                 }
             },
@@ -2140,6 +2581,101 @@ function renderResponses() {
     // Security logs
     // --------------------------------------------------
 
+    function isPrivateLabIPv4(value) {
+        const parts = String(value || "").split(".").map(Number);
+        if (
+            parts.length !== 4 ||
+            parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)
+        ) {
+            return false;
+        }
+        return (
+            parts[0] === 10 ||
+            (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+            (parts[0] === 192 && parts[1] === 168)
+        );
+    }
+
+    function isAIAnalysisEligible(item) {
+        const parsedData = item.parsed_data || {};
+        const journal = parsedData.journal_event;
+        const testOnly = ["true", "1", "yes"].includes(
+            String(parsedData.test_only || "").toLowerCase()
+        );
+        if (
+            testOnly ||
+            !String(item.source || "").startsWith("journald:") ||
+            !journal ||
+            typeof journal.MESSAGE !== "string" ||
+            !journal.MESSAGE.trim() ||
+            ![
+                "native_systemd_journal",
+                "controlled_lab_simulation",
+                "controlled_lab_auditd"
+            ].includes(parsedData.event_origin)
+        ) {
+            return false;
+        }
+
+        const unit = String(journal._SYSTEMD_UNIT || "");
+        const supportedJournalSource =
+            unit === "ssh.service" ||
+            unit === "auditd" ||
+            String(journal.SYSLOG_FACILITY || "") === "22";
+        const run = state.attacks.find(
+            (attack) => String(attack.id) === String(item.attack_run_id)
+        );
+        const system = run && state.systems.find(
+            (candidate) => String(candidate.id) === String(run.system_id)
+        );
+
+        return Boolean(
+            supportedJournalSource &&
+            run &&
+            String(run.execution_status).toLowerCase() === "completed" &&
+            String(run.evidence_status).toLowerCase() === "verified" &&
+            system &&
+            String(system.environment).toLowerCase() === "lab" &&
+            isPrivateLabIPv4(system.ip_address)
+        );
+    }
+
+    function createLogAIAction(item) {
+        const existingRule = state.rules.find(
+            (rule) => Number(rule.source_log_sample_id) === Number(item.id)
+        );
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "text-button";
+
+        if (existingRule) {
+            button.textContent = "View AI rule";
+            button.dataset.viewAiRule = existingRule.id;
+            return button;
+        }
+
+        const eligible = isAIAnalysisEligible(item);
+        const modelReady = (
+            state.aiModelStatus?.status === "available" &&
+            state.aiModelStatus?.model_available === true
+        );
+        const busy = state.analyzingLogIds.has(Number(item.id));
+        button.disabled = !eligible || !modelReady || busy;
+        button.textContent = busy
+            ? "Analyzing..."
+            : "Analyze with local AI";
+        if (!eligible) {
+            button.title =
+                "Requires a completed verified lab run and supported journal evidence.";
+        } else if (!modelReady) {
+            button.title =
+                "The configured local Ollama model is not ready.";
+        } else {
+            button.dataset.analyzeLogId = item.id;
+        }
+        return button;
+    }
+
     function renderLogs() {
         setText(
             "logs-total",
@@ -2219,6 +2755,11 @@ function renderResponses() {
                 {
                     render: (item) =>
                         formatDate(item.timestamp)
+                },
+
+                {
+                    render: (item) =>
+                        createLogAIAction(item)
                 }
             ],
             emptyMessage(
@@ -2226,6 +2767,75 @@ function renderResponses() {
                 "No security log samples available."
             )
         );
+    }
+
+    async function handleLogAIAction(event) {
+        const viewButton = event.target.closest("[data-view-ai-rule]");
+        if (viewButton) {
+            const rule = state.rules.find(
+                (item) =>
+                    String(item.id) === viewButton.dataset.viewAiRule
+            );
+            if (rule) {
+                state.selectedRuleId = rule.id;
+                switchView("ai-rules");
+                showRuleDetail(rule);
+            }
+            return;
+        }
+
+        const analyzeButton = event.target.closest("[data-analyze-log-id]");
+        if (!analyzeButton || analyzeButton.disabled) return;
+
+        const sampleId = Number(analyzeButton.dataset.analyzeLogId);
+        if (!Number.isSafeInteger(sampleId) || sampleId <= 0) return;
+
+        state.analyzingLogIds.add(sampleId);
+        renderLogs();
+        setAIWorkflowMessage(
+            `Analyzing collected log sample ${sampleId} with local Ollama...`,
+            "loading"
+        );
+
+        try {
+            const response = await window.API.analyzeLogSample(sampleId);
+            const analysis = response.analysis || {};
+            if (analysis.ai_rule_id) {
+                state.selectedRuleId = analysis.ai_rule_id;
+            }
+            await refreshDashboard();
+
+            if (analysis.ai_rule_id) {
+                switchView("ai-rules");
+                const rule = state.rules.find(
+                    (item) => Number(item.id) === Number(analysis.ai_rule_id)
+                );
+                if (rule) showRuleDetail(rule);
+                setAIWorkflowMessage(
+                    `AI analysis completed for log sample ${sampleId}. ` +
+                    `Candidate rule #${analysis.ai_rule_id} is saved for human review.`,
+                    "success"
+                );
+            } else {
+                const reasons = analysis.rule_validation?.errors || [];
+                setAIWorkflowMessage(
+                    reasons.length
+                        ? `Analysis completed, but no candidate rule was saved: ${reasons.join("; ")}`
+                        : "Analysis completed without a saved candidate rule. Review the event and model status.",
+                    "error"
+                );
+            }
+            renderAIModelStatus();
+        } catch (error) {
+            setAIWorkflowMessage(
+                `AI analysis failed for log sample ${sampleId}: ${error.message}`,
+                "error"
+            );
+            renderAIModelStatus();
+        } finally {
+            state.analyzingLogIds.delete(sampleId);
+            renderLogs();
+        }
     }
 
     // --------------------------------------------------
@@ -2305,6 +2915,7 @@ function renderResponses() {
         renderInfrastructure();
         renderProvisioningLogs();
         renderMitreCoverage();
+        renderAIModelStatus();
         renderAIRules();
         renderEvaluations();
         renderResponses();
@@ -2380,7 +2991,54 @@ function renderResponses() {
 
         if (!tbody) return;
 
-        tbody.addEventListener("click", (event) => {
+        tbody.addEventListener("click", async (event) => {
+            const validateButton = event.target.closest(
+                "[data-validate-ai-rule]"
+            );
+            if (validateButton) {
+                const ruleId = Number(validateButton.dataset.validateAiRule);
+                if (!Number.isSafeInteger(ruleId) || ruleId <= 0) return;
+
+                state.selectedRuleId = ruleId;
+                state.validatingRuleIds.add(ruleId);
+                validateButton.disabled = true;
+                validateButton.textContent = "Validating in Splunk...";
+                setAIWorkflowMessage(
+                    `Validating candidate rule #${ruleId} with a read-only Splunk search...`,
+                    "loading"
+                );
+                try {
+                    const response = await window.API.validateAIRule(ruleId);
+                    await refreshDashboard();
+                    const validation = response.validation?.rule_validation;
+                    const matched = validation?.sample_event_matched;
+                    const queryUpdated = validation?.query_updated === true;
+                    setAIWorkflowMessage(
+                        matched === true
+                            ? queryUpdated
+                                ? `Rule #${ruleId} was updated to the run-linked journal source and matched its exact source event. It remains a candidate for human review.`
+                                : `Rule #${ruleId} was accepted by Splunk and matched its exact source event. It remains a candidate for human review.`
+                            : matched === false
+                                ? `Rule #${ruleId} was accepted by Splunk but did not confirm a match to its exact source event. It remains a candidate.`
+                                : `Rule #${ruleId} was accepted by Splunk; exact source-event matching was not confirmed. It remains a candidate.`,
+                        matched === false ? "error" : "success"
+                    );
+                } catch (error) {
+                    setAIWorkflowMessage(
+                        `Splunk validation failed for rule #${ruleId}: ${error.message}`,
+                        "error"
+                    );
+                } finally {
+                    state.validatingRuleIds.delete(ruleId);
+                    renderAIModelStatus();
+                    const selectedRule = state.rules.find(
+                        (rule) => Number(rule.id) === ruleId
+                    );
+                    if (selectedRule) showRuleDetail(selectedRule);
+                }
+                return;
+            }
+
             const row = event.target.closest("tr[data-rule-id]");
 
             if (!row) return;
@@ -2390,9 +3048,30 @@ function renderResponses() {
             );
 
             if (rule) {
+                state.selectedRuleId = rule.id;
                 showRuleDetail(rule);
             }
         });
+    }
+
+    function setupLogAIAnalysis() {
+        const tbody = getElement("logs-table");
+        if (tbody) {
+            tbody.addEventListener("click", handleLogAIAction);
+        }
+
+        const refreshButton = getElement("ai-model-refresh-btn");
+        if (refreshButton) {
+            refreshButton.addEventListener("click", async () => {
+                refreshButton.disabled = true;
+                refreshButton.textContent = "Checking...";
+                await loadAIModelStatus();
+                renderAIModelStatus();
+                renderLogs();
+                refreshButton.disabled = false;
+                refreshButton.textContent = "Check model";
+            });
+        }
     }
 
     // --------------------------------------------------
@@ -2433,6 +3112,7 @@ function renderResponses() {
     function initialize() {
         setupNavigation();
         setupRuleSelection();
+        setupLogAIAnalysis();
         setupSystemRegistration();
         setupManagedVMProvision();
         setupManagedVMDestroy();

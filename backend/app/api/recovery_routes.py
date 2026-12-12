@@ -2,14 +2,12 @@
 import ipaddress
 from datetime import datetime, timezone
 
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, jsonify, request
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.api.errors import api_error
 from app.extensions import db
 from app.models import RecoveryLog, AttackRun, System
 from app.services.snapshot_recovery_service import (
-    BaselineRestoreConfirmationRequired,
     RecoveryApprovalRequired,
     RecoveryExecutionError,
     RecoveryRequestError,
@@ -235,64 +233,28 @@ def restore_approved_snapshot():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Request body must be a JSON object"}), 400
-    restore_to_baseline = data.get("restore_to_baseline", False)
-    if not isinstance(restore_to_baseline, bool):
-        return jsonify({"error": "restore_to_baseline must be a boolean"}), 400
 
     try:
         recovery = SnapshotRecoveryService.execute_approved_restore(
             data.get("system_id"),
             data.get("snapshot_identifier"),
             data.get("approval_confirmation"),
-            restore_to_baseline=restore_to_baseline,
         )
-    except BaselineRestoreConfirmationRequired:
-        current_app.logger.info(
-            "Recovery restore was blocked pending explicit baseline selection"
-        )
-        return api_error(
-            "baseline_restore_confirmation_required",
-            "A retained per-run snapshot exists. Set restore_to_baseline=true "
-            "to explicitly restore the registered baseline.",
-            409,
-        )
-    except RecoveryApprovalRequired:
-        current_app.logger.exception("Recovery approval was rejected")
-        return api_error(
-            "recovery_approval_required",
-            "The recovery request does not meet the approval requirements.",
-            403,
-        )
-    except RecoveryRequestError:
-        current_app.logger.exception("Recovery request was rejected")
-        return api_error(
-            "invalid_recovery_request",
-            "The recovery request is invalid.",
-            400,
-        )
-    except LookupError:
-        current_app.logger.exception("Recovery resource was not found")
-        return api_error(
-            "resource_not_found",
-            "The requested resource was not found.",
-            404,
-        )
+    except RecoveryApprovalRequired as error:
+        return jsonify({"error": str(error)}), 403
+    except RecoveryRequestError as error:
+        return jsonify({"error": str(error)}), 400
+    except LookupError as error:
+        return jsonify({"error": str(error)}), 404
     except RecoveryExecutionError as error:
         db.session.rollback()
-        current_app.logger.exception("Snapshot recovery execution failed")
         return jsonify({
-            "error": "recovery_failed",
-            "message": "The recovery operation could not be completed.",
+            "error": str(error),
             "recovery_id": error.recovery_id,
         }), 500
     except SQLAlchemyError:
         db.session.rollback()
-        current_app.logger.exception("Could not store recovery result")
-        return api_error(
-            "database_error",
-            "The recovery result could not be stored.",
-            500,
-        )
+        return jsonify({"error": "Unable to store recovery result"}), 500
 
     return jsonify({
         "message": "Snapshot restored and post-restore checks completed",

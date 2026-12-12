@@ -1,0 +1,106 @@
+{
+  "package_name": "InfraSecure Synthetic Security Event Dataset",
+  "dataset_version": "1.0.0",
+  "provenance_class": "SYNTHETIC",
+  "real_lab_data_included": false,
+  "total_rows": 600,
+  "source_rows": 200,
+  "augmentation": {
+    "variants_per_source_record": 3,
+    "method": "Three deterministic prompt-template variants per source event; no new telemetry observations were collected.",
+    "important_limitation": "Template augmentation increases formatting variation, not independent event diversity. This dataset must not be described as 600 independently collected events."
+  },
+  "split_counts": {
+    "train": 480,
+    "validation": 60,
+    "test": 60
+  },
+  "split_policy": {
+    "seed": 20261210,
+    "ratios": {
+      "train": 0.8,
+      "validation": 0.1,
+      "test": 0.1
+    },
+    "method": "Stratified grouped split by detected/category at source-record level",
+    "grouping": "All three variants from one source sample remain in one split",
+    "source_group_allocation": "For each attack category: 8/1/1 source records; benign: 40/5/5 source records",
+    "leakage_control": "No source record has variants distributed across multiple splits"
+  },
+  "files": {
+    "source/cybersecurity_event_dataset_200.jsonl": {
+      "provenance_class": "SYNTHETIC",
+      "row_count": 200,
+      "creation_script": "Original source (unknown)",
+      "git_commit_sha": null,
+      "sha256": "fca314d7c314c8bf919f16601c57baceaa041b751354fac7db32efa30d58f6b2"
+    },
+    "splits/train.jsonl": {
+      "provenance_class": "SYNTHETIC",
+      "row_count": 480,
+      "creation_script": "scripts/generate_dataset.py",
+      "git_commit_sha": null,
+      "sha256": "1f272967f5d304a765c07fc62873a40d564dc2cabef3b8d59fca0a3ebcb64355"
+    },
+    "splits/validation.jsonl": {
+      "provenance_class": "SYNTHETIC",
+      "row_count": 60,
+      "creation_script": "scripts/generate_dataset.py",
+      "git_commit_sha": null,
+      "sha256": "03fccb25d599fe87fadc471e138fc68db3860369ce0f73f48f88c3cc9a1dd2da"
+    },
+    "splits/test.jsonl": {
+      "provenance_class": "SYNTHETIC",
+      "row_count": 60,
+      "creation_script": "scripts/generate_dataset.py",
+      "git_commit_sha": null,
+      "sha256": "01a97b088812031deb4bd49b5e1f8ae8516f5d4db03b3385a89835aefb02954a"
+    },
+    "scripts/generate_dataset.py": {
+      "provenance_class": "SYNTHETIC",
+      "row_count": null,
+      "creation_script": "scripts/generate_dataset.py",
+      "git_commit_sha": null,
+      "sha256": "ed06199e2910930188d213a44791f8d33c9df4ef05d7504999c94b702bec547a"
+    }
+  },
+  "creation_script": "scripts/generate_dataset.py",
+  "creation_script_commit_sha": null,
+  "git_commit_sha_note": "See COMMIT_SHA.txt for the full SHA of the final package commit. A commit cannot contain its own final SHA in its tracked contents. No historical commit SHA is available for the original source dataset or earlier metrics.",
+  "earlier_metrics": {
+    "provenance": "The historical experiments were described as using synthetic/sanitized data.",
+    "exact_artifact_match": false,
+    "note": "This newly generated 600-row package is not claimed to be the exact dataset/splits used for earlier reported metrics."
+  },
+  "source_provenance": {
+    "file": "source/cybersecurity_event_dataset_200.jsonl",
+    "provenance_class": "SYNTHETIC",
+    "row_count": 200,
+    "creation_script": "Not available in recovered records",
+    "git_commit_sha": null,
+    "source_file_sha256": "fca314d7c314c8bf919f16601c57baceaa041b751354fac7db32efa30d58f6b2",
+    "source_composition": {
+      "attack": 150,
+      "benign": 50
+    }
+  },
+  "category_counts": {
+    "Brute Force Attack": 30,
+    "Command Injection": 30,
+    "Cross-Site Scripting (XSS)": 30,
+    "Data Exfiltration Indicators": 30,
+    "Denial of Service (DoS)": 30,
+    "Directory Traversal": 30,
+    "Malware Execution Indicators": 30,
+    "Network Reconnaissance": 30,
+    "Port Scanning": 30,
+    "SQL Injection": 30,
+    "SSH Brute Force": 30,
+    "Suspicious File Modification": 30,
+    "Suspicious PowerShell Execution": 30,
+    "Suspicious Privilege Escalation": 30,
+    "Unauthorized Access": 30,
+    "benign": 150
+  },
+  "training_performed": false
+}

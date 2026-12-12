@@ -549,6 +549,30 @@ button {
     cursor: pointer;
 }
 
+.text-button:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.ai-model-status {
+    margin-bottom: 8px;
+    font-weight: 700;
+}
+
+.ai-model-status.ready {
+    color: var(--accent-green);
+}
+
+.ai-model-status.unavailable {
+    color: var(--accent-red);
+}
+
+.ai-model-details {
+    color: var(--text-secondary);
+    font-size: 11px;
+    line-height: 1.6;
+}
+
 .system-registration-note {
     margin-bottom: 14px;
     color: var(--text-secondary);
@@ -863,6 +887,132 @@ tbody tr:last-child td {
     margin: 15px 0 0;
 }
 
+.evaluation-readiness-panel {
+    margin-bottom: 20px;
+}
+
+.evaluation-readiness-message {
+    margin: 0 0 14px;
+    padding: 12px 14px;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    background: var(--bg-secondary);
+    color: var(--text-secondary);
+    line-height: 1.6;
+}
+
+.heatmap-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 18px;
+    margin: 0 0 14px;
+    color: var(--text-secondary);
+    font-size: 11px;
+    list-style: none;
+}
+
+.heatmap-legend li {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+}
+
+.heatmap-swatch {
+    width: 12px;
+    height: 12px;
+    border: 1px solid currentColor;
+    border-radius: 3px;
+}
+
+.heatmap-table,
+.technique-comparison-table {
+    min-width: 900px;
+}
+
+.heatmap-table th {
+    text-align: center;
+    white-space: normal;
+}
+
+.heatmap-table th:first-child {
+    min-width: 220px;
+    text-align: left;
+}
+
+.heatmap-table th small {
+    color: var(--text-muted);
+    font-size: 10px;
+}
+
+.heatmap-cell {
+    display: flex;
+    min-width: 118px;
+    min-height: 54px;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    padding: 7px 5px;
+    text-align: center;
+}
+
+.heatmap-cell-status {
+    font-size: 11px;
+    font-weight: 600;
+}
+
+.heatmap-cell-support {
+    color: var(--text-secondary);
+    font-size: 9px;
+    line-height: 1.3;
+    white-space: nowrap;
+}
+
+.heatmap-detected {
+    color: var(--accent-green);
+    background: rgba(32, 201, 151, 0.12);
+    border-color: rgba(32, 201, 151, 0.24);
+}
+
+.heatmap-missed {
+    color: var(--accent-red);
+    background: rgba(240, 91, 112, 0.12);
+    border-color: rgba(240, 91, 112, 0.24);
+}
+
+.heatmap-partial {
+    color: #f5d547;
+    background: rgba(245, 213, 71, 0.12);
+    border-color: rgba(245, 213, 71, 0.25);
+}
+
+.heatmap-untested,
+.heatmap-unavailable {
+    color: var(--text-secondary);
+    background: rgba(141, 162, 188, 0.1);
+    border-color: rgba(141, 162, 188, 0.2);
+}
+
+.heatmap-not_applicable {
+    min-width: auto;
+    min-height: 0;
+    color: var(--text-muted);
+}
+
+.heatmap-swatch.heatmap-detected,
+.heatmap-swatch.heatmap-missed,
+.heatmap-swatch.heatmap-partial,
+.heatmap-swatch.heatmap-untested,
+.heatmap-swatch.heatmap-unavailable {
+    display: inline-block;
+    width: 12px;
+    min-width: 12px;
+    height: 12px;
+    min-height: 12px;
+    padding: 0;
+}
 
 /* =========================================
    12. RULE DETAILS

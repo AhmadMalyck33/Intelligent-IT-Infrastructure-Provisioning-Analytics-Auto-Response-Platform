@@ -1154,7 +1154,7 @@ class AttackSimulationService:
         run_tag = f"infrasecure-{scenario}-{execution_id}"
         marker = (
             f"InfraSecure execution_id={execution_id} scenario={scenario} "
-            f"test_name={TECHNIQUE_SCENARIOS[scenario]['test_name']} "
+            f"test_name={TECHNIQUE_SCENARIOS[scenario]['test_name']}"
         )
         remote_command = cls._build_scenario_command(
             scenario,
@@ -1176,7 +1176,7 @@ class AttackSimulationService:
         audit_events = []
         collection_errors = []
         journal_command = cls._journal_marker_command(
-            run_tag,
+            execution_id,
             scenario_started_at,
             scenario_completed_at,
         )
@@ -1240,10 +1240,11 @@ class AttackSimulationService:
         )
 
     @staticmethod
-    def _journal_marker_command(run_tag, started_at, completed_at):
+    def _journal_marker_command(execution_id, started_at, completed_at):
+        message_pattern = f"InfraSecure execution_id={execution_id}"
         return (
-            "sudo env SYSTEMD_COLORS=0 journalctl --identifier "
-            f"{shlex.quote(run_tag)} "
+            "sudo env SYSTEMD_COLORS=0 journalctl --grep "
+            f"{shlex.quote(message_pattern)} "
             f"--since {shlex.quote(started_at.isoformat())} "
             f"--until {shlex.quote(completed_at.isoformat())} "
             "--no-pager --output=json"
@@ -1506,7 +1507,11 @@ class AttackSimulationService:
 
     @staticmethod
     def _matches_shell_marker(event, marker):
-        return event.get("MESSAGE") == marker
+        message = event.get("MESSAGE")
+        return (
+            isinstance(message, str)
+            and message.rstrip() == marker.rstrip()
+        )
 
     @staticmethod
     def _matches_ssh_auth_failure(event, username):

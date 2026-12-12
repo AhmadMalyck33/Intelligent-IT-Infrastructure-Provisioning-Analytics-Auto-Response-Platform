@@ -152,9 +152,30 @@ function Get-InfraSecureSnapshotEntries {
     return @($snapshots.ToArray())
 }
 
+function Test-InfraSecureNoSnapshotsResponse {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [int]$ExitCode,
+
+        [AllowEmptyString()]
+        [string]$Output
+    )
+
+    return (
+        $ExitCode -ne 0 -and
+        [string]::Equals(
+            $Output.Trim(),
+            "This machine does not have any snapshots",
+            [System.StringComparison]::OrdinalIgnoreCase
+        )
+    )
+}
+
 Export-ModuleMember -Function @(
     "Assert-InfraSecureBackendUrl",
     "Select-InfraSecureTargetSlots",
     "Test-InfraSecureVmCreatedThisRun",
-    "Get-InfraSecureSnapshotEntries"
+    "Get-InfraSecureSnapshotEntries",
+    "Test-InfraSecureNoSnapshotsResponse"
 )

@@ -1,7 +1,7 @@
 ---
 - name: Install InfraSecure SSH authentication policy
   ansible.builtin.copy:
-    dest: /etc/ssh/sshd_config.d/60-infrasecure-auth.conf
+    dest: /etc/ssh/sshd_config.d/00-infrasecure-auth.conf
     owner: root
     group: root
     mode: "0644"
@@ -11,6 +11,14 @@
       PermitRootLogin no
       PubkeyAuthentication yes
     validate: /usr/sbin/sshd -t -f %s
+  notify:
+    - Validate sshd configuration
+    - Reload SSH service
+
+- name: Remove superseded InfraSecure SSH authentication policy
+  ansible.builtin.file:
+    path: /etc/ssh/sshd_config.d/60-infrasecure-auth.conf
+    state: absent
   notify:
     - Validate sshd configuration
     - Reload SSH service

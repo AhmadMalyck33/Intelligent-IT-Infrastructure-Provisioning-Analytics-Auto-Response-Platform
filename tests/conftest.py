@@ -66,6 +66,7 @@ def app():
         "AI_CLASSIFIER_ENABLED": False,
         "AI_CLASSIFIER_ADAPTER_DIR": "",
         "AUTO_RESPONSE_EXECUTION_ENABLED": False,
+        "AUTO_RESPONSE_CONFIDENCE_THRESHOLD": 0.8,
     })
     test_app.test_client_class = AuthenticatedTestClient
 

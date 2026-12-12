@@ -67,15 +67,29 @@ generated AI rule.
 
 ## Splunk searches and confusion counts
 
-For each held-out run, the backend submits two bounded SPL searches:
+For each held-out run, the backend submits bounded SPL searches for the
+validated AI rule and, when technique-specific catalog entries exist, both
+baseline rules:
 
-1. A baseline count of all journal events for the rule's validated source,
-   index, and host within that run's timestamp window.
+1. A count of all journal events for the validated source, index, and host
+   within that run's timestamp window.
 2. The AI rule's validated phrase search over the same exact window.
+3. The technique's checked-in Splunk-style baseline rule.
+4. The technique's checked-in manual baseline rule.
 
-For each held-out attack run, it also submits a backend-built phrase search
-ending in `| stats min(_time) AS first_detection_time`. Time-to-detect for that
-window is the earliest matching event time minus `AttackRun.started_at`.
+Each baseline rule is evaluated over the same held-out windows as the AI rule.
+Each baseline's `BaselineComparison` stores the rule text, window queries and
+counts, confusion matrix, and measured attack-window detection delay. The
+manual rule's authoring duration is optional and remains null unless supplied.
+Catalogs currently define rules for the ten implemented technique IDs. These
+locally authored rules and their live Splunk behavior are **Implemented-
+unverified**; mocked-response tests do not establish live detection
+performance.
+
+For the AI rule and each baseline, the workflow also submits a backend-built
+query ending in `| stats min(_time) AS first_detection_time`. Time-to-detect
+for that window is the earliest matching event time minus
+`AttackRun.started_at`.
 `Evaluation.time_to_detect` stores the mean of the available attack-window
 delays in seconds. Attack windows with no matching timestamp are recorded as
 null with a reason; they are not assigned an artificial delay. If no attack
@@ -108,11 +122,138 @@ The resulting `Evaluation.evaluation_details` stores:
   total event count, hit count, and miss count; attack windows also include
   their minimum-timestamp query and measured delay or an unavailable reason;
 - aggregate TP/FP/TN/FN counts, precision, recall, F1, accuracy, and FPR.
+- an `always_negative_sanity_check` in evaluation details, labelled
+  `sanity_check_only`; it is not stored as a paired rule comparison.
 
-The related always-negative `BaselineComparison` is stored in the same
-database transaction. The computed confidence score and time-to-detect are
-evaluation metrics only; automatic response remains disabled and evaluation
-results do not trigger it.
+Paired baseline comparisons are stored in the same database transaction as
+the evaluation. If no detection timestamp is available, baseline
+time-to-detect and confidence are null rather than fabricated. An additive
+migration makes the baseline confidence column nullable; it has not been
+applied to any database as part of this implementation. The computed
+confidence score and time-to-detect are evaluation metrics only; automatic
+response remains disabled and evaluation results do not trigger it.
+
+## Dashboard evidence views
+
+The MITRE view renders a technique-by-tactic heat map from completed,
+non-test, actual-lab held-out evaluations and their recorded windows. A cell
+is green when all included attack runs are fully detected with no observed
+benign false positives, red when all included attack runs are missed, and
+yellow when attack detection is partial or a benign false positive is
+recorded. Cells without usable attack evidence are grey and labelled
+“Untested”; unavailable source data is labelled separately. Where a run
+appears in more than one evaluation, its latest valid evaluation window is
+used. Each applicable cell shows the unique attack and benign run counts
+supporting it. Tactic columns are limited to tactics mapped by the displayed
+technique catalog.
+
+The evaluation view also lists each recorded Splunk-style or manual baseline
+next to its linked AI evaluation for the same technique. Recall and
+false-positive rates use recorded evaluation metrics/confusion counts; delays
+use recorded measured window summaries. Missing or invalid measurements are
+shown as “Not measured”; the dashboard does not fill them with zeroes. The
+data-transformation helpers have Node unit tests, but the live-data rendering
+has not been verified against a connected lab dashboard.
+
+## Grouped-window rule evaluation CLI
+
+`backend/scripts/evaluate_grouped_windows.py` evaluates the latest validated
+saved SPL rule for each technique represented in an exporter JSONL file, along
+with that technique's Splunk-style and manual catalog rules. Invoke it from the
+repository root with a new output directory:
+
+```powershell
+python backend/scripts/evaluate_grouped_windows.py `
+  --input path\to\grouped-windows.jsonl `
+  --output-dir path\to\new-evaluation-report `
+  --dry-run
+```
+
+Preflight requires at least five independent attack runs and five benign
+workload runs for every technique, with the selected rule's host and source.
+It uses the existing deterministic 70/30 run-grouped split and pins each AI
+rule's entire source run to training, so that source event cannot enter a test
+window. It evaluates rules against identical test windows using the same
+bounded Splunk event-count, detection-count, and first-detection-time
+searches. The CLI does not train a model or write evaluation records to the
+database.
+
+The default 2,000-replicate, label-stratified bootstrap resamples whole run
+groups and reports 95% percentile intervals for recall, false-positive rate,
+and measured mean detection delay. A minimum of 100 replicates is required.
+`evaluation.csv` contains the rule text, per-label train/test run IDs, exact
+test-window timestamps, counts, metrics, intervals, unmeasured delay-window
+reasons, and optional manual authoring time; `evaluation.md` summarizes the
+same results. Blank metrics mean not measured. The always-negative result is
+included as a labelled sanity check, not as a rule baseline. If any technique
+fails the run-count preflight, the CLI exits nonzero and writes an
+insufficient-data report without querying Splunk. `--dry-run` also avoids all
+Splunk queries and writes a clearly marked validation-only report. Existing
+output directories are never overwritten.
+
+The CLI has focused tests using mocked Splunk query results for split/source
+exclusion, metrics, bootstrap intervals, dry-run behavior, and insufficient
+run counts. No live evaluation has been run through this CLI; generated
+measurements remain unverified until explicitly run against the lab.
+
+## Repeated single-technique pipeline runner
+
+`backend/scripts/run_technique_pipeline.py` runs the existing simulation,
+evidence collection, AI-rule generation and validation, labeled evaluation,
+baseline persistence, and dashboard-summary verification in sequence for one
+system and technique. It stops at the first failed check, waits for recovery
+to clear before starting each simulation, and records each stage's status and
+duration, VM-reported failure reason, pipeline failure reason, IDs, and
+evaluation metrics in JSON and Markdown reports. Dashboard counts are
+aggregate cross-checks; the runner also verifies the records returned by
+their individual APIs. A pipeline PASS is not a detection-accuracy verdict.
+
+The runner's read-only preflight requires an active `lab` system in
+`192.168.56.0/24`, a loopback API URL, one independent completed verified
+attack sample for the selected technique, and at least two independent
+completed benign workload samples for that same system and journal source.
+The evaluation service's other constraints still apply, including usable
+non-overlapping run windows and the rule source event remaining out of test.
+The runner carries forward each newly generated attack group for subsequent
+iterations. It does not generate benign data or fill missing labels.
+
+From the repository root, supply IDs for existing eligible records and a
+previously unused report directory. These prompts are not database lookups;
+use IDs already confirmed through the API:
+
+```powershell
+$systemId = [int](Read-Host "Active allowlisted lab system ID")
+$attackSampleId = [int](Read-Host "Verified attack sample ID")
+$benignSampleId1 = [int](Read-Host "First independent benign sample ID")
+$benignSampleId2 = [int](Read-Host "Second independent benign sample ID")
+$python = ".\backend\.venv\Scripts\python.exe"
+
+& $python .\backend\scripts\run_technique_pipeline.py `
+  --system-id $systemId `
+  --technique T1059.004 `
+  --runs 3 `
+  --attack-log-sample-id $attackSampleId `
+  --benign-log-sample-id $benignSampleId1 `
+  --benign-log-sample-id $benignSampleId2 `
+  --output-dir ".\reports\pipeline-preflight"
+```
+
+Only after reviewing the preflight report and explicitly approving persistent
+lab records, run the same command with `--execute` and a different,
+previously unused output directory such as `.\reports\pipeline-execution`.
+`--execute` is required to submit simulations.
+The API must already be running on loopback with `INFRASECURE_API_KEY`
+configured in `backend/.env`; the API key is never written to the report.
+Simulation submissions are spaced by at least 155 seconds by default to
+respect the existing rate limit. The runner does not launch VMs, train
+models, apply migrations, or operate a browser. Refresh the dashboard
+separately to see its current state.
+
+Mocked API tests cover the successful multi-run lifecycle, recovery polling,
+fail-fast behavior, preflight-only mode, allowlist checks, and refusal to
+overwrite reports. They do not prove a live end-to-end run. This runner has
+not been executed against the API or lab; its live behavior and resulting
+measurements remain **Implemented-unverified**.
 
 ## Offline grouped cross-validation
 

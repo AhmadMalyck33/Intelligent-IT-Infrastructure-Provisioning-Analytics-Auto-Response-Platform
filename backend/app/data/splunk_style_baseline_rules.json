@@ -1,0 +1,69 @@
+{
+  "format_version": 1,
+  "provenance": "Repository-authored baseline definitions; not independently validated against live Splunk.",
+  "rules": {
+    "T1059.004": {
+      "technique_id": "T1059.004",
+      "rule_name": "Splunk-style Unix shell execution",
+      "match_mode": "any",
+      "terms": ["a0=logger", "comm=logger"]
+    },
+    "T1053.003": {
+      "technique_id": "T1053.003",
+      "rule_name": "Splunk-style cron configuration change",
+      "match_mode": "any",
+      "terms": ["key=infrasecure_cron", "/etc/cron.d/infrasecure-sim-"]
+    },
+    "T1070.002": {
+      "technique_id": "T1070.002",
+      "rule_name": "Splunk-style system log file change",
+      "match_mode": "any",
+      "terms": ["key=infrasecure_var_log", "/var/log/infrasecure-sim-"]
+    },
+    "T1136.001": {
+      "technique_id": "T1136.001",
+      "rule_name": "Splunk-style local account creation",
+      "match_mode": "any",
+      "terms": ["a0=useradd", "comm=useradd"]
+    },
+    "T1087.001": {
+      "technique_id": "T1087.001",
+      "rule_name": "Splunk-style local account discovery",
+      "match_mode": "any",
+      "terms": ["a0=getent", "comm=getent"]
+    },
+    "T1082": {
+      "technique_id": "T1082",
+      "rule_name": "Splunk-style system information discovery",
+      "match_mode": "any",
+      "terms": ["a0=uname", "comm=uname"]
+    },
+    "T1016": {
+      "technique_id": "T1016",
+      "rule_name": "Splunk-style network configuration discovery",
+      "match_mode": "any",
+      "terms": ["a0=ip", "comm=ip"]
+    },
+    "T1057": {
+      "technique_id": "T1057",
+      "rule_name": "Splunk-style process discovery",
+      "match_mode": "any",
+      "terms": ["a0=ps", "comm=ps"]
+    },
+    "T1098.004": {
+      "technique_id": "T1098.004",
+      "rule_name": "Splunk-style SSH authorized-keys change",
+      "match_mode": "any",
+      "terms": [
+        "key=infrasecure_ssh_keys",
+        "authorized_keys.infrasecure-"
+      ]
+    },
+    "T1548.003": {
+      "technique_id": "T1548.003",
+      "rule_name": "Splunk-style sudo execution",
+      "match_mode": "any",
+      "terms": ["a0=sudo", "comm=sudo"]
+    }
+  }
+}

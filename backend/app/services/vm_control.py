@@ -42,6 +42,7 @@ class VirtualBoxControl:
     SNAPSHOT_ENTRY_PATTERN = re.compile(
         r'^Snapshot(Name|UUID)(?:-(\d+(?:-\d+)*))?="([^"]*)"$'
     )
+    NO_SNAPSHOTS_MESSAGE = "This machine does not have any snapshots"
 
     @classmethod
     def resolve_executable(cls, tool):
@@ -130,6 +131,18 @@ class VirtualBoxControl:
             ) from None
 
         if result.returncode != 0:
+            if (
+                operation == "snapshot_list"
+                and str(result.stderr or "").strip().casefold()
+                == cls.NO_SNAPSHOTS_MESSAGE.casefold()
+            ):
+                # VBoxManage reports an empty snapshot list with exit code 1.
+                return subprocess.CompletedProcess(
+                    command,
+                    0,
+                    stdout="",
+                    stderr="",
+                )
             cls._log_failure(operation, result.stderr)
             raise VMControlError(
                 f"The VM control operation '{operation}' failed"

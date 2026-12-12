@@ -2,9 +2,11 @@ from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.errors import api_error
+from app.api.baseline_comparison_routes import serialize_comparison
 from app.extensions import db
 from app.models import Evaluation, AttackRun, AIRule
 from app.services.evaluation_service import (
+    BaselineRuleConfigurationError,
     EvaluationWorkflowService,
     InvalidEvaluationDataset,
     SplunkEvaluationError,
@@ -50,7 +52,7 @@ def run_labeled_evaluation():
     rule_id = data.get("ai_rule_id")
     labeled_events = data.get("labeled_events")
     try:
-        evaluation, comparison = (
+        evaluation, comparisons = (
             EvaluationWorkflowService.evaluate_labeled_rule(
                 rule_id,
                 labeled_events,
@@ -77,6 +79,13 @@ def run_labeled_evaluation():
             "The evaluation could not be completed.",
             502,
         )
+    except BaselineRuleConfigurationError:
+        current_app.logger.exception("Baseline rule catalogs are invalid")
+        return api_error(
+            "baseline_configuration_error",
+            "The baseline comparison configuration is unavailable.",
+            500,
+        )
     except SQLAlchemyError:
         db.session.rollback()
         current_app.logger.exception("Could not store evaluation results")
@@ -89,20 +98,15 @@ def run_labeled_evaluation():
     return jsonify({
         "message": "Labeled rule evaluation completed",
         "evaluation": serialize_evaluation(evaluation),
-        "baseline_comparison": {
-            "id": comparison.id,
-            "evaluation_id": comparison.evaluation_id,
-            "baseline_rule_name": comparison.baseline_rule_name,
-            "detection_rate_difference": comparison.detection_rate_difference,
-            "false_positive_rate_difference": (
-                comparison.false_positive_rate_difference
-            ),
-            "comparison_details": comparison.comparison_details,
-            "compared_at": (
-                comparison.compared_at.isoformat()
-                if comparison.compared_at else None
-            ),
-        },
+        "baseline_comparisons": [
+            serialize_comparison(comparison)
+            for comparison in comparisons
+        ],
+        "always_negative_sanity_check": (
+            serialize_evaluation(evaluation)["evaluation_details"][
+                "always_negative_sanity_check"
+            ]
+        ),
     }), 201
 
 

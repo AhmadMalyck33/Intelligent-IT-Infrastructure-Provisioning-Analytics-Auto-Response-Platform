@@ -164,3 +164,6 @@ class Config:
         os.getenv("AUTO_RESPONSE_EXECUTION_ENABLED", "false").lower()
         == "true"
     )
+    AUTO_RESPONSE_CONFIDENCE_THRESHOLD = float(
+        os.getenv("AUTO_RESPONSE_CONFIDENCE_THRESHOLD", "0.8")
+    )

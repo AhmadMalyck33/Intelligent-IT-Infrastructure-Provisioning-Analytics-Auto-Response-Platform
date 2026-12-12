@@ -1,3 +1,4 @@
+import json
 import ipaddress
 import math
 import re
@@ -38,10 +39,80 @@ class AIAnalysisService:
     SAFE_RULE_TEXT = re.compile(r"^[A-Za-z _-]{4,32}$")
     SAFE_RULE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,149}$")
     SAFE_HOST = re.compile(r"^[A-Za-z0-9._-]{1,253}$")
+    AUTHENTICATION_FAILURE_CLAIM = re.compile(
+        r"\b(?:failed|unsuccessful)\s+"
+        r"(?:ssh|sshd|secure shell|authentication|auth|login|password|publickey)\b|"
+        r"\b(?:ssh|sshd|secure shell)\s+(?:authentication|auth|login)\s+failure\b|"
+        r"\b(?:authentication|login)\s+failure\b|"
+        r"\binvalid user\b",
+        re.IGNORECASE,
+    )
+    SSH_FAILURE_EVIDENCE = re.compile(
+        r"\b(?:invalid user|failed password|failed publickey|"
+        r"failed keyboard-interactive|authentication failure)\b",
+        re.IGNORECASE,
+    )
     DISRUPTIVE_REMEDIATION = re.compile(
         r"\b(block|ban|disable|delete|terminate|kill|revoke|isolate)\b",
         re.IGNORECASE,
     )
+
+    @staticmethod
+    def _auditd_command_context(journal_event):
+        message = journal_event.get("MESSAGE")
+        if not isinstance(message, str):
+            return None
+
+        match = re.search(r"\bproctitle=([0-9a-fA-F]+)\b", message[:2000])
+        if match is None or len(match.group(1)) % 2:
+            return None
+
+        try:
+            decoded = bytes.fromhex(match.group(1)).decode(
+                "utf-8",
+                errors="replace",
+            )
+        except ValueError:
+            return None
+
+        arguments = [argument for argument in decoded.split("\0") if argument]
+        if not arguments:
+            return None
+
+        command = re.split(r"[\\/]", arguments[0])[-1]
+        if re.fullmatch(r"[A-Za-z0-9._+-]{1,128}", command) is None:
+            command = "[redacted-command]"
+        safe_arguments = [command]
+        for argument in arguments[1:]:
+            if re.fullmatch(r"--?[A-Za-z][A-Za-z0-9-]*", argument):
+                safe_arguments.append(argument)
+            else:
+                safe_arguments.append("[redacted]")
+        return " ".join(safe_arguments)[:512]
+
+    @classmethod
+    def _unsupported_authentication_claim(cls, claims, evidence):
+        claim_text = " ".join(
+            value for value in claims if isinstance(value, str)
+        )
+        if not cls.AUTHENTICATION_FAILURE_CLAIM.search(claim_text):
+            return None
+
+        is_ssh_event = evidence.get("systemd_unit") in {
+            "ssh.service",
+            "sshd.service",
+        }
+        has_failure_evidence = (
+            isinstance(evidence.get("message"), str)
+            and cls.SSH_FAILURE_EVIDENCE.search(evidence["message"])
+        )
+        if is_ssh_event and has_failure_evidence:
+            return None
+
+        return (
+            "Authentication claims require an SSH journal event with explicit "
+            "authentication-failure evidence"
+        )
 
     @classmethod
     def _load_evidence(cls, sample_id):
@@ -52,6 +123,13 @@ class AIAnalysisService:
         attack_run = db.session.get(AttackRun, sample.attack_run_id)
         if attack_run is None:
             raise LookupError("The log sample's attack run was not found")
+        if (
+            attack_run.execution_status != "completed"
+            or attack_run.evidence_status != "verified"
+        ):
+            raise InvalidAnalysisEvent(
+                "AI analysis requires a completed run with verified evidence"
+            )
 
         system = db.session.get(System, attack_run.system_id)
         if system is None:
@@ -65,6 +143,14 @@ class AIAnalysisService:
         ):
             raise InvalidAnalysisEvent(
                 "Test-only or unstructured log samples cannot be analyzed"
+            )
+        if parsed.get("event_origin") not in {
+            "native_systemd_journal",
+            "controlled_lab_simulation",
+            "controlled_lab_auditd",
+        }:
+            raise InvalidAnalysisEvent(
+                "The journal event has no supported collection provenance"
             )
 
         if (
@@ -108,6 +194,7 @@ class AIAnalysisService:
         evidence = {
             "log_sample_id": sample.id,
             "attack_run_id": attack_run.id,
+            "splunk_event_id": parsed.get("_splunk_event_id"),
             "event_type": sample.event_type,
             "log_level": sample.log_level,
             "timestamp": (
@@ -125,7 +212,94 @@ class AIAnalysisService:
             "process": journal_event.get("_EXE"),
             "message": message[:2000],
         }
+        if systemd_unit == "auditd":
+            model_message = re.sub(
+                r"(\bproctitle=)[0-9a-fA-F]+",
+                r"\1[redacted]",
+                message[:2000],
+                flags=re.IGNORECASE,
+            )
+            if model_message != message[:2000]:
+                evidence["model_message"] = model_message
+        auditd_command = cls._auditd_command_context(journal_event)
+        if auditd_command is not None:
+            evidence["auditd_command"] = auditd_command
         return sample, evidence
+
+    @staticmethod
+    def _build_legacy_splunk_query(index_name, evidence, phrase):
+        return (
+            f'search index={index_name} sourcetype=_json '
+            f'source="{evidence["splunk_source"]}" '
+            f'host="{evidence["host"]}" earliest=-7d "{phrase}"'
+        )
+
+    @classmethod
+    def _build_splunk_query(cls, index_name, evidence, phrase):
+        event_id = evidence.get("splunk_event_id")
+        if event_id is None:
+            return cls._build_legacy_splunk_query(
+                index_name,
+                evidence,
+                phrase,
+            )
+        if (
+            not isinstance(event_id, str)
+            or re.fullmatch(r"[a-f0-9]{64}", event_id) is None
+            or isinstance(evidence.get("attack_run_id"), bool)
+            or not isinstance(evidence.get("attack_run_id"), int)
+            or evidence["attack_run_id"] <= 0
+        ):
+            raise InvalidAnalysisEvent(
+                "The journal event has invalid Splunk provenance"
+            )
+
+        return (
+            f'search index={index_name} sourcetype=_json '
+            'source="infrasecure:journald" '
+            f'host="{evidence["host"]}" earliest=-7d '
+            f'attack_run_id={evidence["attack_run_id"]} '
+            f'"{event_id}" "{phrase}"'
+        )
+
+    @classmethod
+    def _result_matches_source_event(cls, result, evidence, phrase):
+        if (
+            not isinstance(result, dict)
+            or result.get("host") != evidence["host"]
+        ):
+            return False
+
+        raw_event = result.get("_raw")
+        if not isinstance(raw_event, str):
+            return False
+
+        event_id = evidence.get("splunk_event_id")
+        if event_id is None:
+            return (
+                phrase.casefold() in raw_event.casefold()
+                and evidence["message"].casefold()
+                in raw_event.casefold()
+            )
+
+        try:
+            payload = json.loads(raw_event)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(payload, dict):
+            return False
+
+        journal_event = payload.get("journal_event")
+        return (
+            payload.get("_infrasecure_event_id") == event_id
+            and payload.get("attack_run_id") == evidence["attack_run_id"]
+            and payload.get("test_only") is False
+            and payload.get("event_origin") == evidence["event_origin"]
+            and isinstance(journal_event, dict)
+            and journal_event.get("MESSAGE") == evidence["message"]
+            and phrase.casefold()
+            in evidence["message"].casefold()
+        )
 
     @classmethod
     def _validate_model_result(cls, model_result, evidence):
@@ -186,6 +360,17 @@ class AIAnalysisService:
             raise OllamaError("Ollama returned an invalid rule name")
 
         rule_errors = []
+        authentication_error = cls._unsupported_authentication_claim(
+            (
+                model_result["title"],
+                model_result["explanation"],
+                rule_name,
+                remediation,
+            ),
+            evidence,
+        )
+        if authentication_error:
+            rule_errors.append(authentication_error)
         if cls.SAFE_RULE_TEXT.fullmatch(pattern) is None:
             rule_errors.append(
                 "Suggested match phrase contains unsupported characters or length"
@@ -210,11 +395,10 @@ class AIAnalysisService:
 
         query = None
         if not rule_errors:
-            query = (
-                f'search index={index_name} sourcetype=_json '
-                f'source="{evidence["splunk_source"]}" host="{host}" '
-                f'earliest=-7d '
-                f'"{pattern}"'
+            query = cls._build_splunk_query(
+                index_name,
+                evidence,
+                pattern,
             )
             if any(token in query for token in ("|", ";", "`", "\n", "\r")):
                 rule_errors.append("Generated query contains a prohibited operator")
@@ -231,14 +415,29 @@ class AIAnalysisService:
             )
             severity = "low"
 
+        authentication_claim_rejected = authentication_error is not None
         return {
-            "detected": model_result["detected"],
+            "detected": (
+                False
+                if authentication_claim_rejected
+                else model_result["detected"]
+            ),
             "severity": severity,
             "model_severity": model_result["severity"],
             "severity_guard": severity_guard,
             "confidence": float(confidence),
-            "title": model_result["title"].strip(),
-            "explanation": model_result["explanation"].strip(),
+            "title": (
+                "Unverified event classification"
+                if authentication_claim_rejected
+                else model_result["title"].strip()
+            ),
+            "explanation": (
+                "The model described this event as an authentication event, "
+                "but its source is not an SSH journal event with explicit "
+                "authentication-failure evidence. No candidate rule was saved."
+                if authentication_claim_rejected
+                else model_result["explanation"].strip()
+            ),
             "remediation": remediation,
             "mitre_technique": None,
             "mitre_mapping_reason": (
@@ -252,6 +451,7 @@ class AIAnalysisService:
                     "JSON response matched the required schema",
                     "rule is a single read-only SPL search filter",
                     "match phrase was checked against the source event",
+                    "authentication claims require explicit SSH failure evidence",
                 ],
                 "errors": rule_errors,
                 "query": query,
@@ -270,7 +470,50 @@ class AIAnalysisService:
             source_log_sample_id=sample.id
         ).first()
         if existing is not None:
-            return existing.analysis_result, False
+            existing_analysis = existing.analysis_result
+            if isinstance(existing_analysis, dict):
+                authentication_error = cls._unsupported_authentication_claim(
+                    (
+                        existing_analysis.get("title"),
+                        existing_analysis.get("explanation"),
+                        existing_analysis.get("remediation"),
+                        existing.rule_name,
+                    ),
+                    evidence,
+                )
+                if authentication_error:
+                    existing_analysis = dict(existing_analysis)
+                    validation = existing_analysis.get("rule_validation")
+                    validation = (
+                        dict(validation) if isinstance(validation, dict) else {}
+                    )
+                    errors = validation.get("errors")
+                    errors = list(errors) if isinstance(errors, list) else []
+                    if authentication_error not in errors:
+                        errors.append(authentication_error)
+                    validation.update({
+                        "valid": False,
+                        "status": "rejected",
+                        "errors": errors,
+                        "query": None,
+                        "message_phrase": None,
+                        "splunk_syntax_verified": False,
+                        "sample_event_matched": None,
+                    })
+                    existing_analysis.update({
+                        "detected": False,
+                        "title": "Unverified event classification",
+                        "explanation": (
+                            "The model described this event as an "
+                            "authentication event, but its source is not an "
+                            "SSH journal event with explicit "
+                            "authentication-failure evidence. No candidate "
+                            "rule was saved."
+                        ),
+                        "rule_validation": validation,
+                    })
+                    existing_analysis.pop("ai_rule_id", None)
+            return existing_analysis, False
 
         model_result, model_name = OllamaService.analyze_event(evidence)
         analysis, rule_name = cls._validate_model_result(model_result, evidence)
@@ -351,6 +594,18 @@ class AIAnalysisService:
             )
 
         sample, evidence = cls._load_evidence(rule.source_log_sample_id)
+        authentication_error = cls._unsupported_authentication_claim(
+            (
+                analysis.get("title"),
+                analysis.get("explanation"),
+                analysis.get("remediation"),
+                rule.rule_name,
+            ),
+            evidence,
+        )
+        if authentication_error:
+            raise InvalidAnalysisEvent(authentication_error)
+
         validation = analysis.get("rule_validation")
         if not isinstance(validation, dict) or not validation.get("valid"):
             raise InvalidAnalysisEvent("The generated rule did not pass local validation")
@@ -374,12 +629,23 @@ class AIAnalysisService:
                 "The configured Splunk index name is invalid"
             )
 
-        expected_query = (
-            f'search index={index_name} '
-            f'sourcetype=_json source="{evidence["splunk_source"]}" '
-            f'host="{evidence["host"]}" earliest=-7d "{phrase}"'
+        expected_query = cls._build_splunk_query(
+            index_name,
+            evidence,
+            phrase,
         )
-        if rule.detection_query != expected_query:
+        legacy_query = cls._build_legacy_splunk_query(
+            index_name,
+            evidence,
+            phrase,
+        )
+        query_updated = (
+            evidence.get("splunk_event_id") is not None
+            and rule.detection_query == legacy_query
+            and validation.get("query") == legacy_query
+            and rule.detection_query != expected_query
+        )
+        if rule.detection_query != expected_query and not query_updated:
             raise InvalidAnalysisEvent(
                 "The saved search differs from the validated generated rule"
             )
@@ -437,26 +703,26 @@ class AIAnalysisService:
         matching_results = [
             result
             for result in results
-            if isinstance(result, dict)
-            and result.get("host") == evidence["host"]
-            and phrase.casefold()
-            in str(result.get("_raw", "")).casefold()
+            if cls._result_matches_source_event(
+                result,
+                evidence,
+                phrase,
+            )
         ]
-        sample_event_matched = any(
-            evidence["message"].casefold()
-            in str(result.get("_raw", "")).casefold()
-            for result in matching_results
-        )
+        sample_event_matched = bool(matching_results)
 
         updated_analysis = dict(analysis)
         updated_validation = {
             **validation,
+            "query": expected_query,
+            "query_updated": query_updated,
             "splunk_syntax_verified": True,
             "matching_event_count": len(matching_results),
             "sample_event_matched": sample_event_matched,
             "splunk_search_id": sid,
         }
         updated_analysis["rule_validation"] = updated_validation
+        rule.detection_query = expected_query
         rule.analysis_result = updated_analysis
         flag_modified(rule, "analysis_result")
         db.session.commit()

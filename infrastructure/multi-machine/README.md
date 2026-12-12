@@ -84,9 +84,23 @@ Only already-running VMs that pass VirtualBox, Vagrant, guest identity, network
 and test-account checks are registered. Dashboard registration retries up to
 three times with backoff; the attempt number is included in each log record.
 
+To resume a VM that this provisioner created but did not finish configuring,
+name that existing VM explicitly:
+
+```powershell
+.\infrastructure\multi-machine\Invoke-InfraSecureProvision.ps1 `
+  -CompleteExistingTarget target06
+```
+
+This mode never creates a VM and requires the selected VM to be unregistered
+and already running. It applies Ansible, verifies the guest, creates a missing
+recovery baseline or verifies and reuses an existing one, and registers that
+same VM. Creating a missing baseline includes a controlled halt and restart of
+the existing VM.
+
 ## SSH access and the test account
 
-The Ansible role installs `/etc/ssh/sshd_config.d/60-infrasecure-auth.conf`
+The Ansible role installs `/etc/ssh/sshd_config.d/00-infrasecure-auth.conf`
 with `PasswordAuthentication no`, `KbdInteractiveAuthentication no`,
 `PermitRootLogin no`, and `PubkeyAuthentication yes`. It validates the
 candidate drop-in, then runs `sshd -t` against the effective configuration

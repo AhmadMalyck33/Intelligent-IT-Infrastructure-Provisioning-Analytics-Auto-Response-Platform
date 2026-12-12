@@ -1,4 +1,5 @@
 import ipaddress
+import math
 import re
 import shlex
 import shutil
@@ -10,7 +11,7 @@ from flask import current_app
 from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
-from app.models import AutoResponseLog, System
+from app.models import AutoResponseLog, Evaluation, System
 
 
 class InvalidSplunkAlert(ValueError):
@@ -39,33 +40,88 @@ class SplunkSshResponseService:
         if existing is not None:
             return existing, "duplicate"
 
+        evaluation = cls._find_evaluation(
+            result["evaluation_id"],
+            system,
+        )
+        confidence_score = (
+            evaluation.confidence_score
+            if evaluation is not None
+            else None
+        )
+        technique_id = (
+            evaluation.attack_run.technique_id
+            if evaluation is not None
+            else None
+        )
+        threshold = cls._confidence_threshold()
+        score_meets_threshold = (
+            confidence_score is not None
+            and confidence_score >= threshold
+        )
         execution_enabled = bool(
             current_app.config.get("AUTO_RESPONSE_EXECUTION_ENABLED", False)
         )
+        if confidence_score is None:
+            reason = "No stored evaluation confidence score is available."
+            decision = "not_triggered"
+            execution_status = "suppressed"
+            outcome = "suppressed"
+        elif not score_meets_threshold:
+            reason = (
+                "The stored evaluation confidence score is below the "
+                "configured threshold."
+            )
+            decision = "not_triggered"
+            execution_status = "suppressed"
+            outcome = "suppressed"
+        elif not execution_enabled:
+            reason = (
+                "The stored evaluation confidence score meets the threshold, "
+                "but response execution is disabled; dry-run only."
+            )
+            decision = "dry_run_eligible"
+            execution_status = "pending"
+            outcome = "pending"
+        else:
+            reason = (
+                "The stored evaluation confidence score meets the "
+                "configured threshold."
+            )
+            decision = "triggered"
+            execution_status = "running"
+            outcome = "executing"
+
         now = datetime.now(timezone.utc)
         response = AutoResponseLog(
+            attack_run_id=evaluation.attack_run_id if evaluation else None,
             system_id=system.id,
             splunk_event_id=event_id,
+            evaluation_id=evaluation.id if evaluation else None,
             response_type="TEMPORARY_SSH_BLOCK",
             target=f"{cls.TARGET_IP}:tcp/22 from {result['source_ip']}",
             action_description=(
                 "Block SSH from the fixed lab source using an expiring "
                 "nftables set entry."
             ),
-            trigger_reason=(
-                "The scheduled Splunk rule matched a native SSH "
-                "invalid-user journal event."
-            ),
-            execution_status="running" if execution_enabled else "pending",
+            trigger_reason=reason,
+            confidence_score=confidence_score,
+            execution_status=execution_status,
             is_reversible=True,
-            executed_at=now if execution_enabled else None,
+            executed_at=now if outcome == "executing" else None,
             result_details={
                 "event_origin": "native_systemd_journal",
                 "test_only": False,
                 "source_ip": result["source_ip"],
+                "decision": decision,
+                "confidence_score": confidence_score,
+                "confidence_threshold": threshold,
+                "technique_id": technique_id,
+                "target": cls.TARGET_IP,
+                "reason": reason,
+                "dry_run": outcome != "executing",
                 "duration_seconds": cls.BLOCK_DURATION_SECONDS,
-                "dry_run": not execution_enabled,
-                "approval_required": not execution_enabled,
+                "approval_required": outcome == "pending",
                 "action_executed": False,
             },
         )
@@ -81,8 +137,8 @@ class SplunkSshResponseService:
                 return existing, "duplicate"
             raise
 
-        if not execution_enabled:
-            return response, "pending"
+        if outcome != "executing":
+            return response, outcome
 
         try:
             execution_details = cls._apply_temporary_ssh_block(
@@ -113,6 +169,52 @@ class SplunkSshResponseService:
         }
         db.session.commit()
         return response, "executed"
+
+    @classmethod
+    def _find_evaluation(cls, evaluation_id, system):
+        if evaluation_id is None:
+            return None
+
+        evaluation = db.session.get(Evaluation, evaluation_id)
+        if (
+            evaluation is None
+            or evaluation.evaluation_status != "completed"
+            or evaluation.attack_run is None
+            or evaluation.attack_run.system_id != system.id
+        ):
+            raise InvalidSplunkAlert(
+                "The alert does not reference a completed evaluation for "
+                "the configured lab target"
+            )
+
+        score = evaluation.confidence_score
+        if score is not None and (
+            isinstance(score, bool)
+            or not isinstance(score, (int, float))
+            or not math.isfinite(score)
+            or not 0 <= score <= 1
+        ):
+            raise RuntimeError(
+                "The stored evaluation confidence score is invalid"
+            )
+        return evaluation
+
+    @staticmethod
+    def _confidence_threshold():
+        threshold = current_app.config.get(
+            "AUTO_RESPONSE_CONFIDENCE_THRESHOLD",
+            0.8,
+        )
+        if (
+            isinstance(threshold, bool)
+            or not isinstance(threshold, (int, float))
+            or not math.isfinite(threshold)
+            or not 0 <= threshold <= 1
+        ):
+            raise RuntimeError(
+                "AUTO_RESPONSE_CONFIDENCE_THRESHOLD must be between 0 and 1"
+            )
+        return float(threshold)
 
     @classmethod
     def _validate_payload(cls, payload):
@@ -157,9 +259,18 @@ class SplunkSshResponseService:
                 "The webhook source IP is outside the approved lab allowlist"
             )
 
+        evaluation_id = result.get("evaluation_id")
+        if evaluation_id is not None and (
+            isinstance(evaluation_id, bool)
+            or not isinstance(evaluation_id, int)
+            or evaluation_id < 1
+        ):
+            raise InvalidSplunkAlert("The evaluation ID is invalid")
+
         return {
             "event_id": event_id,
             "source_ip": str(parsed_source),
+            "evaluation_id": evaluation_id,
         }
 
     @classmethod

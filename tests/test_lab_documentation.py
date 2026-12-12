@@ -27,6 +27,11 @@ def technique_statuses(document: str) -> dict[str, str]:
 
 
 def test_readme_and_simulation_docs_agree_on_technique_status() -> None:
+    verified_runs = {
+        "T1136.001": "run 40",
+        "T1082": "run 41",
+        "T1548.003": "run 42",
+    }
     documents = (
         (ROOT / "README.md").read_text(encoding="utf-8"),
         (ROOT / "documentation" / "controlled-attack-simulations.md").read_text(
@@ -38,8 +43,14 @@ def test_readme_and_simulation_docs_agree_on_technique_status() -> None:
         statuses = technique_statuses(document)
         assert set(statuses) == TECHNIQUE_IDS
         for technique_id in TECHNIQUE_IDS:
-            assert "implemented" in statuses[technique_id].lower()
-            assert "verification pending" in statuses[technique_id].lower()
+            status = statuses[technique_id].lower()
+            assert "implemented" in status
+            if technique_id in verified_runs:
+                assert verified_runs[technique_id] in status
+            elif technique_id == "T1059.004":
+                assert "journal marker was missing" in status
+            else:
+                assert "verification pending" in status
 
     audit = (
         ROOT / "documentation" / "consolidated-requirements-audit.md"
@@ -87,12 +98,12 @@ def test_snapshot_docs_distinguish_implementation_tests_from_live_evidence() -> 
     normalized_recovery = " ".join(recovery.split())
     assert "per-run snapshots" in normalized_readme
     assert "unit-tested" in normalized_readme
-    assert "not been verified live on the vm" in normalized_readme
+    assert "other failure paths still need live verification" in normalized_readme
     assert "implemented and unit-tested" in normalized_simulations
-    assert "not been exercised against a live vm" in normalized_simulations
-    assert "have **not** been verified live" in normalized_recovery
+    assert "records 40-42 verify execution" in normalized_simulations
+    assert "records 40-42 report completed recovery" in normalized_recovery
     assert (
-        "partially implemented; unit-tested; per-run live verification pending"
+        "partially implemented; recent per-run restoration observed"
         in audit
     )
     assert "does not automatically bind" not in audit

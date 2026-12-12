@@ -66,6 +66,20 @@ $analysis = Invoke-RestMethod -Method Post `
 $analysis.analysis
 ```
 
+The dashboard offers the same workflow: open **Security Logs**, choose
+**Analyze with local AI** on an eligible event, then open the saved candidate
+under **AI Detection Rules** and choose **Validate read-only search in Splunk**.
+The dashboard checks local model readiness and only enables analysis for
+supported journal records linked to a completed run with verified evidence on
+a private lab system. Direct API requests are subject to the same backend
+provenance checks. This uses the configured Ollama base model; it does not
+fine-tune or load the offline SmolLM2 research adapter.
+
+The backend runs with Flask's debug reloader disabled. Restart `backend\run.py`
+after changing backend source so the running API loads the updated code; the
+model-status endpoint can report Ollama available even while an older backend
+process is still serving requests.
+
 Generated rules are stored as **candidate** records linked to their source log.
 The model's structured response is schema-checked; its proposed match phrase
 must be selected from exact, stable phrases in the event and the backend builds
@@ -80,6 +94,26 @@ Invoke-RestMethod -Method Post `
 Validation runs the generated search, records whether Splunk accepted it and
 whether it matched the source event, and leaves the rule as a candidate. It
 does not enable the rule as an alert.
+
+The backend also checks authentication-failure claims against the source
+journal unit and explicit failure text before saving or validating a rule.
+Unsupported claims are shown as rejected analysis and are not sent to Splunk.
+Legacy candidates are checked again when reanalyzed or validated; an
+unsupported record is reported as rejected without rewriting its stored
+history. For auditd `PROCTITLE` events, the model receives a decoded command
+name and option flags with argument values redacted, while matching and
+provenance checks continue to use the original journal message.
+
+Controlled attack-run samples carry a stable `_splunk_event_id`. Their
+acknowledged HEC records use `source="infrasecure:journald"` and include the
+attack-run ID and original structured journal event. The generated search
+scopes to that source, run, host, and event ID; validation also checks the
+returned event ID, run ID, event origin, test-only flag, and exact journal
+message. This avoids treating a different event with a common phrase as a
+match. Older candidates created with the native-forwarder source mapping are
+updated to the run-linked HEC query when the user explicitly revalidates them.
+Samples without a stable InfraSecure event ID continue to use the allowlisted
+native journal source mapping.
 
 When enabled, the classifier's validated `detected`, category, severity, and
 explanation are stored under `analysis_result.classifier`, together with its
@@ -108,14 +142,16 @@ source event was among them. This verifies query syntax and a match, not a
 production alert firing or a measured detection rate. The AI rule remains a
 candidate pending human review.
 
-Only collected journal events from registered private lab systems with an
+Only collected journal events from registered private lab systems with a
+completed, evidence-verified run, supported collection provenance, and an
 allowlisted unit/source pair are accepted: `ssh.service` maps to
 `systemd:journal:ssh`, while facility-22 audit events map to `auditd` and
 `systemd:journal:auditd`. Test-only records and unsupported pairs are rejected.
-The backend builds SPL using that mapping; the language model can suggest only
-the event phrase, which must pass the existing validation. MITRE techniques
-are not assigned by the language model; one authentication failure does not
-justify a brute-force mapping.
+The backend builds SPL using the proper HEC or native-forwarder source and
+verified run/event identity; the language model can suggest only the event
+phrase, which must pass the existing validation. MITRE techniques are not
+assigned by the language model; one authentication failure does not justify
+a brute-force mapping.
 
 Separately, an offline CPU LoRA experiment fine-tuned
 `HuggingFaceTB/SmolLM2-135M-Instruct` on 160 sanitized training rows, selected

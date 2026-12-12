@@ -171,6 +171,25 @@ window.API = (() => {
         },
 
         // AI-generated detection rules
+        getAIModelStatus() {
+            return request("/api/ai-rules/model-status");
+        },
+
+        analyzeLogSample(logSampleId) {
+            return request("/api/ai-rules/analyze-event", {
+                method: "POST",
+                body: JSON.stringify({
+                    log_sample_id: logSampleId
+                })
+            }, 180000);
+        },
+
+        validateAIRule(ruleId) {
+            return request(`/api/ai-rules/${ruleId}/validate`, {
+                method: "POST"
+            }, 90000);
+        },
+
         getAIRules() {
             return request("/api/ai-rules/");
         },

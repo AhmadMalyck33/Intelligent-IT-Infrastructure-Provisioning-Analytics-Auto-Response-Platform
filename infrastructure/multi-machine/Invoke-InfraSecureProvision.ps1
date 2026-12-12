@@ -19,6 +19,9 @@ param(
 
     [switch]$RegisterExisting,
 
+    [ValidatePattern('\Atarget(?:0[2-9]|[1-6][0-9]|70)\z')]
+    [string]$CompleteExistingTarget,
+
     [string]$BackendUrl = "http://127.0.0.1:5001"
 )
 
@@ -26,9 +29,19 @@ $ErrorActionPreference = "Stop"
 $scriptRoot = $PSScriptRoot
 Import-Module -Name (Join-Path $scriptRoot "ProvisioningHelpers.psm1") -Force
 $BackendUrl = Assert-InfraSecureBackendUrl -BackendUrl $BackendUrl
-if ($Provision -and $RegisterExisting) {
-    throw "Use either -Provision or -RegisterExisting, not both."
+$completeExistingTargetRequested = -not [string]::IsNullOrWhiteSpace(
+    $CompleteExistingTarget
+)
+if (
+    ($Provision -and ($RegisterExisting -or $completeExistingTargetRequested)) -or
+    ($RegisterExisting -and $completeExistingTargetRequested)
+) {
+    throw "Choose only one of -Provision, -RegisterExisting, or -CompleteExistingTarget."
 }
+if ($completeExistingTargetRequested -and $RequestedTargetCount -ne 1) {
+    throw "-CompleteExistingTarget operates on exactly one named VM."
+}
+$existingVmWorkflow = $RegisterExisting -or $completeExistingTargetRequested
 
 $boxConfigPath = Join-Path (Split-Path $scriptRoot -Parent) "box.json"
 try {
@@ -281,6 +294,7 @@ function Invoke-AnsibleConfiguration {
     $wslPrivateKeyPath = ConvertTo-WslPath `
         $WslExecutable $privateKeyPath
     $guestIpAddress = "192.168.56.$(29 + $MachineNumber)"
+    $hostPublicKeyLiteral = "'" + $hostPublicKey.Replace("'", "'\''") + "'"
 
     $wslScript = @'
 set -euo pipefail
@@ -315,17 +329,25 @@ ANSIBLE_CONFIG="$ansible_dir/ansible.cfg" ansible-playbook --inventory "$work_di
         $guestIpAddress
     ).Replace(
         "__HOST_PUBLIC_KEY__",
-        $hostPublicKey
+        $hostPublicKeyLiteral
     )
+    $wslScript = $wslScript.Replace("`r`n", "`n")
     $encodedScript = [Convert]::ToBase64String(
         [System.Text.Encoding]::UTF8.GetBytes($wslScript)
     )
-    [void](& $WslExecutable --exec bash -lc `
+    $ansibleOutput = & $WslExecutable --exec bash -lc `
         "printf '%s' '$encodedScript' | base64 --decode | bash" 2>&1
-    )
     $exitCode = $LASTEXITCODE
     if ($exitCode -ne 0) {
-        throw "Ansible configuration failed for $MachineName (exit code $exitCode)."
+        $diagnostic = (
+            $ansibleOutput |
+                Select-Object -Last 25 |
+                ForEach-Object { [string]$_ }
+        ) -join "`n"
+        throw (
+            "Ansible configuration failed for $MachineName " +
+            "(exit code $exitCode).`n$diagnostic"
+        )
     }
 }
 
@@ -581,6 +603,7 @@ sudo -iu test sudo -n /usr/bin/systemctl is-active ssh | grep -Fxq active
 if sudo -iu test sudo -n /usr/bin/id >/dev/null 2>&1; then exit 1; fi
 sudo /usr/sbin/visudo -c -f /etc/sudoers.d/90-infrasecure-test
 '@
+    $guestSecurityCommand = $guestSecurityCommand.Replace("`r`n", "`n")
     $guestSecurityResult = Invoke-Vagrant $VagrantExecutable `
         @("ssh", $MachineName, "-c", $guestSecurityCommand) `
         $machineConfigCount
@@ -627,25 +650,38 @@ sudo /usr/sbin/visudo -c -f /etc/sudoers.d/90-infrasecure-test
     } else {
         0
     }
-    $guestVerified = (
-        $guestHostname -eq "infrasecure-$MachineName" -and
-        $guestIpAddress -eq $expectedIp -and
-        $testAccountVerified -and
-        $guestSecurityVerified -and
-        $testPasswordSet -and
-        $vmMemoryMb -gt 0 -and
-        $vmCpuCount -gt 0
-    )
+    $verificationFailures = @()
+    if ($guestHostname -ne "infrasecure-$MachineName") {
+        $verificationFailures += "guest hostname"
+    }
+    if ($guestIpAddress -ne $expectedIp) {
+        $verificationFailures += "guest IP address"
+    }
+    if (-not $testAccountVerified) {
+        $verificationFailures += "test account"
+    }
+    if (-not $guestSecurityVerified) {
+        $verificationFailures += "SSH and restricted sudo policy"
+    }
+    if (-not $testPasswordSet) {
+        $verificationFailures += "test-account password status"
+    }
+    if ($vmMemoryMb -le 0 -or $vmCpuCount -le 0) {
+        $verificationFailures += "VirtualBox resource metadata"
+    }
+    $guestVerified = $verificationFailures.Count -eq 0
     if (-not $guestVerified) {
-        throw (
-            "The existing VM did not pass VirtualBox, guest identity, " +
-            "network, and test-account verification."
-        )
+        throw "The existing VM failed verification: $($verificationFailures -join ', ')."
     }
 
     $snapshotOutput = & $VBoxExecutable snapshot `
         $vmName list --machinereadable 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    if (
+        $LASTEXITCODE -ne 0 -and
+        -not (Test-InfraSecureNoSnapshotsResponse `
+            -ExitCode $LASTEXITCODE `
+            -Output ($snapshotOutput | Out-String))
+    ) {
         throw "VirtualBox could not inspect recovery snapshots for $vmName."
     }
     $baselineSnapshots = @(
@@ -706,7 +742,12 @@ function New-RecoveryBaselineSnapshot {
     $snapshotName = "InfraSecure-Recovery-Baseline"
     $snapshotOutput = & $VBoxExecutable snapshot `
         $vmName list --machinereadable 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    if (
+        $LASTEXITCODE -ne 0 -and
+        -not (Test-InfraSecureNoSnapshotsResponse `
+            -ExitCode $LASTEXITCODE `
+            -Output ($snapshotOutput | Out-String))
+    ) {
         throw "VirtualBox could not list snapshots for $vmName."
     }
     $existingSnapshots = @(
@@ -749,17 +790,29 @@ function New-RecoveryBaselineSnapshot {
             throw "VirtualBox did not confirm the expected powered-off VM identity."
         }
 
-        [void](& $VBoxExecutable snapshot `
-            $vmName take `
-            $snapshotName `
-            --description "InfraSecure verified recovery baseline" 2>&1)
-        if ($LASTEXITCODE -ne 0) {
+        $previousErrorActionPreference = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $snapshotTakeOutput = & $VBoxExecutable snapshot `
+                $vmName take `
+                $snapshotName `
+                --description "InfraSecure verified recovery baseline" 2>&1
+            $snapshotTakeExitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previousErrorActionPreference
+        }
+        if ($snapshotTakeExitCode -ne 0) {
             throw "VirtualBox could not create the recovery baseline for $vmName."
         }
 
         $snapshotOutput = & $VBoxExecutable snapshot `
             $vmName list --machinereadable 2>&1
-        if ($LASTEXITCODE -ne 0) {
+        if (
+            $LASTEXITCODE -ne 0 -and
+            -not (Test-InfraSecureNoSnapshotsResponse `
+                -ExitCode $LASTEXITCODE `
+                -Output ($snapshotOutput | Out-String))
+        ) {
             throw "VirtualBox could not verify the new recovery baseline."
         }
         $snapshots = @(
@@ -850,7 +903,9 @@ try {
 $logHost = "provisioning-batch"
 Write-Output "InfraSecure capacity-aware provisioning"
 Write-Output "Execution ID: $executionId"
-if ($RegisterExisting) {
+if ($completeExistingTargetRequested) {
+    Write-Output "Completing configuration for existing VM: $CompleteExistingTarget"
+} elseif ($RegisterExisting) {
     Write-Output "Requested existing VMs to register: $RequestedTargetCount"
 } else {
     Write-Output "Requested additional VMs: $RequestedTargetCount"
@@ -897,7 +952,7 @@ Record-Check "VirtualBox provider" ($null -ne $vboxCommand) `
     ($(if ($vboxCommand) { "VBoxManage found at $($vboxCommand.Source)" } else { "VBoxManage was not found in PATH or standard install locations" }))
 Record-Check "Vagrant provider" ($null -ne $vagrantCommand) `
     ($(if ($vagrantCommand) { "Vagrant found at $($vagrantCommand.Source)" } else { "Vagrant was not found in PATH" }))
-if ($Provision) {
+if ($Provision -or $completeExistingTargetRequested) {
     $ansibleReady = $false
     $ansibleDetail = "WSL or the required Ansible tools were not found"
     if ($wslCommand) {
@@ -917,7 +972,7 @@ if ($Provision) {
     Record-Check "WSL Ansible controller" $ansibleReady $ansibleDetail
 } else {
     Record-Check "WSL Ansible controller" $true `
-        "Required only when -Provision is selected"
+        "Required only for -Provision or -CompleteExistingTarget"
 }
 
 $vboxMachines = @()
@@ -973,6 +1028,12 @@ if ($RegisterExisting) {
     Record-Check "Free memory" $true `
         "Not required when registering existing VMs"
     $safeCapacity = $vboxMachines.Count
+} elseif ($completeExistingTargetRequested) {
+    Record-Check "Free disk space" $true `
+        "Not required when completing an existing VM"
+    Record-Check "Free memory" $true `
+        "No additional VM will be created"
+    $safeCapacity = 1
 } else {
     $drive = Get-CimInstance -ClassName Win32_LogicalDisk |
         Where-Object { $_.DeviceID -eq $scriptDrive } |
@@ -1015,9 +1076,13 @@ if ($RegisterExisting) {
 $plannedCount = [int][math]::Min($RequestedTargetCount, $safeCapacity)
 $unfulfilledCount = $RequestedTargetCount - $plannedCount
 
-if ($RegisterExisting) {
-    Write-Output "Existing project VMs discovered: $($vboxMachines.Count)"
-    Write-Output "Planned for registration: $plannedCount; not available: $unfulfilledCount"
+if ($existingVmWorkflow) {
+    if ($completeExistingTargetRequested) {
+        Write-Output "Targeted existing VM recovery; no VM will be created"
+    } else {
+        Write-Output "Existing project VMs discovered: $($vboxMachines.Count)"
+        Write-Output "Planned for registration: $plannedCount; not available: $unfulfilledCount"
+    }
 } else {
     Write-Output "Free disk: $freeDiskGb GB; disk budget per VM: $DiskBudgetPerVmGb GB"
     Write-Output "Free RAM: $freeMemoryGb GB; RAM per VM: $MemoryPerVmGb GB"
@@ -1037,7 +1102,7 @@ if ($RegisterExisting) {
 }
 
 $existingDirectoryNames = @()
-if (-not $RegisterExisting) {
+if (-not $existingVmWorkflow) {
     for ($number = 2; $number -le 70; $number++) {
         $name = "target{0:D2}" -f $number
         if (-not [string]::IsNullOrWhiteSpace($virtualBoxMachineFolder)) {
@@ -1049,7 +1114,7 @@ if (-not $RegisterExisting) {
         }
     }
 }
-$selectionTargetCount = if ($RegisterExisting) {
+$selectionTargetCount = if ($existingVmWorkflow) {
     $maximumTargets
 } else {
     [math]::Max(1, $plannedCount)
@@ -1059,14 +1124,21 @@ $slotSelection = Select-InfraSecureTargetSlots `
     -ExistingVmNames $vboxMachines `
     -RegisteredSystems $registeredSystems `
     -ExistingDirectoryNames $existingDirectoryNames `
-    -RegisterExisting:$RegisterExisting
+    -RegisterExisting:$existingVmWorkflow
 $candidateSlots = @($slotSelection.Candidates)
+if ($completeExistingTargetRequested) {
+    $candidateSlots = @(
+        $candidateSlots | Where-Object {
+            $_.MachineName -eq $CompleteExistingTarget
+        }
+    )
+}
 $candidateNames = @($candidateSlots | ForEach-Object MachineName)
 $candidateNumbers = @($candidateSlots | ForEach-Object MachineNumber)
 $directoryConflicts = @($slotSelection.DirectoryConflicts)
 $registrationConflicts = @($slotSelection.RegistrationConflicts)
 
-if ($RegisterExisting) {
+if ($existingVmWorkflow) {
     $plannedCount = [int][math]::Min(
         $RequestedTargetCount,
         $candidateNames.Count
@@ -1074,9 +1146,17 @@ if ($RegisterExisting) {
     $unfulfilledCount = $RequestedTargetCount - $plannedCount
     Record-Check "Capacity plan" ($plannedCount -gt 0) `
         ($(if ($plannedCount -gt 0) {
-            "$plannedCount verified slot(s) are available for registration"
+            if ($completeExistingTargetRequested) {
+                "$CompleteExistingTarget is available for targeted recovery"
+            } else {
+                "$plannedCount verified slot(s) are available for registration"
+            }
         } else {
-            "No conflict-free existing VM is available for registration"
+            if ($completeExistingTargetRequested) {
+                "$CompleteExistingTarget is not an available unregistered VM"
+            } else {
+                "No conflict-free existing VM is available for registration"
+            }
         }))
 } else {
     Record-Check "Capacity plan" ($plannedCount -gt 0) `
@@ -1109,7 +1189,7 @@ if (-not $RegisterExisting -and $candidateNames.Count -lt $plannedCount) {
 }
 
 if (
-    -not $RegisterExisting -and
+    -not $existingVmWorkflow -and
     $candidateNames.Count -gt 0 -and
     $vagrantCommand
 ) {
@@ -1117,7 +1197,7 @@ if (
     $validation = Invoke-Vagrant $vagrantCommand.Source @("validate") $configTargetCount
     Record-Check "Vagrant configuration" ($validation.ExitCode -eq 0) `
         ($(if ($validation.ExitCode -eq 0) { "Vagrant configuration validation passed" } else { $validation.Output }))
-} elseif ($RegisterExisting -and $vagrantCommand) {
+} elseif ($existingVmWorkflow -and $vagrantCommand) {
     Record-Check "Vagrant configuration" $true `
         "Existing VMs will be checked with machine-readable status and SSH"
 } elseif (-not $vagrantCommand) {
@@ -1139,12 +1219,14 @@ if ($failures.Count -gt 0) {
 Add-ProvisioningLog $logHost "preflight" "succeeded" `
     ("Preflight passed; planned $plannedCount of $RequestedTargetCount requested VM(s)")
 
-if (-not $Provision -and -not $RegisterExisting) {
+if (-not $Provision -and -not $existingVmWorkflow) {
     Write-Output "Preflight passed. No VM was started. Use -Provision to execute the capacity-safe plan."
     exit 0
 }
 if ($plannedCount -eq 0) {
-    if ($RegisterExisting) {
+    if ($completeExistingTargetRequested) {
+        Write-Error "$CompleteExistingTarget is not available for targeted recovery."
+    } elseif ($RegisterExisting) {
         Write-Error "No existing VM is available to register."
     } else {
         Write-Error "No VM can be provisioned safely with the current host capacity."
@@ -1153,7 +1235,9 @@ if ($plannedCount -eq 0) {
 }
 if (-not $PSCmdlet.ShouldProcess(
     ($candidateNames -join ", "),
-    $(if ($RegisterExisting) {
+    $(if ($completeExistingTargetRequested) {
+        "Configure, verify, baseline, and register $CompleteExistingTarget"
+    } elseif ($RegisterExisting) {
         "Verify and register up to $RequestedTargetCount existing VM(s)"
     } else {
         "Create $plannedCount capacity-approved VirtualBox VM(s)"
@@ -1219,6 +1303,173 @@ if ($RegisterExisting) {
             ($pendingLogFailures -join "`n- ")
         )
     }
+    exit 0
+}
+
+if ($completeExistingTargetRequested) {
+    $slot = $candidateSlots[0]
+    $machineName = $slot.MachineName
+    $machineNumber = $slot.MachineNumber
+    $machineConfigCount = $machineNumber - 1
+
+    if (@(
+        $registeredSystems | Where-Object {
+            $_.configuration_state.vagrant_machine -eq $machineName
+        }
+    ).Count -gt 0) {
+        throw "$machineName already has a dashboard record; refusing targeted recovery."
+    }
+
+    $vmInfo = & $vboxCommand.Source showvminfo `
+        "InfraSecure-$machineName" --machinereadable 2>&1
+    $vmInfoText = $vmInfo | Out-String
+    $vmStateMatch = [regex]::Match(
+        $vmInfoText,
+        '(?m)^VMState="([^"]+)"'
+    )
+    $vmUuidMatch = [regex]::Match(
+        $vmInfoText,
+        '(?m)^UUID="([^"]+)"'
+    )
+    if (
+        $LASTEXITCODE -ne 0 -or
+        -not $vmStateMatch.Success -or
+        $vmStateMatch.Groups[1].Value -ne "running" -or
+        -not $vmUuidMatch.Success
+    ) {
+        throw "$machineName is not confirmed running in VirtualBox; no configuration was applied."
+    }
+    $initialVmUuid = $vmUuidMatch.Groups[1].Value
+    $vagrantStatus = Invoke-Vagrant $vagrantCommand.Source `
+        @("status", $machineName, "--machine-readable") $machineConfigCount
+    $statusRecords = @(
+        ($vagrantStatus.Output -split "\r?\n") |
+            ConvertFrom-Csv -Header timestamp,target,type,data
+    )
+    $stateRecord = $statusRecords |
+        Where-Object {
+            $_.target -eq $machineName -and $_.type -eq "state"
+        } |
+        Select-Object -First 1
+    if (
+        $vagrantStatus.ExitCode -ne 0 -or
+        $null -eq $stateRecord -or
+        $stateRecord.data.Trim('"').ToLowerInvariant() -ne "running"
+    ) {
+        throw "Vagrant did not confirm that $machineName is running; no configuration was applied."
+    }
+    $snapshotOutput = & $vboxCommand.Source snapshot `
+        "InfraSecure-$machineName" list --machinereadable 2>&1
+    if (
+        $LASTEXITCODE -ne 0 -and
+        -not (Test-InfraSecureNoSnapshotsResponse `
+            -ExitCode $LASTEXITCODE `
+            -Output ($snapshotOutput | Out-String))
+    ) {
+        throw "VirtualBox could not inspect recovery snapshots for $machineName."
+    }
+    $existingBaselines = @(
+        Get-InfraSecureSnapshotEntries `
+            -MachineReadableOutput ($snapshotOutput | Out-String) |
+            Where-Object { $_.name -eq "InfraSecure-Recovery-Baseline" }
+    )
+    if (
+        $existingBaselines.Count -gt 1 -or
+        (
+            $existingBaselines.Count -eq 1 -and
+            $existingBaselines[0].uuid -notmatch '\A[0-9a-fA-F-]{36}\z'
+        )
+    ) {
+        throw "$machineName has an ambiguous recovery baseline; refusing targeted recovery."
+    }
+
+    Add-ProvisioningLog $machineName "ansible-configuration" "started" `
+        "Applying the Linux baseline role to the selected existing VM"
+    try {
+        Invoke-AnsibleConfiguration `
+            $wslCommand.Source `
+            $vagrantCommand.Source `
+            $machineName `
+            $machineNumber
+    } catch {
+        $ansibleFailure = $_.Exception.Message
+        Add-ProvisioningLog $machineName "ansible-configuration" "failed" `
+            "The Linux baseline role did not complete successfully" `
+            "AnsibleConfigurationFailed"
+        throw "$ansibleFailure`nNo baseline snapshot was created."
+    }
+    Add-ProvisioningLog $machineName "ansible-configuration" "succeeded" `
+        "The Linux baseline role completed successfully"
+
+    Add-ProvisioningLog $machineName "vm-verification" "started" `
+        "Verifying VirtualBox identity, guest network, SSH policy, and restricted sudo"
+    try {
+        $vmDetails = Get-VerifiedExistingVmDetails `
+            $machineName `
+            $machineNumber `
+            $vagrantCommand.Source `
+            $vboxCommand.Source
+    } catch {
+        $verificationFailure = $_.Exception.Message
+        Add-ProvisioningLog $machineName "vm-verification" "failed" `
+            "Post-Ansible guest verification failed" "VMVerificationFailed"
+        throw (
+            "Post-Ansible guest verification failed for ${machineName}: " +
+            "$verificationFailure No baseline snapshot was created."
+        )
+    }
+    if ($vmDetails.uuid -ne $initialVmUuid) {
+        throw "The VM identity changed during configuration; no recovery baseline was created."
+    }
+    Add-ProvisioningLog $machineName "vm-verification" "succeeded" `
+        "VirtualBox, Vagrant, guest identity, network and test account were verified"
+
+    Add-ProvisioningLog $machineName "recovery-baseline" "started" `
+        "Creating or verifying the recovery baseline after Ansible and guest verification"
+    if (
+        -not [string]::IsNullOrWhiteSpace(
+            [string]$vmDetails.recovery_baseline_snapshot_uuid
+        )
+    ) {
+        $baseline = [PSCustomObject]@{
+            snapshot_name = $vmDetails.recovery_baseline_snapshot_name
+            snapshot_uuid = $vmDetails.recovery_baseline_snapshot_uuid
+        }
+    } else {
+        try {
+            $baseline = New-RecoveryBaselineSnapshot `
+                $machineName `
+                $machineNumber `
+                $vagrantCommand.Source `
+                $vboxCommand.Source `
+                $vmDetails
+        } catch {
+            Add-ProvisioningLog $machineName "recovery-baseline" "failed" `
+                "The recovery baseline could not be created and verified" `
+                "RecoveryBaselineFailed"
+            throw
+        }
+    }
+    $vmDetails.recovery_baseline_snapshot_uuid = $baseline.snapshot_uuid
+    $vmDetails.recovery_baseline_snapshot_name = $baseline.snapshot_name
+    Add-ProvisioningLog $machineName "recovery-baseline" "succeeded" `
+        "Verified $($baseline.snapshot_name) (UUID $($baseline.snapshot_uuid))"
+
+    try {
+        $systemId = Register-ManagedSystem `
+            $machineName $machineNumber $vmDetails
+    } catch {
+        throw "$machineName is configured and verified but dashboard registration failed: $(Get-RequestErrorMessage $_)"
+    }
+    Add-ProvisioningLog $machineName "vm-verification" "succeeded" `
+        "Ansible configuration, guest identity, SSH policy, restricted sudo, and recovery baseline were verified" `
+        "" $systemId
+
+    Write-Output (
+        "$machineName was configured and verified at $($vmDetails.guest_ip_address); " +
+        "VM UUID $($vmDetails.uuid), recovery baseline UUID " +
+        "$($baseline.snapshot_uuid). Dashboard system ID: $systemId."
+    )
     exit 0
 }
 
@@ -1413,10 +1664,11 @@ for ($index = 0; $index -lt $candidateNames.Count; $index++) {
             $machineName `
             $machineNumber
     } catch {
+        $ansibleFailure = $_.Exception.Message
         Add-ProvisioningLog $machineName "ansible-configuration" "failed" `
             "The Linux baseline role did not complete successfully" `
             "AnsibleConfigurationFailed"
-        throw "Ansible configuration failed for $machineName; no baseline snapshot was created."
+        throw "$ansibleFailure`nNo baseline snapshot was created."
     }
     Add-ProvisioningLog $machineName "ansible-configuration" "succeeded" `
         "The Linux baseline role completed successfully"
@@ -1430,9 +1682,13 @@ for ($index = 0; $index -lt $candidateNames.Count; $index++) {
             $vagrantCommand.Source `
             $vboxCommand.Source
     } catch {
+        $verificationFailure = $_.Exception.Message
         Add-ProvisioningLog $machineName "vm-verification" "failed" `
             "Post-Ansible guest verification failed" "VMVerificationFailed"
-        throw "Post-Ansible guest verification failed for $machineName; no baseline snapshot was created."
+        throw (
+            "Post-Ansible guest verification failed for ${machineName}: " +
+            "$verificationFailure No baseline snapshot was created."
+        )
     }
 
     Add-ProvisioningLog $machineName "recovery-baseline" "started" `

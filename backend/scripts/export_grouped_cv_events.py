@@ -305,6 +305,12 @@ def build_export_record(
         "event_id": event.get("__CURSOR"),
         "raw_event_text": raw_event_text,
         "label": window.label,
+        "category": (
+            window.technique_id
+            if window.label == "attack"
+            else "None"
+        ),
+        "technique_id": window.technique_id,
         "provenance": (
             "attack_run" if window.label == "attack"
             else "benign_workload_run"

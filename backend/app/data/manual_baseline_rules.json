@@ -1,0 +1,76 @@
+{
+  "format_version": 1,
+  "provenance": "Repository-authored manual baseline definitions; authoring duration was not supplied.",
+  "rules": {
+    "T1059.004": {
+      "technique_id": "T1059.004",
+      "rule_name": "Manual Unix shell execution",
+      "match_mode": "all",
+      "terms": ["type=EXECVE", "a0=logger"],
+      "authoring_time_seconds": null
+    },
+    "T1053.003": {
+      "technique_id": "T1053.003",
+      "rule_name": "Manual cron configuration change",
+      "match_mode": "all",
+      "terms": ["key=infrasecure_cron", "/etc/cron.d/infrasecure-sim-"],
+      "authoring_time_seconds": null
+    },
+    "T1070.002": {
+      "technique_id": "T1070.002",
+      "rule_name": "Manual system log file change",
+      "match_mode": "all",
+      "terms": ["key=infrasecure_var_log", "/var/log/infrasecure-sim-"],
+      "authoring_time_seconds": null
+    },
+    "T1136.001": {
+      "technique_id": "T1136.001",
+      "rule_name": "Manual local account creation",
+      "match_mode": "all",
+      "terms": ["type=EXECVE", "a0=useradd"],
+      "authoring_time_seconds": null
+    },
+    "T1087.001": {
+      "technique_id": "T1087.001",
+      "rule_name": "Manual local account discovery",
+      "match_mode": "all",
+      "terms": ["type=EXECVE", "a0=getent", "a1=passwd"],
+      "authoring_time_seconds": null
+    },
+    "T1082": {
+      "technique_id": "T1082",
+      "rule_name": "Manual system information discovery",
+      "match_mode": "all",
+      "terms": ["type=EXECVE", "a0=uname", "a1=--all"],
+      "authoring_time_seconds": null
+    },
+    "T1016": {
+      "technique_id": "T1016",
+      "rule_name": "Manual network configuration discovery",
+      "match_mode": "all",
+      "terms": ["type=EXECVE", "a0=ip", "a1=--brief"],
+      "authoring_time_seconds": null
+    },
+    "T1057": {
+      "technique_id": "T1057",
+      "rule_name": "Manual process discovery",
+      "match_mode": "all",
+      "terms": ["type=EXECVE", "a0=ps", "a1=-eo"],
+      "authoring_time_seconds": null
+    },
+    "T1098.004": {
+      "technique_id": "T1098.004",
+      "rule_name": "Manual SSH authorized-keys change",
+      "match_mode": "all",
+      "terms": ["key=infrasecure_ssh_keys", "authorized_keys.infrasecure-"],
+      "authoring_time_seconds": null
+    },
+    "T1548.003": {
+      "technique_id": "T1548.003",
+      "rule_name": "Manual sudo execution",
+      "match_mode": "all",
+      "terms": ["type=EXECVE", "a0=sudo", "a1=-n"],
+      "authoring_time_seconds": null
+    }
+  }
+}

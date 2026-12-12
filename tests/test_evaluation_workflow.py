@@ -19,7 +19,7 @@ from app.services.evaluation_service import (
 from app.services import splunk_service
 
 
-def create_labeled_samples(auditd=False):
+def create_labeled_samples(auditd=False, positive_technique="T1110"):
     system = System(
         name="Evaluation-Workflow-Lab",
         hostname="fyp-linux-target",
@@ -45,9 +45,11 @@ def create_labeled_samples(auditd=False):
         completed_at = started_at + timedelta(minutes=2)
         run = AttackRun(
             system_id=system.id,
-            technique_id="T1110" if is_positive else "BENIGN",
+            technique_id=positive_technique if is_positive else "BENIGN",
             technique_name=(
-                "SSH authentication failure"
+                "Local Account Creation"
+                if positive_technique == "T1136.001"
+                else "SSH authentication failure"
                 if is_positive
                 else "Benign SSH administration"
             ),
@@ -167,6 +169,7 @@ def mock_splunk_rest(
     fail_on_search=False,
     empty_ttd_results=False,
     detection_offset_seconds=5.0,
+    hit_count_by_query_fragment=None,
 ):
     searches = {}
     app.config["SPLUNK_REST_USERNAME"] = "mock-user"
@@ -185,6 +188,15 @@ def mock_splunk_rest(
             return self.payload
 
     class MockSplunkSession:
+        @staticmethod
+        def result_hit_count(query):
+            for fragment, result_count in (
+                hit_count_by_query_fragment or {}
+            ).items():
+                if fragment in query:
+                    return result_count
+            return hit_count
+
         def __init__(self):
             self.auth = None
             self.verify = None
@@ -203,7 +215,12 @@ def mock_splunk_rest(
             assert params["output_mode"] == "json"
             assert timeout > 0
             sid = next(
-                (search_id for search_id in searches if search_id in url),
+                (
+                    search_id
+                    for search_id in searches
+                    if url.endswith(f"/{search_id}")
+                    or url.endswith(f"/{search_id}/results")
+                ),
                 None,
             )
             assert sid is not None
@@ -216,12 +233,14 @@ def mock_splunk_rest(
                     })
                 if "AS hit_count" in query:
                     return MockResponse({
-                        "results": [{"hit_count": str(hit_count)}],
+                        "results": [{
+                            "hit_count": str(self.result_hit_count(query)),
+                        }],
                     })
                 assert "AS first_detection_time" in query
                 if empty_ttd_results:
                     return MockResponse({"results": []})
-                if hit_count == 0:
+                if self.result_hit_count(query) == 0:
                     return MockResponse({
                         "results": [{"first_detection_time": None}],
                     })
@@ -281,7 +300,7 @@ def test_splunk_evaluation_uses_run_holdout_and_persists_counts(
             detection_offset_seconds=(2.0, 8.0),
         )
 
-        evaluation, comparison = (
+        evaluation, comparisons = (
             EvaluationWorkflowService.evaluate_labeled_rule(
                 rule.id,
                 labeled_events,
@@ -357,10 +376,12 @@ def test_splunk_evaluation_uses_run_holdout_and_persists_counts(
         assert all("Invalid user" in query
                    for query in searches.values()
                    if "AS hit_count" in query)
-        assert comparison.baseline_confidence_score == 0.0
-        assert comparison.comparison_details["evaluated_confusion_matrix"] == counts
+        assert comparisons == []
+        assert details["always_negative_sanity_check"]["role"] == (
+            "sanity_check_only"
+        )
+        assert BaselineComparison.query.count() == 0
         assert Evaluation.query.count() == 1
-        assert BaselineComparison.query.count() == 1
 
 
 @pytest.mark.parametrize("empty_ttd_results", [False, True])
@@ -469,6 +490,140 @@ def test_splunk_evaluation_supports_auditd_events_with_mocked_responses(
         )
 
 
+def test_technique_baselines_use_the_same_mocked_splunk_windows(
+    app,
+    monkeypatch,
+):
+    with app.app_context():
+        rule, _, labeled_events = create_labeled_samples(
+            auditd=True,
+            positive_technique="T1136.001",
+        )
+        searches = mock_splunk_rest(
+            monkeypatch,
+            app,
+            hit_count=2,
+            detection_offset_seconds=4.0,
+            hit_count_by_query_fragment={
+                '"type=EXECVE" "a0=useradd"': 1,
+            },
+        )
+
+        evaluation, comparisons = (
+            EvaluationWorkflowService.evaluate_labeled_rule(
+                rule.id,
+                labeled_events,
+            )
+        )
+
+        assert len(comparisons) == 2
+        assert BaselineComparison.query.count() == 2
+        assert len(searches) == 6 + 2 + 2 * (3 + 2)
+        assert evaluation.evaluation_details[
+            "always_negative_sanity_check"
+        ]["role"] == "sanity_check_only"
+
+        splunk_style, manual = comparisons
+        assert splunk_style.comparison_details["baseline_kind"] == (
+            "splunk_style_rule"
+        )
+        assert manual.comparison_details["baseline_kind"] == "manual_rule"
+        assert all(
+            comparison.comparison_details["technique_id"] == "T1136.001"
+            for comparison in comparisons
+        )
+        assert splunk_style.baseline_detection_query.startswith(
+            'search index=fyp_security sourcetype=_json '
+            'source="systemd:journal:auditd" '
+        )
+        assert splunk_style.comparison_details["confusion_matrix"] == {
+            "true_positive": 4,
+            "false_positive": 2,
+            "true_negative": 1,
+            "false_negative": 2,
+        }
+        assert manual.comparison_details["confusion_matrix"] == {
+            "true_positive": 2,
+            "false_positive": 1,
+            "true_negative": 2,
+            "false_negative": 4,
+        }
+        for comparison in comparisons:
+            assert comparison.baseline_time_to_detect == pytest.approx(4.0)
+            assert comparison.comparison_details["detection_delay"][
+                "mean_seconds"
+            ] == pytest.approx(4.0)
+            windows = comparison.comparison_details["windows"]
+            assert len(windows) == 3
+            assert all(
+                "earliest=" in window["detection_query"]
+                and "latest=" in window["detection_query"]
+                and "| where _time >=" in window["detection_query"]
+                for window in windows
+            )
+        assert manual.comparison_details[
+            "manual_authoring_time_seconds"
+        ] is None
+
+
+def test_baseline_confidence_and_delay_remain_null_without_detection(
+    app,
+    monkeypatch,
+):
+    with app.app_context():
+        rule, _, labeled_events = create_labeled_samples(
+            auditd=True,
+            positive_technique="T1136.001",
+        )
+        mock_splunk_rest(
+            monkeypatch,
+            app,
+            hit_count=0,
+        )
+
+        _evaluation, comparisons = (
+            EvaluationWorkflowService.evaluate_labeled_rule(
+                rule.id,
+                labeled_events,
+            )
+        )
+
+        assert len(comparisons) == 2
+        assert [
+            (
+                comparison.baseline_time_to_detect,
+                comparison.baseline_confidence_score,
+                comparison.comparison_details["detection_delay"][
+                    "mean_seconds"
+                ],
+            )
+            for comparison in comparisons
+        ] == [(None, None, None), (None, None, None)]
+
+
+def test_baseline_catalogs_cover_the_same_ten_implemented_techniques():
+    catalogs = EvaluationWorkflowService._load_baseline_rules()
+    expected_techniques = {
+        "T1059.004",
+        "T1053.003",
+        "T1070.002",
+        "T1136.001",
+        "T1087.001",
+        "T1082",
+        "T1016",
+        "T1057",
+        "T1098.004",
+        "T1548.003",
+    }
+
+    assert set(catalogs["splunk_style_rule"]) == expected_techniques
+    assert set(catalogs["manual_rule"]) == expected_techniques
+    assert all(
+        rule["authoring_time_seconds"] is None
+        for rule in catalogs["manual_rule"].values()
+    )
+
+
 def test_evaluation_rejects_mixed_journal_source_pairs(app):
     with app.app_context():
         rule, _, labeled_events = create_labeled_samples(auditd=True)
@@ -575,7 +730,10 @@ def test_api_creates_splunk_backed_evaluation_and_baseline(
     monkeypatch,
 ):
     with app.app_context():
-        rule, _, labeled_events = create_labeled_samples()
+        rule, _, labeled_events = create_labeled_samples(
+            auditd=True,
+            positive_technique="T1136.001",
+        )
         rule_id = rule.id
     searches = mock_splunk_rest(monkeypatch, app)
 
@@ -598,9 +756,15 @@ def test_api_creates_splunk_backed_evaluation_and_baseline(
         window for window in details["windows"]
         if window["label"] == "attack"
     ]
-    assert len(searches) == 6 + len(attack_test_windows)
-    assert result["baseline_comparison"]["baseline_rule_name"] == (
-        "No-alert baseline (always negative)"
+    assert len(searches) == (
+        6
+        + len(attack_test_windows)
+        + 2 * len(details["windows"])
+        + 2 * len(attack_test_windows)
+    )
+    assert len(result["baseline_comparisons"]) == 2
+    assert result["always_negative_sanity_check"]["role"] == (
+        "sanity_check_only"
     )
 
 

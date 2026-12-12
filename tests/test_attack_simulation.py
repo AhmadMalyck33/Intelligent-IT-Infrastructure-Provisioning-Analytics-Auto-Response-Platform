@@ -314,7 +314,9 @@ def test_safe_shell_simulation_records_verified_run_logs_and_splunk_ack(
     assert "logger --tag" in calls[0][0][-1]
     assert "trap cleanup EXIT HUP INT TERM" in calls[0][0][-1]
     assert "journalctl" in calls[1][0][-1]
-    assert "--identifier" in calls[1][0][-1]
+    assert "--grep" in calls[1][0][-1]
+    assert "InfraSecure execution_id=" in calls[1][0][-1]
+    assert "--identifier" not in calls[1][0][-1]
     assert "SYSTEMD_COLORS=0" in calls[1][0][-1]
     assert len(forwarded_events) == 1
     forwarded_event = forwarded_events[0][0]
@@ -337,6 +339,19 @@ def test_safe_shell_simulation_records_verified_run_logs_and_splunk_ack(
     assert len(event_id) == 64
     assert forwarded_event["_infrasecure_event_id"] == event_id
     assert db.session.get(AttackRun, run["id"]).execution_status == "completed"
+
+
+def test_shell_marker_match_allows_logger_trailing_whitespace():
+    marker = "InfraSecure execution_id=abc123 scenario=safe_shell_telemetry"
+
+    assert AttackSimulationService._matches_shell_marker(
+        {"MESSAGE": marker + "   "},
+        marker,
+    )
+    assert not AttackSimulationService._matches_shell_marker(
+        {"MESSAGE": marker + " unrelated"},
+        marker,
+    )
 
 
 def test_missing_marker_is_recorded_without_claiming_scenario_failure(

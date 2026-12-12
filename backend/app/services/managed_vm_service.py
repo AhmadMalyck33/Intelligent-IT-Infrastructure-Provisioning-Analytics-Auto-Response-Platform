@@ -20,6 +20,12 @@ PROVISIONER_SCRIPT_PATH = (
     / "multi-machine"
     / "Invoke-InfraSecureProvision.ps1"
 )
+PROVISIONER_HELPERS_PATH = (
+    REPOSITORY_ROOT
+    / "infrastructure"
+    / "multi-machine"
+    / "ProvisioningHelpers.psm1"
+)
 PROVISIONER_SHA256_PATH = (
     REPOSITORY_ROOT
     / "infrastructure"
@@ -38,14 +44,26 @@ class ManagedVMConflict(ManagedVMError):
         self.plan = plan
 
 
-def _provisioner_sha256(script_bytes):
-    normalized_bytes = script_bytes.replace(b"\r\n", b"\n")
-    return hashlib.sha256(normalized_bytes).hexdigest()
+def _provisioner_sha256(script_bytes, helpers_bytes):
+    normalized_script = script_bytes.replace(b"\r\n", b"\n")
+    normalized_helpers = helpers_bytes.replace(b"\r\n", b"\n")
+    contents = (
+        b"Invoke-InfraSecureProvision.ps1\0"
+        + normalized_script
+        + b"\0ProvisioningHelpers.psm1\0"
+        + normalized_helpers
+    )
+    return hashlib.sha256(contents).hexdigest()
 
 
 def _verify_provisioner_integrity():
-    if not PROVISIONER_SCRIPT_PATH.is_file():
-        raise ManagedVMError("The InfraSecure VM provisioner was not found")
+    if (
+        not PROVISIONER_SCRIPT_PATH.is_file()
+        or not PROVISIONER_HELPERS_PATH.is_file()
+    ):
+        raise ManagedVMError(
+            "The InfraSecure VM provisioner or helper module was not found"
+        )
 
     try:
         expected_digest = PROVISIONER_SHA256_PATH.read_text(
@@ -56,7 +74,8 @@ def _verify_provisioner_integrity():
                 "The InfraSecure VM provisioner checksum is invalid"
             )
         actual_digest = _provisioner_sha256(
-            PROVISIONER_SCRIPT_PATH.read_bytes()
+            PROVISIONER_SCRIPT_PATH.read_bytes(),
+            PROVISIONER_HELPERS_PATH.read_bytes(),
         )
     except OSError as error:
         raise ManagedVMError(

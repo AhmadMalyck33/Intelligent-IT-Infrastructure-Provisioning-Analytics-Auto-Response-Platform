@@ -7,7 +7,7 @@
 
     <title>IT Infrastructure Security Platform</title>
 
-    <link rel="stylesheet" href="css/style.css?v=2">
+    <link rel="stylesheet" href="css/style.css?v=3">
 
     <!-- Chart.js for dashboard visualizations -->
     <script
@@ -284,10 +284,10 @@
                                         <th>Technique / Scenario</th>
                                         <th>Execution</th>
                                         <th>Local Evidence</th>
-                                        <th>Journal Evidence</th>
+                                        <th>Journal Marker/Action</th>
                                         <th>Auditd</th>
                                         <th>HEC Delivery</th>
-                                        <th>Splunk Detection</th>
+                                        <th>Held-Out Splunk Detection</th>
                                         <th>Recovery Verification</th>
                                         <th>Snapshot Retention</th>
                                         <th>Failure Reason</th>
@@ -594,7 +594,7 @@
                                 type="submit"
                                 disabled
                             >
-                                Run safe shell telemetry
+                                Run selected simulation
                             </button>
                             <p
                                 class="dashboard-message"
@@ -660,6 +660,46 @@
 
                     </div>
 
+                    <div class="panel">
+                        <div class="panel-header">
+                            <div>
+                                <h3>Technique-by-Tactic Detection Evidence</h3>
+                                <p>
+                                    Statuses use completed, labeled held-out Splunk windows only.
+                                    Run counts show unique attack and benign runs supporting each cell.
+                                </p>
+                            </div>
+                        </div>
+                        <ul class="heatmap-legend" aria-label="Heat-map legend">
+                            <li><span class="heatmap-swatch heatmap-detected"></span>Detected</li>
+                            <li><span class="heatmap-swatch heatmap-missed"></span>Missed</li>
+                            <li><span class="heatmap-swatch heatmap-partial"></span>Partial / false positive</li>
+                            <li><span class="heatmap-swatch heatmap-untested"></span>Untested</li>
+                            <li><span class="heatmap-swatch heatmap-unavailable"></span>Evidence unavailable</li>
+                        </ul>
+                        <div class="table-wrapper">
+                            <table class="heatmap-table">
+                                <thead>
+                                    <tr>
+                                        <th>Technique</th>
+                                        <th>Execution<br><small>TA0002</small></th>
+                                        <th>Persistence<br><small>TA0003</small></th>
+                                        <th>Privilege Escalation<br><small>TA0004</small></th>
+                                        <th>Defense Evasion<br><small>TA0005</small></th>
+                                        <th>Discovery<br><small>TA0007</small></th>
+                                    </tr>
+                                </thead>
+                                <tbody id="mitre-heatmap-table">
+                                    <tr>
+                                        <td colspan="6" class="empty-state">
+                                            Loading technique evidence...
+                                        </td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
                 </section>
 
 
@@ -688,6 +728,34 @@
                             <h2 id="rules-candidate">--</h2>
                         </div>
 
+                    </div>
+
+                    <div class="panel ai-pipeline-panel">
+                        <div class="panel-header">
+                            <div>
+                                <h3>Local AI Pipeline</h3>
+                                <p>Analyze verified journal events, then validate candidate searches in Splunk.</p>
+                            </div>
+                            <button
+                                class="text-button"
+                                id="ai-model-refresh-btn"
+                                type="button"
+                            >
+                                Check model
+                            </button>
+                        </div>
+                        <p id="ai-model-status" class="ai-model-status">
+                            Checking local Ollama...
+                        </p>
+                        <p id="ai-model-details" class="ai-model-details">
+                            Analysis runs locally. Rules remain candidates and require human review.
+                        </p>
+                        <div
+                            id="ai-workflow-message"
+                            class="dashboard-message"
+                            role="status"
+                            aria-live="polite"
+                        ></div>
                     </div>
 
                     <div class="panel">
@@ -778,6 +846,49 @@
 
                     </div>
 
+                    <div class="panel evaluation-readiness-panel">
+                        <div class="panel-header">
+                            <div>
+                                <h3>Recent AI Analysis & Splunk Validation</h3>
+                                <p>
+                                    Run-linked event outcomes show whether the local AI and Splunk validation path worked.
+                                    These are not precision, recall, or held-out evaluation metrics.
+                                </p>
+                            </div>
+                        </div>
+                        <div
+                            id="evaluation-readiness-message"
+                            class="evaluation-readiness-message"
+                            role="status"
+                            aria-live="polite"
+                        >
+                            Loading provenance readiness...
+                        </div>
+                        <div class="table-wrapper">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>AI Rule</th>
+                                        <th>Attack Run</th>
+                                        <th>Technique / Test</th>
+                                        <th>Model Assessment</th>
+                                        <th>Splunk Syntax</th>
+                                        <th>Exact Source Event</th>
+                                        <th>Candidate Status</th>
+                                        <th>Analyzed</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="ai-event-outcomes-table">
+                                    <tr>
+                                        <td colspan="8" class="empty-state">
+                                            Loading run-linked AI outcomes...
+                                        </td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
                     <div class="panel architecture-panel">
                         <div class="panel-header">
                             <div>
@@ -857,6 +968,43 @@
 
                     </div>
 
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <div>
+                                <h3>Per-Technique AI Rule vs Baselines</h3>
+                                <p>
+                                    Paired results come from the same recorded holdout evaluation.
+                                    Missing measurements are shown as “Not measured”; zero is shown only when recorded.
+                                </p>
+                            </div>
+                        </div>
+                        <div class="table-wrapper">
+                            <table class="technique-comparison-table">
+                                <thead>
+                                    <tr>
+                                        <th>Evaluation</th>
+                                        <th>Technique</th>
+                                        <th>Baseline</th>
+                                        <th>Supporting runs</th>
+                                        <th>AI recall</th>
+                                        <th>Baseline recall</th>
+                                        <th>AI false-positive rate</th>
+                                        <th>Baseline false-positive rate</th>
+                                        <th>AI delay</th>
+                                        <th>Baseline delay</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="technique-comparisons-table">
+                                    <tr>
+                                        <td colspan="10" class="empty-state">
+                                            Loading per-technique comparisons...
+                                        </td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
 
                     <div class="panel">
 
@@ -1056,12 +1204,13 @@
                                         <th>Failure reason</th>
                                         <th>Log Level</th>
                                         <th>Timestamp</th>
+                                        <th>AI Analysis</th>
                                     </tr>
                                 </thead>
 
                                 <tbody id="logs-table">
                                     <tr>
-                                        <td colspan="8" class="empty-state">
+                                        <td colspan="9" class="empty-state">
                                             Loading security logs...
                                         </td>
                                     </tr>
@@ -1093,9 +1242,10 @@
 
     <!-- JAVASCRIPT FILES -->
     <script src="js/config.js?v=3"></script>
-    <script src="js/api.js?v=3"></script>
+    <script src="js/api.js?v=4"></script>
     <script src="js/charts.js?v=3"></script>
-    <script src="js/dashboard.js?v=8"></script>
+    <script src="js/evidence_views.js?v=2"></script>
+    <script src="js/dashboard.js?v=11"></script>
 
 </body>
 </html>

@@ -28,8 +28,12 @@ VirtualBox/Vagrant, Kali-hosted Ansible, host-based Splunk, and Ollama.
   attack-run-grouped train/test partitioning. The workflow has mocked REST
   tests but has not been live-verified against Splunk.
 - Ten fixed, reversible Ubuntu scenarios mapped to the requested MITRE
-  ATT&CK techniques. They have unit-test coverage, but this code revision has
-  not been run against the lab target.
+  ATT&CK techniques. They have unit-test coverage. Dashboard records show
+  user-run T1136.001, T1082, and T1548.003 scenarios completed with
+  scenario-specific auditd evidence, Splunk HEC acknowledgement, and verified
+  restoration on 2026-12-11. These runs were not evaluated against held-out
+  Splunk data. The same day's T1059.004 run completed but had no journal marker,
+  so HEC delivery was not attempted.
 - Ansible configuration for auditd execve/file-watch rules. The latest
   user-run playbook and a read-only target check verified auditd and its rules
   on `192.168.56.30`. A subsequent playbook run reported that the corrected
@@ -43,13 +47,23 @@ VirtualBox/Vagrant, Kali-hosted Ansible, host-based Splunk, and Ollama.
   forwarder are now deployed; a fresh audit event reached Splunk as
   `systemd:journal:auditd` on `fyp-linux-target` (two matching events,
   `_json`). The earlier SSH-only forwarder was updated independently of HEC
-  credentials. Scenarios, workload collection, and the formal holdout
-  evaluation remain unverified.
+  credentials. Runs 40-42 also show scenario-specific audit evidence and HEC
+  acknowledgements. Benign workload collection and formal held-out evaluation
+  remain unverified.
 - A configurable benign Linux admin workload collector for multiple Vagrant
   SSH sessions. It stores matching native SSH/audit journal events with
   benign labels and timestamps; unit tests pass, but no live collection or
   200-event dataset has been verified.
 - Safe, approval-oriented response and recovery components.
+- A versioned synthetic dataset package with per-file provenance metadata,
+  deterministic grouped train/validation/test splits, and a manifest check on
+  model metric reports. The package is separate from the historical synthetic
+  data used for earlier results; it does not reproduce those metrics.
+- A prepared, unrun Colab notebook for Llama 3.2 grouped cross-validation on
+  real run-provenance windows, with baselines, leak checks, and a separate
+  base-versus-fold-adapter comparison script. No eligible real export is
+  currently available; no training was performed, and Ollama adapter loading
+  is not implemented.
 - Multi-machine Ubuntu Vagrant definitions and a Linux baseline Ansible role.
   A capacity-aware PowerShell provisioner preflights
   VirtualBox, host-only networking, disk, RAM, Vagrant configuration, and
@@ -66,17 +80,25 @@ VirtualBox/Vagrant, Kali-hosted Ansible, host-based Splunk, and Ollama.
 ## Current limitations
 
 - The capacity-aware provisioner's preflight and 100-request partial-capacity
-  plan are verified; an actual new-VM creation and five-machine deployment
-  have not yet been verified. The new WSL Ansible configuration, SSH/sudo
-  checks, and automatic baseline snapshot workflow are implemented but remain
-  unverified against a live VM.
+  plan are verified. Provisioning records show target06 was eventually
+  configured, verified, given a recovery baseline, and registered after
+  several failed attempts; the earlier attempt did start Vagrant and set the
+  test-account password before Ansible failed. This is recorded evidence, not
+  a current live VirtualBox check. Five-machine deployment and automatic
+  recovery/resume from a failed attempt remain unverified.
 - All ten requested technique scenarios are implemented and unit-tested.
-  Only T1059.004 had prior lab evidence, from before the latest scenario and
-  telemetry changes; none of the current code has been re-run on the target.
-  The separate failed-SSH scenario remains `UNMAPPED` and is not brute force.
-- The final offline SmolLM2 135M CPU LoRA run selected epoch 7 on validation
-  detection macro-F1 and was independently reloaded for evaluation. On the
-  same 20-row holdout, the adapter produced 85% valid outputs and 65% exact
+  Runs 40-42 provide user-run evidence for T1136.001, T1082, and T1548.003.
+  Run 39 (T1059.004) completed without its required journal marker; the reason
+  is not present in the saved record. The other six techniques lack current
+  live-run evidence. The separate failed-SSH scenario remains `UNMAPPED` and
+  is not brute force.
+- **SYNTHETIC historical results:** The earlier reported 180-example
+  train/validation set and 20-example holdout were generated synthetic
+  cybersecurity prose, not lab telemetry. The exact source/split files used
+  for those results were not recovered. The final offline SmolLM2 135M CPU
+  LoRA run selected epoch 7 on validation detection macro-F1 and was
+  independently reloaded for evaluation. On that same 20-row holdout, the
+  adapter produced 85% valid outputs and 65% exact
   detection accuracy (invalid outputs count as wrong), with 86.7% positive
   detection precision/recall and 20% category accuracy. It classified all
   five benign rows as detected or invalid. A separate frozen SmolLM2
@@ -85,19 +107,24 @@ VirtualBox/Vagrant, Kali-hosted Ansible, host-based Splunk, and Ollama.
   These are exploratory results on unverified labels, not evidence of
   generalization or production readiness. All predictions require review;
   neither model is integrated into the existing Ollama `llama3.2:3b` workflow.
-  See the [training results](training/README.md#benign-detection-and-category-follow-up).
-- The Splunk-backed evaluation workflow has mocked-response test coverage,
-  but no live evaluation search was run for this revision. Confidence scoring
-  and detection-latency measurement remain incomplete.
+  The new 600-row synthetic package has its own manifest and is explicitly not
+  the exact dataset used for these metrics. See the
+  [training results](training/README.md#latest-local-experiment).
+- The Splunk-backed evaluation workflow, confidence formula, and
+  detection-latency measurement are implemented and have mocked-response test
+  coverage. No valid held-out live evaluation is recorded: the two existing
+  evaluation rows are pending or an in-sample smoke test without usable
+  held-out metrics.
 - Automatic response execution is disabled by default. A verified,
   alert-triggered response workflow has not been demonstrated.
 - The controlled-simulation path implements and unit-tests per-run snapshots,
-  restore, and guest/state checks. This automatic per-run path has not been
-  verified live on the VM. A separate, explicitly approved manual restore was
-  guest-verified; fallback reprovisioning is not implemented.
+  restore, and guest/state checks. User-run records 40-42 report completed,
+  post-restore-verified recovery and removed snapshots. Other failure paths
+  still need live verification; fallback reprovisioning is not implemented.
 - The benign workload collector requires the additive `attack_runs.test_name`
-  migration and an auditd-enabled target. It has not been run on the lab VM,
-  so the requested 200-event collection remains outstanding.
+  migration and an auditd-enabled target. The current database is at migration
+  head, but the collector has not been run on the lab VM, so the requested
+  200-event collection remains outstanding.
 
 Do not treat database records or HEC acknowledgements alone as proof that a
 simulation, detection, response, or recovery succeeded. Review the
@@ -119,31 +146,31 @@ traffic. Vagrant's NAT interface is retained for VM management; this lab is
 not air-gapped. The API remains bound to loopback (`127.0.0.1`).
 
 Linux journald forwarding to Splunk was previously verified for SSH events.
-The current target has active auditd and the expected rules, but a uniquely
-marked audit probe was not found in Splunk. The updated auditd plugin path is
-covered by a focused test and was reapplied by the latest playbook run.
-Plugin startup and end-to-end forwarding are not yet verified. Windows guests
-and Sysmon telemetry are not part of the implemented lab.
+An auditd probe was also observed in Splunk as `systemd:journal:auditd`.
+Dashboard records from runs 40-42 show acknowledged HEC delivery of
+scenario-specific audit evidence. HEC acknowledgement and forwarding do not
+prove that a detection rule matched. Windows guests and Sysmon telemetry are
+not part of the implemented lab.
 
 ## MITRE ATT&CK technique coverage
 
-All rows have fixed scenario implementations and unit tests. A scenario is
-not lab-verified until its current implementation is run on the allowlisted
-target and its `AttackRun` timestamps and telemetry are checked. None of the
-latest changes has been exercised on that VM.
+All rows have fixed scenario implementations and unit tests. Dashboard
+evidence from user-run executions 40-42 verifies three scenarios on the
+allowlisted lab target; the latest T1059.004 run is missing its journal marker.
+These are execution/evidence results, not held-out detection evaluations.
 
 | Technique | Name | Status |
 |---|---|---|
-| T1059.004 | Command and Scripting Interpreter: Unix Shell | Implemented; current lab verification pending |
+| T1059.004 | Command and Scripting Interpreter: Unix Shell | Implemented; run 39 completed, but journal marker was missing and HEC was not attempted |
 | T1053.003 | Scheduled Task/Job: Cron | Implemented; lab verification pending |
 | T1070.002 | Indicator Removal: Clear Linux or Mac System Logs | Implemented; lab verification pending |
-| T1136.001 | Create Account: Local Account | Implemented; lab verification pending |
+| T1136.001 | Create Account: Local Account | Implemented; run 40: auditd evidence, HEC acknowledged, restoration verified |
 | T1087.001 | Account Discovery: Local Account | Implemented; lab verification pending |
-| T1082 | System Information Discovery | Implemented; lab verification pending |
+| T1082 | System Information Discovery | Implemented; run 41: auditd evidence, HEC acknowledged, restoration verified |
 | T1016 | System Network Configuration Discovery | Implemented; lab verification pending |
 | T1057 | Process Discovery | Implemented; lab verification pending |
 | T1098.004 | Account Manipulation: SSH Authorized Keys | Implemented; lab verification pending |
-| T1548.003 | Abuse Elevation Control Mechanism: Sudo and Sudo Caching | Implemented; lab verification pending |
+| T1548.003 | Abuse Elevation Control Mechanism: Sudo and Sudo Caching | Implemented; run 42: auditd evidence, HEC acknowledged, restoration verified |
 
 The separate `single_ssh_auth_failure` scenario remains `UNMAPPED`: one failed
 login does not establish brute force and is not mapped to T1110.

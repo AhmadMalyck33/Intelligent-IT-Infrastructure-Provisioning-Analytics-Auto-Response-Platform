@@ -40,6 +40,8 @@ EXPORT_FIELDS = {
     "event_id",
     "raw_event_text",
     "label",
+    "category",
+    "technique_id",
     "provenance",
     "scenario_markers",
     "host_catalog",
@@ -88,9 +90,11 @@ SYSTEM_PROMPT = (
 if __package__:
     from .train_classification_heads import MultinomialNaiveBayes
     from .train_cpu_lora import extract_input_ids
+    from .dataset_provenance import dataset_references, validate_metric_report
 else:
     from train_classification_heads import MultinomialNaiveBayes
     from train_cpu_lora import extract_input_ids
+    from dataset_provenance import dataset_references, validate_metric_report
 
 
 def parse_args() -> argparse.Namespace:
@@ -492,6 +496,22 @@ def validate_export_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
             )
         if row["label"] not in LABELS:
             raise ValueError(f"Invalid label at export record {index}")
+        if (
+            not isinstance(row["technique_id"], str)
+            or not row["technique_id"].strip()
+            or not isinstance(row["category"], str)
+            or not row["category"].strip()
+        ):
+            raise ValueError(
+                f"Missing technique/category provenance at export record {index}"
+            )
+        expected_category = (
+            row["technique_id"] if row["label"] == "attack" else "None"
+        )
+        if row["category"] != expected_category:
+            raise ValueError(
+                f"Category disagrees with run provenance at export record {index}"
+            )
         expected_provenance = (
             "attack_run" if row["label"] == "attack"
             else "benign_workload_run"
@@ -543,6 +563,8 @@ def validate_export_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
             row["window_id"],
             row["host"],
             row["label"],
+            row["category"],
+            row["technique_id"],
             row["provenance"],
             row["window_started_at"],
             row["window_completed_at"],
@@ -1448,6 +1470,7 @@ def main() -> None:
         raise ValueError("Grouped CV options are out of range")
 
     input_path = args.input.resolve()
+    dataset_files = dataset_references({"input": input_path})
     rows, integrity_audit = load_export(input_path, include_audit=True)
     folds = make_grouped_folds(rows, args.folds, args.seed)
     output_dir = args.output_dir.resolve()
@@ -1692,8 +1715,10 @@ def main() -> None:
                 EXPLORATORY_GROUPS_PER_LABEL
             ),
         },
-        "input_sha256": sha256_file(input_path),
-        "input_file": str(input_path),
+        "input_sha256": dataset_files["input"]["sha256"],
+        "input_file": dataset_files["input"]["path"],
+        "dataset_files": dataset_files,
+        "dataset_source": dataset_files["input"]["source"],
         "dataset_integrity_audit": integrity_audit,
         "label_provenance": (
             "Labels are consumed as exported from attack-run/benign-run "
@@ -1841,7 +1866,7 @@ def main() -> None:
             "infrastructure actions.",
         ],
     }
-
+    validate_metric_report(report)
     output_dir.mkdir(parents=True)
     predictions_path = output_dir / "out_of_fold_predictions.jsonl"
     with predictions_path.open("x", encoding="utf-8", newline="\n") as handle:

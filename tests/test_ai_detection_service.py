@@ -36,6 +36,7 @@ def create_ssh_log_sample(test_only=False, system_ip="192.168.56.30"):
         technique_id="UNMAPPED",
         technique_name="Single SSH Authentication Failure",
         execution_status="completed",
+        evidence_status="verified",
     )
     db.session.add(attack_run)
     db.session.flush()
@@ -49,6 +50,7 @@ def create_ssh_log_sample(test_only=False, system_ip="192.168.56.30"):
         parsed_data={
             "simulation_type": "single_ssh_auth_failure",
             "test_only": test_only,
+            "event_origin": "controlled_lab_simulation",
             "journal_event": {
                 "_HOSTNAME": "fyp-linux-target",
                 "_SYSTEMD_UNIT": "ssh.service",
@@ -71,6 +73,7 @@ def create_auditd_log_sample():
     sample.parsed_data = {
         "simulation_type": "audit_execve",
         "test_only": False,
+        "event_origin": "controlled_lab_auditd",
         "journal_event": {
             "_HOSTNAME": "fyp-linux-target",
             "SYSLOG_FACILITY": "22",
@@ -98,6 +101,18 @@ def valid_model_result(**overrides):
         "rule_name": "SSH Invalid User",
         "rule_message_contains": "Invalid user",
     }
+    result.update(overrides)
+    return result
+
+
+def valid_auditd_model_result(**overrides):
+    result = valid_model_result(
+        title="Audit useradd process",
+        explanation="auditd recorded a useradd process command.",
+        remediation="Review the account-management change for authorization.",
+        rule_name="Audit Useradd",
+        rule_message_contains="useradd",
+    )
     result.update(overrides)
     return result
 
@@ -493,6 +508,45 @@ def test_analysis_rejects_test_only_event_before_inference(app, monkeypatch):
             AIAnalysisService.analyze_log_sample(sample.id)
 
 
+def test_analysis_rejects_unverified_run_evidence(app, monkeypatch):
+    sample = create_ssh_log_sample()
+    sample.attack_run.evidence_status = "execution_unverified"
+    db.session.commit()
+    monkeypatch.setattr(
+        OllamaService,
+        "analyze_event",
+        lambda evidence: pytest.fail("Unverified event reached Ollama"),
+    )
+
+    with app.app_context():
+        with pytest.raises(
+            InvalidAnalysisEvent,
+            match="completed run with verified evidence",
+        ):
+            AIAnalysisService.analyze_log_sample(sample.id)
+
+
+def test_analysis_rejects_unsupported_event_origin(app, monkeypatch):
+    sample = create_ssh_log_sample()
+    sample.parsed_data = {
+        **sample.parsed_data,
+        "event_origin": "synthetic_fixture",
+    }
+    db.session.commit()
+    monkeypatch.setattr(
+        OllamaService,
+        "analyze_event",
+        lambda evidence: pytest.fail("Unsupported event origin reached Ollama"),
+    )
+
+    with app.app_context():
+        with pytest.raises(
+            InvalidAnalysisEvent,
+            match="supported collection provenance",
+        ):
+            AIAnalysisService.analyze_log_sample(sample.id)
+
+
 def test_analysis_rejects_unallowlisted_journal_unit(app, monkeypatch):
     sample = create_ssh_log_sample()
     sample.parsed_data = {
@@ -582,6 +636,210 @@ def test_ollama_rejects_non_loopback_model_hosts(app):
     with app.app_context():
         with pytest.raises(OllamaError, match="loopback"):
             OllamaService.get_status()
+
+
+def test_ollama_can_propose_a_safe_phrase_from_structured_audit_message(
+    app,
+    monkeypatch,
+):
+    observed_schema = {}
+    observed_prompt = {}
+
+    class FakeResponse:
+        @staticmethod
+        def raise_for_status():
+            return None
+
+        @staticmethod
+        def json():
+            return {
+                "model": "llama3.2:3b",
+                "message": {
+                    "content": json.dumps(valid_model_result(
+                        rule_message_contains="PROCTITLE",
+                    )),
+                },
+            }
+
+    def fake_post(url, *, json, timeout):
+        observed_schema.update(json["format"])
+        observed_prompt.update(json)
+        return FakeResponse()
+
+    monkeypatch.setattr(
+        OllamaService,
+        "get_status",
+        lambda: {
+            "status": "available",
+            "base_url": "http://127.0.0.1:11434",
+            "configured_model": "llama3.2:3b",
+            "model_available": True,
+            "available_models": ["llama3.2:3b"],
+        },
+    )
+    monkeypatch.setattr(
+        "app.services.ollama_service.requests.post",
+        fake_post,
+    )
+
+    encoded_command = b"useradd\0--system\0[private-account]".hex()
+    with app.app_context():
+        result, model_name = OllamaService.analyze_event({
+            "message": (
+                "type=PROCTITLE msg=audit(123): "
+                f"proctitle={encoded_command}"
+            ),
+            "model_message": (
+                "type=PROCTITLE msg=audit(123): proctitle=[redacted]"
+            ),
+            "event_origin": "controlled_lab_auditd",
+            "systemd_unit": "auditd",
+            "auditd_command": "useradd --system [redacted]",
+        })
+
+    assert model_name == "llama3.2:3b"
+    assert result["rule_message_contains"] == "PROCTITLE"
+    assert "PROCTITLE" in observed_schema["properties"][
+        "rule_message_contains"
+    ]["enum"]
+    prompt = "\n".join(
+        message["content"] for message in observed_prompt["messages"]
+    )
+    assert "Auditd PROCTITLE records are process-execution evidence" in prompt
+    assert "useradd --system [redacted]" in prompt
+    assert encoded_command not in prompt
+    assert "proctitle=[redacted]" in prompt
+
+
+def test_auditd_proctitle_is_decoded_with_arguments_redacted(app, monkeypatch):
+    sample = create_auditd_log_sample()
+    encoded_command = (
+        b"useradd\0--system\0--shell\0/usr/sbin/nologin\0"
+        b"infra_sim_private_account\0"
+    ).hex()
+    sample.parsed_data = {
+        **sample.parsed_data,
+        "journal_event": {
+            **sample.parsed_data["journal_event"],
+            "MESSAGE": (
+                "type=PROCTITLE msg=audit(123): "
+                f"proctitle={encoded_command}"
+            ),
+        },
+    }
+    db.session.commit()
+    evidence_seen = []
+
+    def fake_inference(evidence):
+        evidence_seen.append(evidence)
+        return (
+            valid_auditd_model_result(
+                title="Audit process execution",
+                rule_name="Audit Process",
+                rule_message_contains="PROCTITLE",
+            ),
+            "llama3.2:3b",
+        )
+
+    monkeypatch.setattr(OllamaService, "analyze_event", fake_inference)
+
+    with app.app_context():
+        AIAnalysisService.analyze_log_sample(sample.id)
+
+    evidence = evidence_seen[0]
+    assert evidence["auditd_command"] == (
+        "useradd --system --shell [redacted] [redacted]"
+    )
+    assert evidence["model_message"].endswith("proctitle=[redacted]")
+    assert encoded_command not in evidence["model_message"]
+    assert "infra_sim_private_account" not in evidence["auditd_command"]
+
+
+def test_auditd_ssh_authentication_claim_is_rejected_without_candidate(
+    app,
+    monkeypatch,
+):
+    sample = create_auditd_log_sample()
+    monkeypatch.setattr(
+        OllamaService,
+        "analyze_event",
+        lambda evidence: (
+            valid_model_result(
+                title="Failed SSH Authentication",
+                explanation="A single failed SSH authentication event.",
+                rule_name="Failed SSH Authentication",
+                rule_message_contains="EXECVE",
+            ),
+            "llama3.2:3b",
+        ),
+    )
+
+    with app.app_context():
+        analysis, created = AIAnalysisService.analyze_log_sample(sample.id)
+
+    assert created is False
+    assert analysis["detected"] is False
+    assert analysis["title"] == "Unverified event classification"
+    assert analysis["rule_validation"]["status"] == "rejected"
+    assert any(
+        "Authentication claims require an SSH journal event" in error
+        for error in analysis["rule_validation"]["errors"]
+    )
+    assert AIRule.query.filter_by(source_log_sample_id=sample.id).count() == 0
+
+
+def test_saved_auditd_rule_with_legacy_ssh_claim_is_rejected(
+    app,
+    client,
+    monkeypatch,
+):
+    sample = create_auditd_log_sample()
+    monkeypatch.setattr(
+        OllamaService,
+        "analyze_event",
+        lambda evidence: (
+            valid_auditd_model_result(),
+            "llama3.2:3b",
+        ),
+    )
+    monkeypatch.setattr(
+        SplunkService,
+        "create_search_job",
+        lambda query: pytest.fail("Unsupported rule reached Splunk"),
+    )
+
+    with app.app_context():
+        analysis, created = AIAnalysisService.analyze_log_sample(sample.id)
+        assert created is True
+        rule = AIRule.query.filter_by(source_log_sample_id=sample.id).one()
+
+        updated_analysis = dict(analysis)
+        updated_analysis["title"] = "Failed SSH Authentication"
+        updated_analysis["explanation"] = (
+            "A single failed SSH authentication event."
+        )
+        rule.rule_name = "Failed SSH Authentication"
+        rule.analysis_result = updated_analysis
+        rule_id = rule.id
+        db.session.commit()
+        repeated_analysis, repeated_created = (
+            AIAnalysisService.analyze_log_sample(sample.id)
+        )
+        stored_rule = db.session.get(AIRule, rule_id)
+        assert repeated_created is False
+        assert repeated_analysis["title"] == "Unverified event classification"
+        assert "ai_rule_id" not in repeated_analysis
+        assert repeated_analysis["rule_validation"]["valid"] is False
+        assert stored_rule.analysis_result["title"] == (
+            "Failed SSH Authentication"
+        )
+
+    response = client.post(f"/api/ai-rules/{rule_id}/validate")
+
+    assert response.status_code == 422
+    assert "Authentication claims require an SSH journal event" in (
+        response.get_json()["message"]
+    )
 
 
 def test_analyze_event_api_returns_persisted_structured_result(
@@ -714,10 +972,8 @@ def test_auditd_rule_uses_backend_source_and_matches_mocked_splunk_event(
     def fake_inference(evidence):
         evidence_seen.append(evidence)
         return (
-            valid_model_result(
+            valid_auditd_model_result(
                 title="Audit useradd execution",
-                rule_name="Audit Useradd",
-                rule_message_contains="useradd",
             ),
             "llama3.2:3b",
         )
@@ -775,6 +1031,137 @@ def test_auditd_rule_uses_backend_source_and_matches_mocked_splunk_event(
         assert splunk_queries == [expected_query]
         assert validation["rule_validation"]["splunk_syntax_verified"] is True
         assert validation["rule_validation"]["sample_event_matched"] is True
+
+
+def test_controlled_hec_rule_uses_exact_run_event_and_upgrades_legacy_query(
+    app,
+    monkeypatch,
+):
+    sample = create_auditd_log_sample()
+    event_id = "a" * 64
+    sample.parsed_data = {
+        **sample.parsed_data,
+        "_splunk_event_id": event_id,
+    }
+    db.session.commit()
+    event = sample.parsed_data["journal_event"]
+    splunk_queries = []
+
+    def fake_create_search_job(query):
+        splunk_queries.append(query)
+        return {"sid": "controlled-hec-search"}
+
+    monkeypatch.setattr(
+        OllamaService,
+        "analyze_event",
+        lambda evidence: (
+            valid_auditd_model_result(
+                title="Audit useradd execution",
+                rule_name="Audit Useradd",
+                rule_message_contains="useradd",
+            ),
+            "llama3.2:3b",
+        ),
+    )
+    monkeypatch.setattr(
+        SplunkService,
+        "create_search_job",
+        fake_create_search_job,
+    )
+    monkeypatch.setattr(
+        SplunkService,
+        "get_search_job",
+        lambda sid: {
+            "sid": sid,
+            "dispatch_state": "DONE",
+            "is_done": True,
+            "result_count": 1,
+        },
+    )
+    monkeypatch.setattr(
+        SplunkService,
+        "get_search_results",
+        lambda sid, count: [{
+            "host": "fyp-linux-target",
+            "_raw": json.dumps({
+                "_infrasecure_event_id": event_id,
+                "attack_run_id": sample.attack_run_id,
+                "event_origin": "controlled_lab_auditd",
+                "test_only": False,
+                "journal_event": event,
+            }),
+        }],
+    )
+
+    with app.app_context():
+        result, created = AIAnalysisService.analyze_log_sample(sample.id)
+        rule = AIRule.query.filter_by(source_log_sample_id=sample.id).one()
+        expected_query = (
+            'search index=fyp_security sourcetype=_json '
+            'source="infrasecure:journald" host="fyp-linux-target" '
+            f'earliest=-7d attack_run_id={sample.attack_run_id} '
+            f'"{event_id}" "useradd"'
+        )
+        legacy_query = (
+            'search index=fyp_security sourcetype=_json '
+            'source="systemd:journal:auditd" host="fyp-linux-target" '
+            'earliest=-7d "useradd"'
+        )
+
+        assert created is True
+        assert result["rule_validation"]["query"] == expected_query
+        assert rule.detection_query == expected_query
+
+        validation = AIAnalysisService.validate_saved_rule(rule.id)
+        assert validation["rule_validation"]["sample_event_matched"] is True
+        assert validation["rule_validation"]["matching_event_count"] == 1
+        assert validation["rule_validation"]["query_updated"] is False
+
+        legacy_analysis = dict(rule.analysis_result)
+        legacy_validation = dict(legacy_analysis["rule_validation"])
+        legacy_validation["query"] = legacy_query
+        legacy_analysis["rule_validation"] = legacy_validation
+        rule.detection_query = legacy_query
+        rule.analysis_result = legacy_analysis
+        db.session.commit()
+
+        upgraded = AIAnalysisService.validate_saved_rule(rule.id)
+        assert upgraded["rule_validation"]["query_updated"] is True
+        assert upgraded["rule_validation"]["query"] == expected_query
+        assert upgraded["rule_validation"]["sample_event_matched"] is True
+        assert rule.detection_query == expected_query
+        assert splunk_queries == [expected_query, expected_query]
+
+
+def test_invalid_splunk_event_id_cannot_be_used_in_generated_query(
+    app,
+    monkeypatch,
+):
+    sample = create_auditd_log_sample()
+    sample.parsed_data = {
+        **sample.parsed_data,
+        "_splunk_event_id": '" on error | delete',
+    }
+    db.session.commit()
+    monkeypatch.setattr(
+        OllamaService,
+        "analyze_event",
+        lambda evidence: (
+            valid_auditd_model_result(),
+            "llama3.2:3b",
+        ),
+    )
+
+    with app.app_context():
+        with pytest.raises(
+            InvalidAnalysisEvent,
+            match="invalid Splunk provenance",
+        ):
+            AIAnalysisService.analyze_log_sample(sample.id)
+
+        assert AIRule.query.filter_by(
+            source_log_sample_id=sample.id
+        ).count() == 0
 
 
 def test_manual_rule_cannot_use_generated_rule_validation(client):

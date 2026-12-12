@@ -204,11 +204,11 @@ def validate_generated_rule(rule_id):
             "The requested resource was not found.",
             404,
         )
-    except InvalidAnalysisEvent:
+    except InvalidAnalysisEvent as error:
         current_app.logger.exception("AI rule validation evidence was rejected")
         return api_error(
             "invalid_analysis_event",
-            "The rule validation evidence is invalid.",
+            str(error),
             422,
         )
     except SplunkRuleValidationError:

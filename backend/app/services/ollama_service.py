@@ -134,34 +134,58 @@ class OllamaService:
 
         system_prompt = (
             "You are analyzing one supplied defensive lab log event. Use only "
-            "the supplied evidence. Set detected=true when a security-relevant "
-            "authentication event should be visible for review, even if intent "
-            "is unknown. A single failed SSH authentication is informational "
-            "and is not proof of brute force, compromise, or malicious intent. "
+            "the supplied evidence and distinguish event types from the message "
+            "and source metadata; do not infer an SSH or authentication event "
+            "from scenario context alone. Claim an SSH authentication failure "
+            "only when the source is an SSH service and the message explicitly "
+            "shows a failure such as 'Invalid user' or 'Failed password'. "
+            "Auditd PROCTITLE records are process-execution evidence, not SSH "
+            "authentication evidence. When auditd_command is supplied, use "
+            "that privacy-sanitized command context instead of guessing from "
+            "the encoded PROCTITLE value. Set detected=true only when the "
+            "event itself supports the classification. A single failed SSH "
+            "authentication is informational and is not proof of brute force, "
+            "compromise, or malicious intent. "
             "Do not assign MITRE ATT&CK IDs. Recommend only non-disruptive "
             "verification steps; do not recommend blocking, disabling, deleting, "
-            "or terminating anything. Suggest a stable 2-4 word phrase copied "
+            "or terminating anything. Suggest a stable 1-4 word phrase copied "
             "exactly from the event message for a read-only detection search. "
             "Do not include usernames, IP addresses, ports, timestamps, or "
             "other event-specific values in that phrase. Return only the "
             "requested JSON object."
         )
+        model_evidence = {
+            key: value
+            for key, value in evidence.items()
+            if key != "model_message"
+        }
+        model_evidence["message"] = evidence.get(
+            "model_message",
+            evidence.get("message", ""),
+        )
         user_prompt = (
-            "Analyze this event and propose a message phrase for a read-only "
-            "rule. The backend will independently validate that phrase against "
-            "the event and construct the search. Event evidence: "
-            + json.dumps(evidence, ensure_ascii=True)
+            "Identify what the event actually records, then propose a message "
+            "phrase for a read-only rule only if supported. The backend will "
+            "independently validate the classification and phrase against the "
+            "event and construct the search. Event evidence: "
+            + json.dumps(model_evidence, ensure_ascii=True)
         )
         response_schema = json.loads(json.dumps(cls.RESPONSE_SCHEMA))
         message = evidence.get("message", "")
-        words = message.split() if isinstance(message, str) else []
+        words = list(re.finditer(r"[A-Za-z]+", message)) if isinstance(
+            message,
+            str,
+        ) else []
         phrase_choices = sorted({
-            " ".join(words[index:index + length])
-            for length in range(2, 5)
-            for index in range(max(0, len(words) - length + 1))
-            if all(
-                re.fullmatch(r"[A-Za-z]+", word)
-                for word in words[index:index + length]
+            message[words[index].start():words[index + length - 1].end()]
+            for index in range(len(words))
+            for length in range(1, min(4, len(words) - index) + 1)
+            if re.fullmatch(
+                r"[A-Za-z _-]{4,32}",
+                message[
+                    words[index].start():
+                    words[index + length - 1].end()
+                ],
             )
         })
         if not phrase_choices:

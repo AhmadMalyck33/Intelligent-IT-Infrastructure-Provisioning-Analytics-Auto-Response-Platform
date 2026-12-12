@@ -72,6 +72,9 @@ jobs:
           find frontend -type f -name '*.js' -print0 |
             xargs -0 -r -n 1 node --check
 
+      - name: Run frontend evidence tests
+        run: node --test tests/frontend/dashboard-evidence.test.cjs
+
       - name: Check YAML and Vagrantfile syntax
         run: |
           python -c '

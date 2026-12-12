@@ -183,6 +183,8 @@ def test_export_records_keep_raw_text_and_provenance_label():
         "event_id": "cursor-41",
         "raw_event_text": event["MESSAGE"],
         "label": "attack",
+        "category": "T1059.004",
+        "technique_id": "T1059.004",
         "provenance": "attack_run",
         "scenario_markers": [
             "safe shell command telemetry",

@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "package": {
+    "name": "InfraSecure Synthetic Security Event Dataset",
+    "version": "1.0.0",
+    "package_commit": "0c09b3cf41d16da7100cdd5ebc6327905b409599",
+    "package_source_commit": "2010f81fedf43f984d6501cf34d3aef7e816db8c",
+    "split_seed": 20261210,
+    "split_ratios": {
+      "train": 0.8,
+      "validation": 0.1,
+      "test": 0.1
+    },
+    "training_label_normalization": {
+      "mapping": {
+        "benign": "None"
+      },
+      "application": "In-memory only; packaged JSONL files remain unchanged."
+    },
+    "training_performed": false,
+    "limitations": [
+      "The 600 split rows are three deterministic prompt variants of 200 synthetic source records, not 600 independent observations.",
+      "The original source-record creation script and commit were not available in the supplied package."
+    ]
+  },
+  "files": [
+    {
+      "dataset_id": "infrasecure_synthetic_600",
+      "path": "training/datasets/infrasecure_synthetic_600/source/cybersecurity_event_dataset_200.jsonl",
+      "role": "source",
+      "source": "SYNTHETIC",
+      "row_count": 200,
+      "sha256": "fca314d7c314c8bf919f16601c57baceaa041b751354fac7db32efa30d58f6b2",
+      "creation_script": null,
+      "commit": null,
+      "provenance_note": "The supplied package marks the source creation script and source commit as unavailable."
+    },
+    {
+      "dataset_id": "infrasecure_synthetic_600",
+      "path": "training/datasets/infrasecure_synthetic_600/splits/train.jsonl",
+      "role": "train",
+      "source": "SYNTHETIC",
+      "row_count": 480,
+      "sha256": "1f272967f5d304a765c07fc62873a40d564dc2cabef3b8d59fca0a3ebcb64355",
+      "creation_script": "training/datasets/infrasecure_synthetic_600/scripts/generate_dataset.py",
+      "commit": "0c09b3cf41d16da7100cdd5ebc6327905b409599",
+      "provenance_note": "Commit is the package-provided final package SHA; not independently verified against this repository."
+    },
+    {
+      "dataset_id": "infrasecure_synthetic_600",
+      "path": "training/datasets/infrasecure_synthetic_600/splits/validation.jsonl",
+      "role": "validation",
+      "source": "SYNTHETIC",
+      "row_count": 60,
+      "sha256": "03fccb25d599fe87fadc471e138fc68db3860369ce0f73f48f88c3cc9a1dd2da",
+      "creation_script": "training/datasets/infrasecure_synthetic_600/scripts/generate_dataset.py",
+      "commit": "0c09b3cf41d16da7100cdd5ebc6327905b409599",
+      "provenance_note": "Commit is the package-provided final package SHA; not independently verified against this repository."
+    },
+    {
+      "dataset_id": "infrasecure_synthetic_600",
+      "path": "training/datasets/infrasecure_synthetic_600/splits/test.jsonl",
+      "role": "test",
+      "source": "SYNTHETIC",
+      "row_count": 60,
+      "sha256": "01a97b088812031deb4bd49b5e1f8ae8516f5d4db03b3385a89835aefb02954a",
+      "creation_script": "training/datasets/infrasecure_synthetic_600/scripts/generate_dataset.py",
+      "commit": "0c09b3cf41d16da7100cdd5ebc6327905b409599",
+      "provenance_note": "Commit is the package-provided final package SHA; not independently verified against this repository."
+    }
+  ],
+  "legacy_results": [
+    {
+      "dataset_id": "earlier_180_example_results",
+      "source": "SYNTHETIC",
+      "exact_package_match": false,
+      "manifested_files": false,
+      "note": "The supplied 600-row package is not the exact dataset/split used for the earlier metrics; those original files and their creation provenance were not recovered."
+    }
+  ]
+}

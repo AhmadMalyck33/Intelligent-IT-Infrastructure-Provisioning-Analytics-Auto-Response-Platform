@@ -14,11 +14,51 @@ from app.services.vm_control import VirtualBoxControl
 def test_provisioner_checksum_normalizes_windows_line_endings():
     lf_script = b"first line\nsecond line\n"
     crlf_script = lf_script.replace(b"\n", b"\r\n")
+    lf_helpers = b"helper line\n"
+    crlf_helpers = lf_helpers.replace(b"\n", b"\r\n")
 
     assert (
-        managed_vm_service._provisioner_sha256(lf_script)
-        == managed_vm_service._provisioner_sha256(crlf_script)
+        managed_vm_service._provisioner_sha256(lf_script, lf_helpers)
+        == managed_vm_service._provisioner_sha256(crlf_script, crlf_helpers)
     )
+
+
+def test_provisioner_integrity_covers_helper_module(monkeypatch, tmp_path):
+    script_path = tmp_path / "Invoke-InfraSecureProvision.ps1"
+    helpers_path = tmp_path / "ProvisioningHelpers.psm1"
+    checksum_path = tmp_path / "provisioner.sha256"
+    script_bytes = b"Start-Provisioning\n"
+    helpers_bytes = b"function Invoke-Helper {}\n"
+    script_path.write_bytes(script_bytes)
+    helpers_path.write_bytes(helpers_bytes)
+    checksum_path.write_text(
+        managed_vm_service._provisioner_sha256(
+            script_bytes,
+            helpers_bytes,
+        ),
+        encoding="ascii",
+    )
+    monkeypatch.setattr(
+        managed_vm_service,
+        "PROVISIONER_SCRIPT_PATH",
+        script_path,
+    )
+    monkeypatch.setattr(
+        managed_vm_service,
+        "PROVISIONER_HELPERS_PATH",
+        helpers_path,
+    )
+    monkeypatch.setattr(
+        managed_vm_service,
+        "PROVISIONER_SHA256_PATH",
+        checksum_path,
+    )
+
+    managed_vm_service._verify_provisioner_integrity()
+
+    helpers_path.write_bytes(b"function Invoke-Helper { Start-Process }\n")
+    with pytest.raises(ManagedVMError, match="integrity check"):
+        managed_vm_service._verify_provisioner_integrity()
 
 
 def test_destroy_managed_vm_invokes_only_named_target_in_lab_directory(

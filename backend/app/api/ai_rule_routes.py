@@ -31,6 +31,30 @@ ai_rule_bp = Blueprint(
 )
 
 
+ALLOWED_RULE_STATUSES = {
+    "candidate",
+    "validated",
+    "approved",
+    "rejected",
+    "archived",
+}
+
+
+def _attack_run_summary(ai_rule):
+    attack_run = ai_rule.attack_run
+    if attack_run is None:
+        return {
+            "attack_name": None,
+            "technique_id": None,
+            "technique_name": None,
+        }
+    return {
+        "attack_name": attack_run.attack_name,
+        "technique_id": attack_run.technique_id,
+        "technique_name": attack_run.technique_name,
+    }
+
+
 def ai_rule_to_dict(ai_rule):
     return {
         "id": ai_rule.id,
@@ -48,7 +72,8 @@ def ai_rule_to_dict(ai_rule):
         "created_at": (
             ai_rule.created_at.isoformat()
             if ai_rule.created_at else None
-        )
+        ),
+        **_attack_run_summary(ai_rule),
     }
 
 
@@ -438,6 +463,15 @@ def update_ai_rule(rule_id):
                     }), 400
 
                 value = value.strip()
+
+            elif field == "status":
+                if value not in ALLOWED_RULE_STATUSES:
+                    return jsonify({
+                        "error": (
+                            f"status must be one of: "
+                            f'{", ".join(sorted(ALLOWED_RULE_STATUSES))}'
+                        )
+                    }), 400
 
             elif value is not None and not isinstance(value, str):
                 return jsonify({

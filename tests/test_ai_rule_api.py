@@ -55,6 +55,9 @@ def test_create_ai_rule(client):
     assert data["generated_by"] == "Automated-Test"
     assert data["model_name"] == "llama3.2:3b"
     assert data["status"] == "candidate"
+    assert data["attack_name"] == "AI Rule Automated Test"
+    assert data["technique_id"] == "T1059"
+    assert data["technique_name"] == "Command and Scripting Interpreter"
 
 
 def test_get_all_ai_rules(client):
@@ -84,6 +87,9 @@ def test_get_ai_rule_by_id(client):
 
     assert response.status_code == 200
     assert response.get_json()["ai_rule"]["id"] == rule_id
+    assert response.get_json()["ai_rule"]["attack_name"] == (
+        "AI Rule Automated Test"
+    )
 
 
 def test_get_ai_rules_by_attack_run(client):
@@ -128,6 +134,54 @@ def test_update_ai_rule(client):
     assert data["rule_name"] == "Updated PowerShell Detection Rule"
     assert data["status"] == "validated"
     assert data["explanation"] == "Updated during automated testing."
+    assert data["attack_name"] == "AI Rule Automated Test"
+
+
+def test_update_ai_rule_status_transitions(client):
+    system_id = create_test_system(client)
+    attack_run_id = create_test_attack_run(client, system_id)
+
+    create_response = create_test_ai_rule(client, attack_run_id)
+    rule_id = create_response.get_json()["ai_rule"]["id"]
+
+    response = client.put(
+        f"/api/ai-rules/{rule_id}",
+        json={"status": "approved"}
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["ai_rule"]["status"] == "approved"
+
+    response = client.put(
+        f"/api/ai-rules/{rule_id}",
+        json={"status": "rejected"}
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["ai_rule"]["status"] == "rejected"
+
+    response = client.put(
+        f"/api/ai-rules/{rule_id}",
+        json={"status": "archived"}
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["ai_rule"]["status"] == "archived"
+
+
+def test_update_ai_rule_rejects_invalid_status(client):
+    system_id = create_test_system(client)
+    attack_run_id = create_test_attack_run(client, system_id)
+
+    create_response = create_test_ai_rule(client, attack_run_id)
+    rule_id = create_response.get_json()["ai_rule"]["id"]
+
+    response = client.put(
+        f"/api/ai-rules/{rule_id}",
+        json={"status": "not_a_real_status"}
+    )
+
+    assert response.status_code == 400
 
 
 def test_create_ai_rule_without_attack_run_id(client):

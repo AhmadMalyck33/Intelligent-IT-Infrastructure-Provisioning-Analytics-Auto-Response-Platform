@@ -17,6 +17,28 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+
+def _get_hf_token() -> str | None:
+    """Retrieve HF_TOKEN from environment or Google Colab Secrets.
+
+    Priority:
+    1. HF_TOKEN environment variable (for local/CLI runs)
+    2. Google Colab Secrets via userdata.get() (for Colab runs)
+    Returns None if neither source provides a token.
+    """
+    token = os.environ.get("HF_TOKEN")
+    if token:
+        return token
+    try:
+        from google.colab import userdata
+    except Exception:
+        return None
+    try:
+        return userdata.get("HF_TOKEN")
+    except Exception:
+        return None
+
+
 if __package__:
     from .dataset_provenance import (
         REPOSITORY_ROOT,
@@ -1099,9 +1121,11 @@ def run_training(
 ) -> dict[str, Any]:
     _assert_output_directory_available(output_dir)
     package_versions = _validate_training_package_versions()
-    if not os.environ.get("HF_TOKEN"):
+    hf_token = _get_hf_token()
+    if not hf_token:
         raise RuntimeError(
-            "Set HF_TOKEN in the GPU runtime secret store; never put it in code."
+            "Set HF_TOKEN in the GPU runtime secret store (environment variable "
+            "or Google Colab Secret); never put it in code."
         )
 
     import torch
@@ -1141,13 +1165,13 @@ def run_training(
     hf_config = AutoConfig.from_pretrained(
         MODEL_ID,
         revision=MODEL_REVISION,
-        token=os.environ["HF_TOKEN"],
+        token=hf_token,
     )
     verified_architecture = validate_model_architecture(hf_config)
     tokenizer = AutoTokenizer.from_pretrained(
         MODEL_ID,
         revision=MODEL_REVISION,
-        token=os.environ["HF_TOKEN"],
+        token=hf_token,
         use_fast=True,
     )
     if tokenizer.pad_token_id is None:
@@ -1175,7 +1199,7 @@ def run_training(
     base_model = AutoModelForCausalLM.from_pretrained(
         MODEL_ID,
         revision=MODEL_REVISION,
-        token=os.environ["HF_TOKEN"],
+        token=hf_token,
         quantization_config=quantization_config,
         device_map="auto",
         torch_dtype=compute_dtype,
@@ -1324,7 +1348,7 @@ def run_training(
     base_model = AutoModelForCausalLM.from_pretrained(
         MODEL_ID,
         revision=MODEL_REVISION,
-        token=os.environ["HF_TOKEN"],
+        token=hf_token,
         quantization_config=quantization_config,
         device_map="auto",
         torch_dtype=compute_dtype,

@@ -551,6 +551,7 @@ def test_analysis_rejects_unallowlisted_journal_unit(app, monkeypatch):
     sample = create_ssh_log_sample()
     sample.parsed_data = {
         **sample.parsed_data,
+        "event_origin": "native_systemd_journal",
         "journal_event": {
             **sample.parsed_data["journal_event"],
             "_SYSTEMD_UNIT": "untrusted.service",

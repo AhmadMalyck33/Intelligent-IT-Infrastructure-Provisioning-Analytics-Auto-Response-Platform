@@ -37,7 +37,9 @@ window.Dashboard = (() => {
         aiWorkflowMessage: null,
         analyzingLogIds: new Set(),
         validatingRuleIds: new Set(),
+        updatingRuleIds: new Set(),
         selectedRuleId: null,
+        rulesFilter: { query: "", status: "" },
         health: null,
         errors: []
     };
@@ -1356,6 +1358,28 @@ window.Dashboard = (() => {
         const defaultTarget = previousTarget || managedTarget || supportedTargets[0];
         select.value = String(defaultTarget.id);
         runButton.disabled = controlledSimulationInProgress;
+
+        const forceCleanupButton = getElement("force-cleanup-vm");
+        if (forceCleanupButton) {
+            const selectedSystemId = Number(select.value);
+            const selectedSystem = state.systems.find(
+                (system) => Number(system.id) === selectedSystemId
+            );
+            const stuckRecovery = selectedSystem
+                ? state.recoveries.find(
+                    (recovery) =>
+                        Number(recovery.system_id) === selectedSystemId
+                        && String(recovery.recovery_status || "").toLowerCase()
+                            === "running"
+                )
+                : null;
+            forceCleanupButton.style.display = stuckRecovery
+                ? "inline-block"
+                : "none";
+            forceCleanupButton.dataset.forceCleanupSystemId = String(
+                selectedSystemId
+            );
+        }
     }
 
     function setupControlledSimulation() {
@@ -1496,6 +1520,51 @@ window.Dashboard = (() => {
                 renderControlledSimulationTargets();
             }
         });
+
+        const forceCleanupButton = getElement("force-cleanup-vm");
+        if (forceCleanupButton) {
+            forceCleanupButton.addEventListener("click", async () => {
+                const systemId = Number(
+                    forceCleanupButton.dataset.forceCleanupSystemId
+                );
+                if (!Number.isInteger(systemId)) return;
+
+                if (
+                    !window.confirm(
+                        "Force VM cleanup will attempt to restore the stuck VM "
+                        + "to its original power state. This cannot be undone. Continue?"
+                    )
+                ) {
+                    return;
+                }
+
+                forceCleanupButton.disabled = true;
+                forceCleanupButton.textContent = "Cleaning up...";
+                const message = getElement("controlled-simulation-message");
+                if (message) {
+                    message.textContent = "Force cleaning up stuck VM...";
+                    message.className = "dashboard-message show loading";
+                }
+
+                try {
+                    await window.API.forceCleanupVM(systemId);
+                    await refreshDashboard();
+                    if (message) {
+                        message.textContent = "Force cleanup completed. You can now run simulations again.";
+                        message.className = "dashboard-message show success";
+                    }
+                } catch (error) {
+                    if (message) {
+                        message.textContent = `Force cleanup failed: ${error.message}`;
+                        message.className = "dashboard-message show error";
+                    }
+                } finally {
+                    forceCleanupButton.disabled = false;
+                    forceCleanupButton.textContent = "Force VM cleanup (restore stuck VM)";
+                    renderControlledSimulationTargets();
+                }
+            });
+        }
     }
 
     // --------------------------------------------------
@@ -1685,9 +1754,36 @@ function renderTechniqueTacticHeatmap() {
     }
 
     function renderAIRules() {
-        const candidateRules = state.rules.filter((rule) =>
-            String(rule.status || "").toLowerCase() === "candidate"
-        );
+        const query = String(state.rulesFilter.query || "").toLowerCase().trim();
+        const statusFilter = String(state.rulesFilter.status || "").toLowerCase();
+
+        const filteredRules = state.rules.filter((rule) => {
+            const attackRun = state.attacks.find(
+                (run) => String(run.id) === String(rule.attack_run_id)
+            );
+            const attackName = (
+                attackRun && attackRun.attack_name
+                    ? attackRun.attack_name
+                    : rule.attack_name
+            ) || "";
+            const ruleName = String(rule.rule_name || "").toLowerCase();
+            const attackNameLower = String(attackName).toLowerCase();
+            const technique = String(rule.technique_name || "").toLowerCase();
+            const model = String(rule.model_name || "").toLowerCase();
+
+            const matchesQuery = query === "" ||
+                ruleName.includes(query) ||
+                attackNameLower.includes(query) ||
+                technique.includes(query) ||
+                model.includes(query) ||
+                String(rule.id).includes(query) ||
+                String(rule.generated_by || "").toLowerCase().includes(query);
+
+            const matchesStatus = statusFilter === "" ||
+                String(rule.status || "").toLowerCase() === statusFilter;
+
+            return matchesQuery && matchesStatus;
+        });
 
         setText(
             "rules-total",
@@ -1695,32 +1791,139 @@ function renderTechniqueTacticHeatmap() {
         );
         setText(
             "rules-candidate",
-            sourceError("rules") ? "—" : candidateRules.length
+            sourceError("rules") ? "—" : filteredRules.filter(
+                (rule) => String(rule.status || "").toLowerCase() === "candidate"
+            ).length
         );
+        setText(
+            "rules-approved",
+            sourceError("rules") ? "—" : filteredRules.filter(
+                (rule) => String(rule.status || "").toLowerCase() === "approved"
+            ).length
+        );
+
+        const validationByRule = new Map();
+        state.rules.forEach((rule) => {
+            const analysis = rule.analysis_result || {};
+            const validation = analysis.rule_validation;
+            if (validation && validation.splunk_syntax_verified) {
+                validationByRule.set(Number(rule.id), {
+                    matched: validation.sample_event_matched,
+                    verified: validation.splunk_syntax_verified === true
+                });
+            }
+        });
 
         renderTable(
             "ai-rules-table",
-            state.rules,
+            filteredRules,
             [
                 { key: "id" },
                 { key: "rule_name" },
+                {
+                    render: (item) => {
+                        const attackRun = state.attacks.find(
+                            (run) =>
+                                String(run.id) ===
+                                String(item.attack_run_id)
+                        );
+                        return safeValue(
+                            attackRun && attackRun.attack_name
+                                ? attackRun.attack_name
+                                : item.attack_name,
+                            "—"
+                        );
+                    }
+                },
                 { key: "rule_type" },
                 { key: "generated_by" },
                 { key: "model_name" },
 
                 {
-                    render: (item) =>
-                        createStatusElement(item.status)
+                    render: (item) => {
+                        const status = String(item.status || "").toLowerCase();
+                        const badge = createStatusElement(item.status);
+                        const validation = validationByRule.get(Number(item.id));
+                        if (validation && validation.verified) {
+                            const dot = document.createElement("span");
+                            dot.className = "status-dot status-dot-verified";
+                            dot.title =
+                                validation.matched === true
+                                    ? "Splunk validated — source event matched"
+                                    : "Splunk validated — no source match";
+                            badge.appendChild(document.createTextNode(" "));
+                            badge.appendChild(dot);
+                        }
+                        return badge;
+                    }
                 },
 
                 {
                     render: (item) =>
                         formatDate(item.created_at)
+                },
+
+                {
+                    render: (item) => {
+                        const status = String(item.status || "").toLowerCase();
+                        const container = document.createElement("div");
+                        container.className = "rule-actions";
+
+                        const approve = document.createElement("button");
+                        approve.type = "button";
+                        approve.className = "text-button";
+                        approve.dataset.approveAiRule = item.id;
+                        approve.disabled = state.updatingRuleIds.has(Number(item.id));
+                        approve.textContent = status === "approved"
+                            ? "Approved"
+                            : "Approve";
+                        approve.title = status === "approved"
+                            ? "This rule is already approved"
+                            : "Mark this rule as approved";
+
+                        const reject = document.createElement("button");
+                        reject.type = "button";
+                        reject.className = "text-button";
+                        reject.dataset.rejectAiRule = item.id;
+                        reject.disabled = state.updatingRuleIds.has(Number(item.id));
+                        reject.textContent = status === "rejected"
+                            ? "Rejected"
+                            : "Reject";
+                        reject.title = status === "rejected"
+                            ? "This rule is already rejected"
+                            : "Mark this rule as rejected";
+
+                        const archive = document.createElement("button");
+                        archive.type = "button";
+                        archive.className = "text-button";
+                        archive.dataset.archiveAiRule = item.id;
+                        archive.disabled = state.updatingRuleIds.has(Number(item.id));
+                        archive.textContent = status === "archived"
+                            ? "Archived"
+                            : "Archive";
+                        archive.title = status === "archived"
+                            ? "This rule is already archived"
+                            : "Archive this rule";
+
+                        if (status === "candidate") {
+                            container.append(approve, reject, archive);
+                        } else if (status === "approved") {
+                            container.append(archive);
+                        } else if (status === "rejected") {
+                            container.append(archive);
+                        } else {
+                            container.append(approve);
+                        }
+
+                        return container;
+                    }
                 }
             ],
             emptyMessage(
                 "rules",
-                "No AI detection rules available."
+                query || statusFilter
+                    ? "No AI detection rules match your filters."
+                    : "No AI detection rules available."
             )
         );
 
@@ -1729,7 +1932,7 @@ function renderTechniqueTacticHeatmap() {
 
         if (tbody) {
             Array.from(tbody.rows).forEach((row, index) => {
-                const rule = state.rules[index];
+                const rule = filteredRules[index];
 
                 if (!rule) return;
 
@@ -1739,10 +1942,72 @@ function renderTechniqueTacticHeatmap() {
             });
         }
 
-        const selectedRule = state.rules.find(
+        const selectedRule = filteredRules.find(
             (rule) => String(rule.id) === String(state.selectedRuleId)
         );
         showRuleDetail(selectedRule || null);
+
+        setupRuleLifecycleActions();
+    }
+
+    function setupRuleLifecycleActions() {
+        const tbody = getElement("ai-rules-table");
+        if (!tbody) return;
+
+        tbody.addEventListener("click", async (event) => {
+            const approveButton = event.target.closest("[data-approve-ai-rule]");
+            if (approveButton) {
+                const ruleId = Number(approveButton.dataset.approveAiRule);
+                if (!Number.isSafeInteger(ruleId) || ruleId <= 0) return;
+                await updateRuleStatus(ruleId, "approved");
+                return;
+            }
+
+            const rejectButton = event.target.closest("[data-reject-ai-rule]");
+            if (rejectButton) {
+                const ruleId = Number(rejectButton.dataset.rejectAiRule);
+                if (!Number.isSafeInteger(ruleId) || ruleId <= 0) return;
+                await updateRuleStatus(ruleId, "rejected");
+                return;
+            }
+
+            const archiveButton = event.target.closest("[data-archive-ai-rule]");
+            if (archiveButton) {
+                const ruleId = Number(archiveButton.dataset.archiveAiRule);
+                if (!Number.isSafeInteger(ruleId) || ruleId <= 0) return;
+                await updateRuleStatus(ruleId, "archived");
+                return;
+            }
+        });
+    }
+
+    async function updateRuleStatus(ruleId, newStatus) {
+        const rule = state.rules.find((r) => Number(r.id) === ruleId);
+        if (!rule) return;
+
+        state.updatingRuleIds.add(ruleId);
+        setAIWorkflowMessage(
+            `Updating rule #${ruleId} to ${newStatus}...`,
+            "loading"
+        );
+        renderAIRules();
+
+        try {
+            await window.API.updateAIRule(ruleId, { status: newStatus });
+            await refreshDashboard();
+            setAIWorkflowMessage(
+                `Rule #${ruleId} is now ${newStatus}.`,
+                "success"
+            );
+        } catch (error) {
+            setAIWorkflowMessage(
+                `Failed to update rule #${ruleId}: ${error.message}`,
+                "error"
+            );
+        } finally {
+            state.updatingRuleIds.delete(ruleId);
+            renderAIRules();
+        }
     }
 
     function showRuleDetail(rule) {
@@ -1775,6 +2040,23 @@ function renderTechniqueTacticHeatmap() {
             ["Created At", formatDate(rule.created_at)]
         ];
 
+        const attackRun = state.attacks.find(
+            (item) => String(item.id) === String(rule.attack_run_id)
+        );
+        if (attackRun) {
+            fields.push(
+                ["Technique", `${attackRun.technique_id} · ${safeValue(attackRun.technique_name)}`],
+                ["Attack Name", safeValue(rule.attack_name || attackRun.attack_name)],
+                ["Test Name", safeValue(attackRun.test_name)]
+            );
+        } else if (rule.attack_name) {
+            fields.push(
+                ["Technique", `${safeValue(rule.technique_id)} · ${safeValue(rule.technique_name)}`],
+                ["Attack Name", safeValue(rule.attack_name)],
+                ["Test Name", "—"]
+            );
+        }
+
         fields.forEach(([label, value]) => {
             const wrapper = document.createElement("div");
             const heading = document.createElement("strong");
@@ -1788,6 +2070,132 @@ function renderTechniqueTacticHeatmap() {
 
             content.appendChild(wrapper);
         });
+
+        // Rule lifecycle actions
+        const status = String(rule.status || "").toLowerCase();
+        const actionsHeading = document.createElement("strong");
+        actionsHeading.textContent = "Rule status";
+        content.appendChild(actionsHeading);
+
+        const actions = document.createElement("div");
+        actions.className = "rule-actions";
+
+        if (status === "candidate") {
+            const approve = document.createElement("button");
+            approve.type = "button";
+            approve.className = "text-button";
+            approve.dataset.approveAiRule = rule.id;
+            approve.disabled = state.updatingRuleIds.has(Number(rule.id));
+            approve.textContent = "Approve rule";
+            actions.appendChild(approve);
+
+            const reject = document.createElement("button");
+            reject.type = "button";
+            reject.className = "text-button";
+            reject.dataset.rejectAiRule = rule.id;
+            reject.disabled = state.updatingRuleIds.has(Number(rule.id));
+            reject.textContent = "Reject rule";
+            actions.appendChild(reject);
+
+            const archive = document.createElement("button");
+            archive.type = "button";
+            archive.className = "text-button";
+            archive.dataset.archiveAiRule = rule.id;
+            archive.disabled = state.updatingRuleIds.has(Number(rule.id));
+            archive.textContent = "Archive rule";
+            actions.appendChild(archive);
+        } else if (status === "approved" || status === "rejected") {
+            const archive = document.createElement("button");
+            archive.type = "button";
+            archive.className = "text-button";
+            archive.dataset.archiveAiRule = rule.id;
+            archive.disabled = state.updatingRuleIds.has(Number(rule.id));
+            archive.textContent = "Archive rule";
+            actions.appendChild(archive);
+
+            if (status === "approved") {
+                const reject = document.createElement("button");
+                reject.type = "button";
+                reject.className = "text-button";
+                reject.dataset.rejectAiRule = rule.id;
+                reject.disabled = state.updatingRuleIds.has(Number(rule.id));
+                reject.textContent = "Mark as rejected";
+                actions.appendChild(reject);
+            } else {
+                const approve = document.createElement("button");
+                approve.type = "button";
+                approve.className = "text-button";
+                approve.dataset.approveAiRule = rule.id;
+                approve.disabled = state.updatingRuleIds.has(Number(rule.id));
+                approve.textContent = "Mark as approved";
+                actions.appendChild(approve);
+            }
+        } else {
+            const approve = document.createElement("button");
+            approve.type = "button";
+            approve.className = "text-button";
+            approve.dataset.approveAiRule = rule.id;
+            approve.disabled = state.updatingRuleIds.has(Number(rule.id));
+            approve.textContent = "Mark as approved";
+            actions.appendChild(approve);
+        }
+        content.appendChild(actions);
+
+        // Evaluation link
+        const evalSection = document.createElement("div");
+        const evalHeading = document.createElement("strong");
+        evalHeading.textContent = "Evaluation results";
+        evalSection.appendChild(evalHeading);
+
+        const evalsForRule = state.evaluations.filter(
+            (evaluation) => String(evaluation.ai_rule_id) === String(rule.id)
+        );
+
+        if (evalsForRule.length === 0) {
+            const note = document.createElement("p");
+            note.textContent = "No evaluation results linked to this rule yet.";
+            evalSection.appendChild(note);
+        } else {
+            const table = document.createElement("table");
+            table.className = "detail-table";
+            const thead = document.createElement("thead");
+            const headerRow = document.createElement("tr");
+            ["Eval ID", "Status", "Detection Rate", "False Positive Rate", "Time to Detect", "Evaluated At"]
+                .forEach((label) => {
+                    const th = document.createElement("th");
+                    th.textContent = label;
+                    headerRow.appendChild(th);
+                });
+            thead.appendChild(headerRow);
+            table.appendChild(thead);
+
+            const tbody = document.createElement("tbody");
+            evalsForRule.forEach((evaluation) => {
+                const row = document.createElement("tr");
+                [
+                    evaluation.id,
+                    evaluation.evaluation_status,
+                    evaluation.detection_rate != null
+                        ? `${(Number(evaluation.detection_rate) * 100).toFixed(2)}%`
+                        : "—",
+                    evaluation.false_positive_rate != null
+                        ? `${(Number(evaluation.false_positive_rate) * 100).toFixed(2)}%`
+                        : "—",
+                    evaluation.time_to_detect != null
+                        ? `${evaluation.time_to_detect} ms`
+                        : "—",
+                    formatDate(evaluation.evaluated_at || evaluation.created_at)
+                ].forEach((value) => {
+                    const cell = document.createElement("td");
+                    cell.textContent = safeValue(value);
+                    row.appendChild(cell);
+                });
+                tbody.appendChild(row);
+            });
+            table.appendChild(tbody);
+            evalSection.appendChild(table);
+        }
+        content.appendChild(evalSection);
 
         const analysis = rule.analysis_result || {};
         if (analysis.detected !== undefined) {
@@ -2621,7 +3029,9 @@ function renderResponses() {
         const supportedJournalSource =
             unit === "ssh.service" ||
             unit === "auditd" ||
-            String(journal.SYSLOG_FACILITY || "") === "22";
+            String(journal.SYSLOG_FACILITY || "") === "22" ||
+            String(parsedData.event_origin || "") === "controlled_lab_simulation" ||
+            String(parsedData.event_origin || "") === "controlled_lab_auditd";
         const run = state.attacks.find(
             (attack) => String(attack.id) === String(item.attack_run_id)
         );
@@ -2633,7 +3043,10 @@ function renderResponses() {
             supportedJournalSource &&
             run &&
             String(run.execution_status).toLowerCase() === "completed" &&
-            String(run.evidence_status).toLowerCase() === "verified" &&
+            (
+                String(run.evidence_status).toLowerCase() === "verified" ||
+                String(run.evidence_status).toLowerCase() === "marker_only"
+            ) &&
             system &&
             String(system.environment).toLowerCase() === "lab" &&
             isPrivateLabIPv4(system.ip_address)
@@ -3054,6 +3467,37 @@ function renderResponses() {
         });
     }
 
+    function setupRuleFilters() {
+        const queryInput = getElement("ai-rules-filter-query");
+        const statusSelect = getElement("ai-rules-filter-status");
+        const clearButton = getElement("ai-rules-clear-filter");
+
+        if (!queryInput || !statusSelect) return;
+
+        queryInput.value = state.rulesFilter.query || "";
+        statusSelect.value = state.rulesFilter.status || "";
+
+        const applyFilters = () => {
+            state.rulesFilter.query = queryInput.value;
+            state.rulesFilter.status = statusSelect.value;
+            state.selectedRuleId = null;
+            renderAIRules();
+        };
+
+        queryInput.addEventListener("input", applyFilters);
+        statusSelect.addEventListener("change", applyFilters);
+
+        if (clearButton) {
+            clearButton.addEventListener("click", () => {
+                queryInput.value = "";
+                statusSelect.value = "";
+                state.rulesFilter = { query: "", status: "" };
+                state.selectedRuleId = null;
+                renderAIRules();
+            });
+        }
+    }
+
     function setupLogAIAnalysis() {
         const tbody = getElement("logs-table");
         if (tbody) {
@@ -3070,6 +3514,108 @@ function renderResponses() {
                 renderLogs();
                 refreshButton.disabled = false;
                 refreshButton.textContent = "Check model";
+            });
+        }
+
+        const bulkValidateButton = getElement("ai-rules-bulk-validate");
+        if (bulkValidateButton) {
+            bulkValidateButton.addEventListener("click", async () => {
+                const candidates = state.rules.filter(
+                    (rule) => String(rule.status || "").toLowerCase() === "candidate"
+                );
+                if (candidates.length === 0) {
+                    setAIWorkflowMessage("No candidate rules to validate.", "");
+                    return;
+                }
+                const confirmed = window.confirm(
+                    `Validate ${candidates.length} candidate rule(s) with a read-only Splunk search?`
+                );
+                if (!confirmed) return;
+
+                bulkValidateButton.disabled = true;
+                bulkValidateButton.textContent = "Validating...";
+                setAIWorkflowMessage(
+                    `Validating ${candidates.length} candidate rule(s) in Splunk...`,
+                    "loading"
+                );
+
+                let successCount = 0;
+                let failureCount = 0;
+
+                for (const rule of candidates) {
+                    state.validatingRuleIds.add(Number(rule.id));
+                    try {
+                        await window.API.validateAIRule(Number(rule.id));
+                        successCount += 1;
+                    } catch (error) {
+                        failureCount += 1;
+                        console.error(
+                            `Bulk validation failed for rule #${rule.id}:`,
+                            error
+                        );
+                    } finally {
+                        state.validatingRuleIds.delete(Number(rule.id));
+                    }
+                }
+
+                await refreshDashboard();
+                setAIWorkflowMessage(
+                    `Bulk validation complete: ${successCount} succeeded, ${failureCount} failed.`,
+                    failureCount === 0 ? "success" : "warning"
+                );
+                bulkValidateButton.disabled = false;
+                bulkValidateButton.textContent = "Validate all candidates in Splunk";
+            });
+        }
+
+        const manualCreateButton = getElement("ai-rules-manual-create");
+        if (manualCreateButton) {
+            manualCreateButton.addEventListener("click", async () => {
+                const attackRunId = window.prompt(
+                    "Enter the attack run ID for this rule:"
+                );
+                if (!attackRunId || !Number.isInteger(Number(attackRunId))) return;
+
+                const ruleName = window.prompt("Enter the rule name:");
+                if (!ruleName || !ruleName.trim()) return;
+
+                const ruleType = window.prompt(
+                    "Enter the rule type (e.g. SPL, Sigma):",
+                    "SPL"
+                );
+                if (!ruleType || !ruleType.trim()) return;
+
+                const detectionQuery = window.prompt(
+                    "Enter the detection query (SPL/Sigma):"
+                );
+                if (!detectionQuery || !detectionQuery.trim()) return;
+
+                const explanation = window.prompt(
+                    "Enter an explanation (optional):"
+                );
+
+                try {
+                    await window.API.createAIRule({
+                        attack_run_id: Number(attackRunId),
+                        rule_name: ruleName.trim(),
+                        rule_type: ruleType.trim(),
+                        detection_query: detectionQuery.trim(),
+                        explanation: explanation ? explanation.trim() : null,
+                        generated_by: "Manual",
+                        model_name: null,
+                        status: "candidate"
+                    });
+                    await refreshDashboard();
+                    setAIWorkflowMessage(
+                        `Rule "${ruleName.trim()}" created as a candidate for review.`,
+                        "success"
+                    );
+                } catch (error) {
+                    setAIWorkflowMessage(
+                        `Failed to create rule: ${error.message}`,
+                        "error"
+                    );
+                }
             });
         }
     }
@@ -3112,6 +3658,7 @@ function renderResponses() {
     function initialize() {
         setupNavigation();
         setupRuleSelection();
+        setupRuleFilters();
         setupLogAIAnalysis();
         setupSystemRegistration();
         setupManagedVMProvision();

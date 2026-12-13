@@ -1,5 +1,6 @@
 
 import ipaddress
+import subprocess
 from datetime import datetime, timezone
 
 from flask import Blueprint, current_app, request, jsonify, url_for
@@ -20,6 +21,7 @@ from app.services.attack_run_worker import (
     run_attack_inline,
     submit_attack_run,
 )
+from app.services.attack_run_snapshot_service import AttackRunSnapshotService
 
 
 attack_run_bp = Blueprint(
@@ -405,6 +407,100 @@ def get_attack_run_status(attack_run_id):
         "failure_reason": attack_run.failure_reason,
         "attack_run": attack_run_to_dict(attack_run),
         "recovery": recovery_to_dict(recovery),
+    }), 200
+
+
+# Force cleanup for a stuck VM after a failed simulation snapshot/recovery.
+@attack_run_bp.route(
+    "/system/<int:system_id>/force-cleanup", methods=["POST"]
+)
+def force_cleanup_vm(system_id):
+    system = db.session.get(System, system_id)
+
+    if system is None:
+        return jsonify({"error": "Target system not found"}), 404
+
+    try:
+        target = resolve_simulation_target(system)
+    except UnsupportedSimulationTarget as error:
+        return api_error(
+            "unsupported_simulation_target",
+            str(error),
+            403,
+        )
+
+    stuck_recovery = RecoveryLog.query.filter_by(
+        system_id=system.id,
+        recovery_status="running",
+    ).order_by(RecoveryLog.started_at.desc()).first()
+
+    if stuck_recovery is None:
+        return jsonify({
+            "message": "No stuck recovery found for this system.",
+            "cleaned_up": False,
+        }), 200
+
+    try:
+        AttackRunSnapshotService._restore_snapshot(
+            {
+                "target": target,
+                "recovery": stuck_recovery,
+                "original_vm_state": (
+                    (stuck_recovery.recovery_details or {}).get(
+                        "original_vm_state",
+                        "running",
+                    )
+                ),
+                "snapshot_name": stuck_recovery.snapshot_identifier,
+                "snapshot_uuid": None,
+                "snapshot_created": bool(
+                    stuck_recovery.snapshot_identifier
+                ),
+                "snapshot_present": bool(
+                    stuck_recovery.snapshot_identifier
+                ),
+                "marker_path": (
+                    f"/home/vagrant/.infrasecure-restore-check-{stuck_recovery.id}"
+                ),
+                "marker_created": False,
+                "restoration_executed": False,
+            },
+            verify_marker=False,
+        )
+        AttackRunSnapshotService._restore_power_state(
+            {
+                "target": target,
+                "original_vm_state": (
+                    (stuck_recovery.recovery_details or {}).get(
+                        "original_vm_state",
+                        "running",
+                    )
+                ),
+            }
+        )
+    except (OSError, subprocess.SubprocessError, AttackSnapshotError):
+        current_app.logger.exception(
+            "Force cleanup failed for system %s", system_id
+        )
+        return api_error(
+            "force_cleanup_failed",
+            "Force cleanup could not complete. Check VirtualBox/Vagrant state manually.",
+            502,
+        )
+
+    stuck_recovery.recovery_status = "failed"
+    stuck_recovery.completed_at = datetime.now(timezone.utc)
+    details = dict(stuck_recovery.recovery_details or {})
+    details["restoration_executed"] = True
+    details["post_restore_verified"] = False
+    details["force_cleaned_up"] = True
+    stuck_recovery.recovery_details = details
+    db.session.commit()
+
+    return jsonify({
+        "message": "Force cleanup completed. The VM was restored to its original power state.",
+        "cleaned_up": True,
+        "recovery_id": stuck_recovery.id,
     }), 200
 
 

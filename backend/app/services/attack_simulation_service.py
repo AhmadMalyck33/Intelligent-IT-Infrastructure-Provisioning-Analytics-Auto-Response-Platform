@@ -508,6 +508,71 @@ class AttackSimulationService:
             db.session.commit()
             simulation_error = error
 
+        # If snapshot preparation began (a snapshot was taken or attempted)
+        # but we never reached scenario execution, the VM may be left in a
+        # bad state with an orphaned snapshot. Always attempt restoration so
+        # the target is returned to its original power state.
+        if snapshot_context is not None and simulation_error is not None:
+            try:
+                delivery_for_restoration = {
+                    **splunk_delivery,
+                    "evidence_verified": False,
+                }
+                recovery = AttackRunSnapshotService.restore_after_attack(
+                    snapshot_context,
+                    delivery_for_restoration,
+                )
+                evidence_details["restoration"] = {
+                    "status": recovery.recovery_status,
+                    "post_restore_verified": (
+                        (recovery.recovery_details or {}).get(
+                            "post_restore_verified",
+                            False,
+                        )
+                    ),
+                    "recovery_id": recovery.id,
+                }
+                attack_run.evidence_details = evidence_details
+                db.session.commit()
+            except ATTACK_RUN_FAILURES as restore_error:
+                db.session.rollback()
+                attack_run = db.session.get(AttackRun, attack_run.id)
+                evidence_details["restoration"] = {
+                    "status": "failed",
+                    "post_restore_verified": False,
+                    "recovery_id": getattr(
+                        restore_error,
+                        "recovery_id",
+                        snapshot_context["recovery"].id,
+                    ),
+                    "missing_evidence_reason": "snapshot_restoration_failed",
+                }
+                attack_run.evidence_details = evidence_details
+                attack_run.execution_status = "failed"
+                recovery_failure_reason = cls._failure_reason(
+                    restore_error,
+                    "recovery",
+                )
+                if attack_run.failure_reason:
+                    attack_run.failure_reason += (
+                        f";{recovery_failure_reason}"
+                    )
+                else:
+                    attack_run.failure_reason = recovery_failure_reason
+                if attack_run.completed_at is None:
+                    attack_run.completed_at = datetime.now(timezone.utc)
+                db.session.commit()
+                raise AttackSimulationError(
+                    "Simulation evidence was recorded, but automatic VM restoration failed.",
+                    attack_run,
+                    recovery_id=getattr(
+                        restore_error,
+                        "recovery_id",
+                        snapshot_context["recovery"].id,
+                    ),
+                    recovery=snapshot_context["recovery"],
+                ) from restore_error
+
         recovery = None
         if snapshot_context is not None:
             try:

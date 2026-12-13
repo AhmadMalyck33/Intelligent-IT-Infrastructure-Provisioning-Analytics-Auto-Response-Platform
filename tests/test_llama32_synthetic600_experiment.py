@@ -2,6 +2,7 @@ import contextlib
 import http.client
 import io
 import json
+import sys
 import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,6 +33,7 @@ from training.llama32_synthetic600_experiment import (
     _validate_training_package_versions,
     _assert_output_directory_available,
     _create_run_directory,
+    _get_hf_token,
     parse_model_output,
     score_predictions,
     validate_model_architecture,
@@ -668,3 +670,49 @@ def test_dataset_validator_rejects_source_group_split_leakage():
             {"EVT001": {"train", "test"}},
             {"EVT001"},
         )
+
+
+def test_hf_token_from_environment_variable(monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "env-token-123")
+    assert _get_hf_token() == "env-token-123"
+
+
+def test_hf_token_from_colab_secrets(monkeypatch):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+
+    class FakeUserdata:
+        @staticmethod
+        def get(key):
+            if key == "HF_TOKEN":
+                return "colab-secret-token-456"
+            raise KeyError(key)
+
+    monkeypatch.setitem(sys.modules, "google.colab", SimpleNamespace(userdata=FakeUserdata))
+    assert _get_hf_token() == "colab-secret-token-456"
+
+
+def test_hf_token_missing_when_no_source_available(monkeypatch):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    # Ensure google.colab is not importable or raises
+    monkeypatch.delitem(sys.modules, "google.colab", raising=False)
+    # Need to also remove google.colab.userdata if it exists
+    if "google" in sys.modules:
+        google_mod = sys.modules["google"]
+        if hasattr(google_mod, "colab"):
+            monkeypatch.delattr(google_mod, "colab", raising=False)
+
+    assert _get_hf_token() is None
+
+
+def test_hf_token_environment_variable_priority_over_colab(monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "env-priority-token")
+
+    class FakeUserdata:
+        @staticmethod
+        def get(key):
+            if key == "HF_TOKEN":
+                return "colab-should-not-be-used"
+            raise KeyError(key)
+
+    monkeypatch.setitem(sys.modules, "google.colab", SimpleNamespace(userdata=FakeUserdata))
+    assert _get_hf_token() == "env-priority-token"

@@ -138,6 +138,12 @@ window.API = (() => {
             }, 300000);
         },
 
+        forceCleanupVM(systemId) {
+            return request(`/api/attack-runs/system/${systemId}/force-cleanup`, {
+                method: "POST"
+            }, 300000);
+        },
+
         getProvisioningLogs() {
             return request("/api/provisioning-logs/");
         },
@@ -192,6 +198,24 @@ window.API = (() => {
 
         getAIRules() {
             return request("/api/ai-rules/");
+        },
+
+        updateAIRule(ruleId, updates) {
+            return request(`/api/ai-rules/${ruleId}`, {
+                method: "PUT",
+                body: JSON.stringify(updates)
+            });
+        },
+
+        createAIRule(payload) {
+            return request("/api/ai-rules/", {
+                method: "POST",
+                body: JSON.stringify(payload)
+            });
+        },
+
+        getEvaluationsByRule(ruleId) {
+            return request(`/api/evaluations/ai-rule/${ruleId}`);
         },
 
         // AI detection evaluations

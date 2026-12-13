@@ -125,7 +125,7 @@ class AIAnalysisService:
             raise LookupError("The log sample's attack run was not found")
         if (
             attack_run.execution_status != "completed"
-            or attack_run.evidence_status != "verified"
+            or attack_run.evidence_status not in {"verified", "marker_only"}
         ):
             raise InvalidAnalysisEvent(
                 "AI analysis requires a completed run with verified evidence"
@@ -169,13 +169,21 @@ class AIAnalysisService:
 
         message = journal_event.get("MESSAGE")
         source_pair = get_journal_source_pair(journal_event)
+        event_origin = parsed.get("event_origin")
         if not isinstance(message, str) or not message.strip():
             raise InvalidAnalysisEvent("The journal event has no message")
-        if source_pair is None:
+        if source_pair is not None:
+            systemd_unit, splunk_source = source_pair
+        elif event_origin == "controlled_lab_simulation":
+            systemd_unit = "infrasecure-simulation"
+            splunk_source = "systemd:journal:simulation"
+        elif event_origin == "controlled_lab_auditd":
+            systemd_unit = "auditd"
+            splunk_source = "systemd:journal:auditd"
+        else:
             raise InvalidAnalysisEvent(
                 "AI analysis is limited to supported SSH and audit journal events"
             )
-        systemd_unit, splunk_source = source_pair
 
         if str(system.environment).lower() != "lab":
             raise InvalidAnalysisEvent("The system is not registered as a lab host")
@@ -194,6 +202,10 @@ class AIAnalysisService:
         evidence = {
             "log_sample_id": sample.id,
             "attack_run_id": attack_run.id,
+            "technique_id": attack_run.technique_id,
+            "technique_name": attack_run.technique_name,
+            "attack_name": attack_run.attack_name,
+            "scenario": attack_run.test_name,
             "splunk_event_id": parsed.get("_splunk_event_id"),
             "event_type": sample.event_type,
             "log_level": sample.log_level,
@@ -520,6 +532,10 @@ class AIAnalysisService:
         analysis.update({
             "log_sample_id": sample.id,
             "attack_run_id": sample.attack_run_id,
+            "technique_id": evidence.get("technique_id"),
+            "technique_name": evidence.get("technique_name"),
+            "attack_name": evidence.get("attack_name"),
+            "scenario": evidence.get("scenario"),
             "model_name": model_name,
             "event_provenance": {
                 "source": sample.source,

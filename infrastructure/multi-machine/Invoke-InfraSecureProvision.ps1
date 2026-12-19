@@ -69,6 +69,7 @@ $executionId = [guid]::NewGuid().ToString()
 $checks = [System.Collections.Generic.List[object]]::new()
 $failures = [System.Collections.Generic.List[string]]::new()
 $pendingLogFailures = [System.Collections.Generic.List[string]]::new()
+$activeProvisioningStages = @{}
 $maximumTargets = 69
 $memoryPerVmMb = $MemoryPerVmGb * 1024
 $virtualBoxMachineFolder = $null
@@ -145,6 +146,17 @@ function Add-ProvisioningLog {
         $bodyObject["system_id"] = $SystemId
     }
 
+    $stageKey = "$MachineName|$Step|$Attempt"
+    if ($Status -eq "started") {
+        $activeProvisioningStages[$stageKey] = [PSCustomObject]@{
+            MachineName = $MachineName
+            Step = $Step
+            Attempt = $Attempt
+        }
+    } else {
+        [void]$activeProvisioningStages.Remove($stageKey)
+    }
+
     $webClient = $null
     try {
         $webClient = [System.Net.WebClient]::new()
@@ -195,46 +207,26 @@ function Invoke-Vagrant {
 
     $oldAdditionalTargets = $env:INFRASURE_ADDITIONAL_TARGETS
     $env:INFRASURE_ADDITIONAL_TARGETS = [string]$AdditionalTargets
-    Push-Location $scriptRoot
     try {
-        $processInfo = New-Object System.Diagnostics.ProcessStartInfo
-        $processInfo.FileName = $Executable
-        $processInfo.Arguments = (
-            $Arguments | ForEach-Object {
-                '"' + $_.Replace('"', '\"') + '"'
-            }
-        ) -join " "
-        $processInfo.WorkingDirectory = $scriptRoot
-        $processInfo.UseShellExecute = $false
-        $processInfo.CreateNoWindow = $true
-        $processInfo.RedirectStandardInput = $true
-        $processInfo.RedirectStandardOutput = $true
-        $processInfo.RedirectStandardError = $true
-
-        $process = New-Object System.Diagnostics.Process
-        $process.StartInfo = $processInfo
-        try {
-            $null = $process.Start()
-            $outputTask = $process.StandardOutput.ReadToEndAsync()
-            $errorTask = $process.StandardError.ReadToEndAsync()
-            if ($PSBoundParameters.ContainsKey("StandardInput")) {
-            # chpasswd expects Unix line endings; PowerShell's native pipeline emits CRLF.
-                $process.StandardInput.NewLine = "`n"
-                $process.StandardInput.WriteLine($StandardInput)
-            }
-            $process.StandardInput.Close()
-            $process.WaitForExit()
-            $output = $outputTask.Result + $errorTask.Result
-            $exitCode = $process.ExitCode
-        } finally {
-            $process.Dispose()
+        $operation = $Arguments[0]
+        $timeoutSeconds = switch ($operation) {
+            "up" { 900; break }
+            "destroy" { 600; break }
+            "halt" { 180; break }
+            "ssh" { 120; break }
+            default { 60 }
         }
-        return [PSCustomObject]@{
-            ExitCode = $exitCode
-            Output = ($output | Out-String).Trim()
+        $nativeArguments = @{
+            Executable = $Executable
+            Arguments = $Arguments
+            WorkingDirectory = $scriptRoot
+            TimeoutSeconds = $timeoutSeconds
         }
+        if ($PSBoundParameters.ContainsKey("StandardInput")) {
+            $nativeArguments["StandardInput"] = $StandardInput
+        }
+        return Invoke-InfraSecureNativeCommand @nativeArguments
     } finally {
-        Pop-Location
         if ($null -eq $oldAdditionalTargets) {
             Remove-Item Env:INFRASURE_ADDITIONAL_TARGETS -ErrorAction SilentlyContinue
         } else {
@@ -249,11 +241,15 @@ function ConvertTo-WslPath {
         [string]$WindowsPath
     )
 
-    $output = & $WslExecutable --exec wslpath -a $WindowsPath 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    $result = Invoke-InfraSecureNativeCommand `
+        -Executable $WslExecutable `
+        -Arguments @("--exec", "wslpath", "-a", $WindowsPath) `
+        -TimeoutSeconds 30 `
+        -WorkingDirectory $scriptRoot
+    if ($result.ExitCode -ne 0) {
         throw "WSL could not resolve a required local path."
     }
-    return ($output | Out-String).Trim()
+    return $result.Output
 }
 
 function Invoke-AnsibleConfiguration {
@@ -335,18 +331,24 @@ ANSIBLE_CONFIG="$ansible_dir/ansible.cfg" ansible-playbook --inventory "$work_di
     $encodedScript = [Convert]::ToBase64String(
         [System.Text.Encoding]::UTF8.GetBytes($wslScript)
     )
-    $ansibleOutput = & $WslExecutable --exec bash -lc `
-        "printf '%s' '$encodedScript' | base64 --decode | bash" 2>&1
-    $exitCode = $LASTEXITCODE
-    if ($exitCode -ne 0) {
+    $ansibleResult = Invoke-InfraSecureNativeCommand `
+        -Executable $WslExecutable `
+        -Arguments @(
+            "--exec",
+            "bash",
+            "-lc",
+            "printf '%s' '$encodedScript' | base64 --decode | bash"
+        ) `
+        -TimeoutSeconds 1800 `
+        -WorkingDirectory $scriptRoot
+    if ($ansibleResult.ExitCode -ne 0) {
         $diagnostic = (
-            $ansibleOutput |
-                Select-Object -Last 25 |
-                ForEach-Object { [string]$_ }
+            $ansibleResult.Output -split "\r?\n" |
+                Select-Object -Last 25
         ) -join "`n"
         throw (
             "Ansible configuration failed for $MachineName " +
-            "(exit code $exitCode).`n$diagnostic"
+            "(exit code $($ansibleResult.ExitCode)).`n$diagnostic"
         )
     }
 }
@@ -354,13 +356,17 @@ ANSIBLE_CONFIG="$ansible_dir/ansible.cfg" ansible-playbook --inventory "$work_di
 function Get-VBoxMachineUuidMap {
     param([string]$Executable)
 
-    $output = & $Executable list vms 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    $result = Invoke-InfraSecureNativeCommand `
+        -Executable $Executable `
+        -Arguments @("list", "vms") `
+        -TimeoutSeconds 30 `
+        -WorkingDirectory $scriptRoot
+    if ($result.ExitCode -ne 0) {
         throw "VBoxManage could not list VMs to verify cleanup ownership."
     }
 
     $machineUuids = @{}
-    foreach ($line in $output) {
+    foreach ($line in ($result.Output -split "\r?\n")) {
         if (
             [string]$line -match
                 '^"([^"]+)"\s+\{([0-9a-fA-F-]{36})\}\s*$'
@@ -428,7 +434,7 @@ function Register-ManagedSystem {
         $systemBody.configuration_state[
             "recovery_baseline_snapshot_uuid"
         ] = $VMDetails.recovery_baseline_snapshot_uuid
-    } elseif (-not $RegisterExisting) {
+    } else {
         throw "The baseline recovery snapshot must be verified before registration."
     }
 
@@ -450,19 +456,11 @@ function Register-ManagedSystem {
                 -Uri "$BackendUrl/api/systems/" `
                 -Headers $apiHeaders `
                 -TimeoutSec 10
-            $managedSystem = @(
-                $existing.systems | Where-Object {
-                    $_.configuration_state.vagrant_machine -eq $MachineName
-                }
-            ) | Select-Object -First 1
-
-            if (
-                $managedSystem -and
-                $managedSystem.configuration_state.managed_by -ne
-                    "infrasecure-provisioner"
-            ) {
-                throw "A system record already uses $MachineName but is not InfraSecure-managed"
-            }
+            $managedSystem = Resolve-InfraSecureManagedSystem `
+                -Systems @($existing.systems) `
+                -MachineName $MachineName `
+                -SystemName $systemBody.name `
+                -VmUuid $VMDetails.uuid
             if ($managedSystem -and $managedSystem.configuration_state) {
                 foreach (
                     $property in $managedSystem.configuration_state.PSObject.Properties
@@ -530,12 +528,15 @@ function Get-VerifiedExistingVmDetails {
     )
 
     $vmName = "InfraSecure-$MachineName"
-    $vmInfoOutput = & $VBoxExecutable showvminfo `
-        $vmName --machinereadable 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    $vmInfoResult = Invoke-InfraSecureNativeCommand `
+        -Executable $VBoxExecutable `
+        -Arguments @("showvminfo", $vmName, "--machinereadable") `
+        -TimeoutSeconds 30 `
+        -WorkingDirectory $scriptRoot
+    if ($vmInfoResult.ExitCode -ne 0) {
         throw "VirtualBox could not inspect $vmName."
     }
-    $vmInfoText = $vmInfoOutput | Out-String
+    $vmInfoText = $vmInfoResult.Output
     $stateMatch = [regex]::Match($vmInfoText, '(?m)^VMState="([^"]+)"')
     $uuidMatch = [regex]::Match($vmInfoText, '(?m)^UUID="([^"]+)"')
     $memoryMatch = [regex]::Match($vmInfoText, '(?m)^memory=(\d+)')
@@ -674,19 +675,22 @@ sudo /usr/sbin/visudo -c -f /etc/sudoers.d/90-infrasecure-test
         throw "The existing VM failed verification: $($verificationFailures -join ', ')."
     }
 
-    $snapshotOutput = & $VBoxExecutable snapshot `
-        $vmName list --machinereadable 2>&1
+    $snapshotResult = Invoke-InfraSecureNativeCommand `
+        -Executable $VBoxExecutable `
+        -Arguments @("snapshot", $vmName, "list", "--machinereadable") `
+        -TimeoutSeconds 60 `
+        -WorkingDirectory $scriptRoot
     if (
-        $LASTEXITCODE -ne 0 -and
+        $snapshotResult.ExitCode -ne 0 -and
         -not (Test-InfraSecureNoSnapshotsResponse `
-            -ExitCode $LASTEXITCODE `
-            -Output ($snapshotOutput | Out-String))
+            -ExitCode $snapshotResult.ExitCode `
+            -Output $snapshotResult.Output)
     ) {
         throw "VirtualBox could not inspect recovery snapshots for $vmName."
     }
     $baselineSnapshots = @(
         Get-InfraSecureSnapshotEntries `
-            -MachineReadableOutput ($snapshotOutput | Out-String) |
+            -MachineReadableOutput $snapshotResult.Output |
             Where-Object { $_.name -eq "InfraSecure-Recovery-Baseline" }
     )
     if (
@@ -740,26 +744,31 @@ function New-RecoveryBaselineSnapshot {
     $vmName = "InfraSecure-$MachineName"
     $machineConfigCount = $MachineNumber - 1
     $snapshotName = "InfraSecure-Recovery-Baseline"
-    $snapshotOutput = & $VBoxExecutable snapshot `
-        $vmName list --machinereadable 2>&1
+    $snapshotResult = Invoke-InfraSecureNativeCommand `
+        -Executable $VBoxExecutable `
+        -Arguments @("snapshot", $vmName, "list", "--machinereadable") `
+        -TimeoutSeconds 60 `
+        -WorkingDirectory $scriptRoot
     if (
-        $LASTEXITCODE -ne 0 -and
+        $snapshotResult.ExitCode -ne 0 -and
         -not (Test-InfraSecureNoSnapshotsResponse `
-            -ExitCode $LASTEXITCODE `
-            -Output ($snapshotOutput | Out-String))
+            -ExitCode $snapshotResult.ExitCode `
+            -Output $snapshotResult.Output)
     ) {
         throw "VirtualBox could not list snapshots for $vmName."
     }
     $existingSnapshots = @(
         Get-InfraSecureSnapshotEntries `
-            -MachineReadableOutput ($snapshotOutput | Out-String)
+            -MachineReadableOutput $snapshotResult.Output
     )
     if (@($existingSnapshots | Where-Object name -eq $snapshotName).Count -gt 0) {
         throw "$vmName already has a $snapshotName snapshot; refusing to replace it."
     }
 
     $halted = $false
+    $haltAttempted = $false
     try {
+        $haltAttempted = $true
         $haltResult = Invoke-Vagrant $VagrantExecutable `
             @("halt", $MachineName) $machineConfigCount
         if ($haltResult.ExitCode -ne 0) {
@@ -767,12 +776,15 @@ function New-RecoveryBaselineSnapshot {
         }
         $halted = $true
 
-        $vmInfoOutput = & $VBoxExecutable showvminfo `
-            $vmName --machinereadable 2>&1
-        if ($LASTEXITCODE -ne 0) {
+        $vmInfoResult = Invoke-InfraSecureNativeCommand `
+            -Executable $VBoxExecutable `
+            -Arguments @("showvminfo", $vmName, "--machinereadable") `
+            -TimeoutSeconds 30 `
+            -WorkingDirectory $scriptRoot
+        if ($vmInfoResult.ExitCode -ne 0) {
             throw "VirtualBox could not verify the powered-off state of $vmName."
         }
-        $vmInfoText = $vmInfoOutput | Out-String
+        $vmInfoText = $vmInfoResult.Output
         $stateMatch = [regex]::Match(
             $vmInfoText,
             '(?m)^VMState="([^"]+)"'
@@ -793,31 +805,41 @@ function New-RecoveryBaselineSnapshot {
         $previousErrorActionPreference = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
-            $snapshotTakeOutput = & $VBoxExecutable snapshot `
-                $vmName take `
-                $snapshotName `
-                --description "InfraSecure verified recovery baseline" 2>&1
-            $snapshotTakeExitCode = $LASTEXITCODE
+            $snapshotTakeResult = Invoke-InfraSecureNativeCommand `
+                -Executable $VBoxExecutable `
+                -Arguments @(
+                    "snapshot",
+                    $vmName,
+                    "take",
+                    $snapshotName,
+                    "--description",
+                    "InfraSecure verified recovery baseline"
+                ) `
+                -TimeoutSeconds 600 `
+                -WorkingDirectory $scriptRoot
         } finally {
             $ErrorActionPreference = $previousErrorActionPreference
         }
-        if ($snapshotTakeExitCode -ne 0) {
+        if ($snapshotTakeResult.ExitCode -ne 0) {
             throw "VirtualBox could not create the recovery baseline for $vmName."
         }
 
-        $snapshotOutput = & $VBoxExecutable snapshot `
-            $vmName list --machinereadable 2>&1
+        $snapshotResult = Invoke-InfraSecureNativeCommand `
+            -Executable $VBoxExecutable `
+            -Arguments @("snapshot", $vmName, "list", "--machinereadable") `
+            -TimeoutSeconds 60 `
+            -WorkingDirectory $scriptRoot
         if (
-            $LASTEXITCODE -ne 0 -and
+            $snapshotResult.ExitCode -ne 0 -and
             -not (Test-InfraSecureNoSnapshotsResponse `
-                -ExitCode $LASTEXITCODE `
-                -Output ($snapshotOutput | Out-String))
+                -ExitCode $snapshotResult.ExitCode `
+                -Output $snapshotResult.Output)
         ) {
             throw "VirtualBox could not verify the new recovery baseline."
         }
         $snapshots = @(
             Get-InfraSecureSnapshotEntries `
-                -MachineReadableOutput ($snapshotOutput | Out-String)
+                -MachineReadableOutput $snapshotResult.Output
         )
         $baselineSnapshots = @(
             $snapshots | Where-Object { $_.name -eq $snapshotName }
@@ -857,7 +879,16 @@ function New-RecoveryBaselineSnapshot {
             snapshot_uuid = $baselineSnapshots[0].uuid
         }
     } catch {
-        if ($halted) {
+        if (
+            ($halted -or $haltAttempted) -and
+            $_.Exception.Message -match "timed out"
+        ) {
+            Write-Warning (
+                "$MachineName may be powered off or have an uncertain state " +
+                "after a timed-out control command; automatic restart was " +
+                "skipped. Verify it before using -CompleteExistingTarget."
+            )
+        } elseif ($halted) {
             try {
                 $resume = Invoke-Vagrant $VagrantExecutable `
                     @("up", $MachineName, "--no-provision") `
@@ -900,6 +931,21 @@ try {
 }
 
 try {
+$reconcileBody = @{ execution_id = $executionId } | ConvertTo-Json -Compress
+try {
+    Invoke-RestMethod `
+        -Uri "$BackendUrl/api/provisioning-logs/reconcile" `
+        -Method Post `
+        -Headers $apiHeaders `
+        -ContentType "application/json" `
+        -Body $reconcileBody `
+        -TimeoutSec 5 | Out-Null
+} catch {
+    [void]$pendingLogFailures.Add(
+        "Could not reconcile stages left started by an earlier provisioner run."
+    )
+}
+
 $logHost = "provisioning-batch"
 Write-Output "InfraSecure capacity-aware provisioning"
 Write-Output "Execution ID: $executionId"
@@ -956,16 +1002,23 @@ if ($Provision -or $completeExistingTargetRequested) {
     $ansibleReady = $false
     $ansibleDetail = "WSL or the required Ansible tools were not found"
     if ($wslCommand) {
-        $ansibleProbe = & $wslCommand.Source --exec bash -lc `
-            "command -v ansible-playbook >/dev/null && command -v ssh >/dev/null && command -v python3 >/dev/null" `
-            2>&1
-        $ansibleReady = $LASTEXITCODE -eq 0
+        $ansibleProbe = Invoke-InfraSecureNativeCommand `
+            -Executable $wslCommand.Source `
+            -Arguments @(
+                "--exec",
+                "bash",
+                "-lc",
+                "command -v ansible-playbook >/dev/null && command -v ssh >/dev/null && command -v python3 >/dev/null"
+            ) `
+            -TimeoutSeconds 30 `
+            -WorkingDirectory $scriptRoot
+        $ansibleReady = $ansibleProbe.ExitCode -eq 0
         if ($ansibleReady) {
             $ansibleDetail = "WSL has ansible-playbook, OpenSSH, and Python 3"
-        } elseif ($ansibleProbe) {
+        } elseif ($ansibleProbe.Output) {
             $ansibleDetail = (
                 "WSL Ansible preflight failed: " +
-                (($ansibleProbe | Out-String).Trim())
+                $ansibleProbe.Output
             )
         }
     }
@@ -979,14 +1032,24 @@ $vboxMachines = @()
 $hostOnlyReady = $false
 if ($vboxCommand) {
     try {
-        $version = (& $vboxCommand.Source --version 2>&1 | Out-String).Trim()
-        Record-Check "VirtualBox executable" ($version.Length -gt 0) `
+        $versionResult = Invoke-InfraSecureNativeCommand `
+            -Executable $vboxCommand.Source `
+            -Arguments @("--version") `
+            -TimeoutSeconds 30 `
+            -WorkingDirectory $scriptRoot
+        $version = $versionResult.Output
+        Record-Check "VirtualBox executable" `
+            ($versionResult.ExitCode -eq 0 -and $version.Length -gt 0) `
             ($(if ($version) { "VirtualBox $version" } else { "VBoxManage returned no version" }))
 
-        $systemProperties = (
-            & $vboxCommand.Source list systemproperties 2>&1 | Out-String
-        )
+        $systemPropertiesResult = Invoke-InfraSecureNativeCommand `
+            -Executable $vboxCommand.Source `
+            -Arguments @("list", "systemproperties") `
+            -TimeoutSeconds 30 `
+            -WorkingDirectory $scriptRoot
+        $systemProperties = $systemPropertiesResult.Output
         if (
+            $systemPropertiesResult.ExitCode -eq 0 -and
             $systemProperties -match
                 "(?m)^\s*Default machine folder:\s*(.+?)\s*$"
         ) {
@@ -1000,14 +1063,28 @@ if ($vboxCommand) {
                 "Could not determine VirtualBox's default machine folder"
             }))
 
-        $hostOnly = (& $vboxCommand.Source list hostonlyifs 2>&1 | Out-String)
-        $hostOnlyReady = $hostOnly -match "(?:IP address|IPAddress):\s*192\.168\.56\."
+        $hostOnlyResult = Invoke-InfraSecureNativeCommand `
+            -Executable $vboxCommand.Source `
+            -Arguments @("list", "hostonlyifs") `
+            -TimeoutSeconds 30 `
+            -WorkingDirectory $scriptRoot
+        $hostOnlyReady = (
+            $hostOnlyResult.ExitCode -eq 0 -and
+            $hostOnlyResult.Output -match "(?:IP address|IPAddress):\s*192\.168\.56\."
+        )
         Record-Check "Host-only network" $hostOnlyReady `
             ($(if ($hostOnlyReady) { "A 192.168.56.x host-only interface is configured" } else { "No 192.168.56.x host-only interface was found" }))
 
-        $listedMachines = & $vboxCommand.Source list vms 2>&1
+        $listedMachinesResult = Invoke-InfraSecureNativeCommand `
+            -Executable $vboxCommand.Source `
+            -Arguments @("list", "vms") `
+            -TimeoutSeconds 30 `
+            -WorkingDirectory $scriptRoot
+        if ($listedMachinesResult.ExitCode -ne 0) {
+            throw "VBoxManage could not list registered VMs."
+        }
         $vboxMachines = @(
-            $listedMachines | ForEach-Object {
+            ($listedMachinesResult.Output -split "\r?\n") | ForEach-Object {
                 if ($_ -match '^"InfraSecure-(target(?:0[2-9]|[1-6][0-9]|70))"\s') {
                     $Matches[1]
                 }
@@ -1272,6 +1349,35 @@ if ($RegisterExisting) {
 
         Add-ProvisioningLog $machineName "vm-verification" "succeeded" `
             "VirtualBox, Vagrant, guest identity, network and test account were verified"
+        if (
+            [string]::IsNullOrWhiteSpace(
+                [string]$vmDetails.recovery_baseline_snapshot_uuid
+            )
+        ) {
+            Add-ProvisioningLog $machineName "recovery-baseline" "started" `
+                "Creating a verified recovery baseline before registration"
+            try {
+                $baseline = New-RecoveryBaselineSnapshot `
+                    $machineName `
+                    $machineNumber `
+                    $vagrantCommand.Source `
+                    $vboxCommand.Source `
+                    $vmDetails
+                $vmDetails.recovery_baseline_snapshot_name = $baseline.snapshot_name
+                $vmDetails.recovery_baseline_snapshot_uuid = $baseline.snapshot_uuid
+                Add-ProvisioningLog $machineName "recovery-baseline" "succeeded" `
+                    "Created and verified $($baseline.snapshot_name) (UUID $($baseline.snapshot_uuid))"
+            } catch {
+                Add-ProvisioningLog $machineName "recovery-baseline" "failed" `
+                    "The recovery baseline could not be created and verified" `
+                    "RecoveryBaselineFailed"
+                Write-Warning (
+                    "$machineName was verified but was not registered because " +
+                    "its recovery baseline failed: $(Get-RequestErrorMessage $_)"
+                )
+                continue
+            }
+        }
         try {
             $systemId = Register-ManagedSystem `
                 $machineName $machineNumber $vmDetails
@@ -1320,9 +1426,18 @@ if ($completeExistingTargetRequested) {
         throw "$machineName already has a dashboard record; refusing targeted recovery."
     }
 
-    $vmInfo = & $vboxCommand.Source showvminfo `
-        "InfraSecure-$machineName" --machinereadable 2>&1
-    $vmInfoText = $vmInfo | Out-String
+    Add-ProvisioningLog $machineName "vm-resume-verification" "started" `
+        "Verifying the existing VirtualBox and Vagrant identity before resume"
+    $vmInfoResult = Invoke-InfraSecureNativeCommand `
+        -Executable $vboxCommand.Source `
+        -Arguments @(
+            "showvminfo",
+            "InfraSecure-$machineName",
+            "--machinereadable"
+        ) `
+        -TimeoutSeconds 30 `
+        -WorkingDirectory $scriptRoot
+    $vmInfoText = $vmInfoResult.Output
     $vmStateMatch = [regex]::Match(
         $vmInfoText,
         '(?m)^VMState="([^"]+)"'
@@ -1332,14 +1447,19 @@ if ($completeExistingTargetRequested) {
         '(?m)^UUID="([^"]+)"'
     )
     if (
-        $LASTEXITCODE -ne 0 -or
+        $vmInfoResult.ExitCode -ne 0 -or
         -not $vmStateMatch.Success -or
-        $vmStateMatch.Groups[1].Value -ne "running" -or
+        $vmStateMatch.Groups[1].Value.ToLowerInvariant() -notin @(
+            "running",
+            "poweroff",
+            "saved"
+        ) -or
         -not $vmUuidMatch.Success
     ) {
-        throw "$machineName is not confirmed running in VirtualBox; no configuration was applied."
+        throw "$machineName has an unsupported or unverified VirtualBox state; no configuration was applied."
     }
     $initialVmUuid = $vmUuidMatch.Groups[1].Value
+    $initialVmState = $vmStateMatch.Groups[1].Value.ToLowerInvariant()
     $vagrantStatus = Invoke-Vagrant $vagrantCommand.Source `
         @("status", $machineName, "--machine-readable") $machineConfigCount
     $statusRecords = @(
@@ -1351,26 +1471,97 @@ if ($completeExistingTargetRequested) {
             $_.target -eq $machineName -and $_.type -eq "state"
         } |
         Select-Object -First 1
+    $vagrantState = if ($null -ne $stateRecord) {
+        $stateRecord.data.Trim('"').ToLowerInvariant()
+    } else {
+        ""
+    }
     if (
         $vagrantStatus.ExitCode -ne 0 -or
-        $null -eq $stateRecord -or
-        $stateRecord.data.Trim('"').ToLowerInvariant() -ne "running"
+        -not (Test-InfraSecureVmResumableState `
+            -VirtualBoxState $initialVmState `
+            -VagrantState $vagrantState)
     ) {
-        throw "Vagrant did not confirm that $machineName is running; no configuration was applied."
+        throw "Vagrant and VirtualBox do not agree on the resumable state of $machineName; no configuration was applied."
     }
-    $snapshotOutput = & $vboxCommand.Source snapshot `
-        "InfraSecure-$machineName" list --machinereadable 2>&1
+    if ($initialVmState -ne "running") {
+        Add-ProvisioningLog $machineName "vm-resume" "started" `
+            "Resuming the verified existing VM without running Vagrant provisioners"
+        $resumeResult = Invoke-Vagrant $vagrantCommand.Source `
+            @("up", $machineName, "--no-provision") $machineConfigCount
+        if ($resumeResult.ExitCode -ne 0) {
+            Add-ProvisioningLog $machineName "vm-resume" "failed" `
+                "Vagrant could not resume the verified VM" "VMResumeFailed"
+            throw "Vagrant could not resume ${machineName}: $($resumeResult.Output)"
+        }
+        $resumedInfo = Invoke-InfraSecureNativeCommand `
+            -Executable $vboxCommand.Source `
+            -Arguments @(
+                "showvminfo",
+                "InfraSecure-$machineName",
+                "--machinereadable"
+            ) `
+            -TimeoutSeconds 30 `
+            -WorkingDirectory $scriptRoot
+        $resumedStateMatch = [regex]::Match(
+            $resumedInfo.Output,
+            '(?m)^VMState="([^"]+)"'
+        )
+        $resumedUuidMatch = [regex]::Match(
+            $resumedInfo.Output,
+            '(?m)^UUID="([^"]+)"'
+        )
+        $resumedVagrantStatus = Invoke-Vagrant $vagrantCommand.Source `
+            @("status", $machineName, "--machine-readable") `
+            $machineConfigCount
+        $resumedStatusRecords = @(
+            ($resumedVagrantStatus.Output -split "\r?\n") |
+                ConvertFrom-Csv -Header timestamp,target,type,data
+        )
+        $resumedStateRecord = $resumedStatusRecords |
+            Where-Object {
+                $_.target -eq $machineName -and $_.type -eq "state"
+            } |
+            Select-Object -First 1
+        if (
+            $resumedInfo.ExitCode -ne 0 -or
+            -not $resumedStateMatch.Success -or
+            $resumedStateMatch.Groups[1].Value -ne "running" -or
+            -not $resumedUuidMatch.Success -or
+            $resumedUuidMatch.Groups[1].Value -ine $initialVmUuid -or
+            $resumedVagrantStatus.ExitCode -ne 0 -or
+            $null -eq $resumedStateRecord -or
+            $resumedStateRecord.data.Trim('"').ToLowerInvariant() -ne "running"
+        ) {
+            Add-ProvisioningLog $machineName "vm-resume" "failed" `
+                "VirtualBox did not confirm the same VM running after resume" `
+                "VMResumeVerificationFailed"
+            throw "The resumed VM identity or running state could not be verified."
+        }
+        Add-ProvisioningLog $machineName "vm-resume" "succeeded" `
+            "The same VirtualBox VM UUID is running after resume"
+    }
+    $snapshotResult = Invoke-InfraSecureNativeCommand `
+        -Executable $vboxCommand.Source `
+        -Arguments @(
+            "snapshot",
+            "InfraSecure-$machineName",
+            "list",
+            "--machinereadable"
+        ) `
+        -TimeoutSeconds 60 `
+        -WorkingDirectory $scriptRoot
     if (
-        $LASTEXITCODE -ne 0 -and
+        $snapshotResult.ExitCode -ne 0 -and
         -not (Test-InfraSecureNoSnapshotsResponse `
-            -ExitCode $LASTEXITCODE `
-            -Output ($snapshotOutput | Out-String))
+            -ExitCode $snapshotResult.ExitCode `
+            -Output $snapshotResult.Output)
     ) {
         throw "VirtualBox could not inspect recovery snapshots for $machineName."
     }
     $existingBaselines = @(
         Get-InfraSecureSnapshotEntries `
-            -MachineReadableOutput ($snapshotOutput | Out-String) |
+            -MachineReadableOutput $snapshotResult.Output |
             Where-Object { $_.name -eq "InfraSecure-Recovery-Baseline" }
     )
     if (
@@ -1383,6 +1574,8 @@ if ($completeExistingTargetRequested) {
         throw "$machineName has an ambiguous recovery baseline; refusing targeted recovery."
     }
 
+    Add-ProvisioningLog $machineName "vm-resume-verification" "succeeded" `
+        "Vagrant and VirtualBox agree on the verified machine and recovery state"
     Add-ProvisioningLog $machineName "ansible-configuration" "started" `
         "Applying the Linux baseline role to the selected existing VM"
     try {
@@ -1555,13 +1748,16 @@ for ($index = 0; $index -lt $candidateNames.Count; $index++) {
     Add-ProvisioningLog $machineName "vagrant-up" "started" `
         "Starting this capacity-approved VM"
 
+    $vagrantTimedOut = $false
     try {
         $result = Invoke-Vagrant $vagrantCommand.Source `
             @("up", $machineName) $machineConfigCount
     } catch {
+        $vagrantFailure = Get-RequestErrorMessage $_
+        $vagrantTimedOut = $_.Exception.Message -match "timed out"
         $result = [PSCustomObject]@{
             ExitCode = 1
-            Output = Get-RequestErrorMessage $_
+            Output = $vagrantFailure
         }
     }
     if ($result.ExitCode -ne 0) {
@@ -1569,6 +1765,17 @@ for ($index = 0; $index -lt $candidateNames.Count; $index++) {
         $passwordText = $null
         Add-ProvisioningLog $machineName "vagrant-up" "failed" `
             "Vagrant did not start the selected VM" "ProvisioningFailed"
+        if ($vagrantTimedOut) {
+            Add-ProvisioningLog $machineName "cleanup" "skipped" `
+                "Vagrant timed out and the partial VM state is uncertain; automatic cleanup was skipped" `
+                "CleanupSkippedAfterTimeout"
+            Write-Error (
+                "$machineName may have been partially created. Automatic " +
+                "cleanup was skipped after the Vagrant timeout; verify the " +
+                "VM before retrying with -CompleteExistingTarget."
+            )
+            exit 3
+        }
         $cleanupStarted = $false
         try {
             $uuidMapAfter = Get-VBoxMachineUuidMap $vboxCommand.Source

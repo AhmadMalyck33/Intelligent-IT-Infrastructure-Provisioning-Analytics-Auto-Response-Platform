@@ -11,7 +11,10 @@ if str(BACKEND_PATH) not in sys.path:
     sys.path.insert(0, str(BACKEND_PATH))
 
 from app import create_app
-from app.services.recovery_reconciler import reconcile_stale_recoveries
+from app.services.recovery_reconciler import (
+    reconcile_stale_attack_runs,
+    reconcile_stale_recoveries,
+)
 
 
 def positive_integer(value):
@@ -43,7 +46,10 @@ def build_parser():
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    app = create_app()
+    app = create_app({
+        "RECOVERY_RECONCILER_ON_STARTUP": False,
+        "ATTACK_RUN_RECONCILER_ON_STARTUP": False,
+    })
     with app.app_context():
         max_age_minutes = (
             args.max_age_minutes
@@ -51,15 +57,26 @@ def main(argv=None):
             else app.config["RECOVERY_STALE_MAX_AGE_MINUTES"]
         )
         result = reconcile_stale_recoveries(max_age_minutes)
+        attack_result = reconcile_stale_attack_runs(max_age_minutes)
         print(
             f"Interrupted {result['reconciled_count']} stale recovery "
-            "record(s); no VM restore or snapshot deletion was performed."
+            "record(s), failed "
+            f"{attack_result['reconciled_count']} stale attack run(s), and "
+            f"deferred {attack_result['deferred_count']} run(s) with active "
+            "recovery locks; no VM restore or snapshot deletion was performed."
         )
         for item in result["recoveries"]:
             print(
                 f"Recovery {item['recovery_id']} (system "
                 f"{item['system_id']}): {item['recovery_status']}; "
                 f"VM: {item['vm_name'] or 'unknown'}"
+            )
+        for item in attack_result["attack_runs"]:
+            print(
+                f"Attack run {item['attack_run_id']} (system "
+                f"{item['system_id']}): {item['execution_status']}; "
+                f"reason: {item['failure_reason']}; "
+                f"recovery: {item['recovery_status']}"
             )
     return 0
 

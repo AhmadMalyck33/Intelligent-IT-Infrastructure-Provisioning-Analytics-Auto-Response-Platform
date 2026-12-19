@@ -1199,6 +1199,10 @@ tbody tr:last-child td {
     border-color: rgba(240, 91, 112, 0.5);
 }
 
+.dashboard-message.warning {
+    border-color: rgba(245, 166, 35, 0.55);
+}
+
 .dashboard-message.loading {
     border-color: rgba(57, 132, 255, 0.4);
 }

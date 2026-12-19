@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import re
@@ -24,6 +25,7 @@ from app import create_app
 from app.core.config import get_journal_source_pair
 from app.extensions import db
 from app.models import AttackRun, System
+from app.services.benign_workload_service import BenignWorkloadService
 from app.services.simulation_target_service import (
     UnsupportedSimulationTarget,
     resolve_simulation_target,
@@ -86,6 +88,7 @@ class RunWindow:
     technique_name: str
     attack_name: str
     test_name: str
+    ground_truth_provenance: dict
 
     @property
     def window_id(self):
@@ -118,7 +121,114 @@ def provenance_label(run):
         raise ExportError(
             f"Run {run.id} has inconsistent benign-workload provenance."
         )
-    return "benign" if all(benign_signals) else "attack"
+    label = "benign" if all(benign_signals) else "attack"
+    _ground_truth_provenance(run, label)
+    return label
+
+
+def _ground_truth_provenance(run, label):
+    verified_sample_ids = []
+    workload_id = None
+    if label == "benign":
+        workload_id = str(run.attack_name or "").removeprefix(
+            "benign_admin_workload:"
+        )
+        if (
+            re.fullmatch(r"[0-9a-f]{32}", workload_id) is None
+            or run.test_name != "benign_admin_workload"
+        ):
+            raise ExportError(
+                f"Run {run.id} has invalid benign workload provenance."
+            )
+
+    for sample in getattr(run, "log_samples", ()):
+        parsed = sample.parsed_data
+        if not isinstance(parsed, dict):
+            continue
+        event = parsed.get("journal_event")
+        if not isinstance(event, dict):
+            continue
+        if label == "benign":
+            cursor = event.get("__CURSOR")
+            expected_event_id = (
+                hashlib.sha256(cursor.encode("utf-8")).hexdigest()
+                if isinstance(cursor, str) and cursor
+                else None
+            )
+            valid = (
+                parsed.get("label") == "benign"
+                and parsed.get("sample_type") == "benign_admin_workload"
+                and parsed.get("workload_id") == workload_id
+                and isinstance(parsed.get("session_id"), str)
+                and re.fullmatch(
+                    r"[0-9a-f]{32}",
+                    parsed["session_id"],
+                ) is not None
+                and parsed.get("_splunk_event_id") == expected_event_id
+                and BenignWorkloadService.is_benign_event(event)
+            )
+        else:
+            evidence_source = parsed.get("evidence_source")
+            execution_id = parsed.get("execution_id")
+            event_identity = json.dumps(
+                {
+                    "execution_id": execution_id,
+                    "evidence_source": evidence_source,
+                    "event": event,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            expected_event_id = hashlib.sha256(
+                event_identity.encode("utf-8")
+            ).hexdigest()
+            expected_origin = (
+                "controlled_lab_auditd"
+                if evidence_source == "auditd"
+                else "controlled_lab_simulation"
+            )
+            valid = (
+                run.evidence_status == "verified"
+                and isinstance(run.evidence_details, dict)
+                and run.evidence_details.get("verification_status")
+                == "verified"
+                and parsed.get("technique_id") == run.technique_id
+                and parsed.get("execution_id") == run.execution_id
+                and parsed.get("system_id") == run.system_id
+                and parsed.get("event_origin") == expected_origin
+                and parsed.get("evidence_verification") == "action_specific"
+                and evidence_source in {"journal", "auditd"}
+                and parsed.get("_splunk_event_id") == expected_event_id
+            )
+        if valid and isinstance(sample.id, int) and sample.id > 0:
+            verified_sample_ids.append(sample.id)
+
+    if not verified_sample_ids:
+        raise ExportError(
+            f"Run {run.id} has no verified event samples for its label."
+        )
+    if label == "attack":
+        technique_id = str(run.technique_id or "").upper()
+        if re.fullmatch(r"T[0-9]{4}(?:\.[0-9]{3})?", technique_id) is None:
+            raise ExportError(
+                f"Run {run.id} has no valid ATT&CK technique provenance."
+            )
+        return {
+            "kind": "verified_attack_run",
+            "execution_status": "completed",
+            "evidence_status": "verified",
+            "technique_id": technique_id,
+            "execution_id": run.execution_id,
+            "evidence_verification": "action_specific",
+            "evidence_sample_ids": sorted(set(verified_sample_ids)),
+        }
+    return {
+        "kind": "benign_workload_run",
+        "technique_id": "BENIGN",
+        "test_name": "benign_admin_workload",
+        "workload_id": workload_id,
+        "evidence_sample_ids": sorted(set(verified_sample_ids)),
+    }
 
 
 def as_utc(value, field_name):
@@ -169,6 +279,7 @@ def make_run_window(run, system, target):
         technique_name=str(run.technique_name or ""),
         attack_name=str(run.attack_name or ""),
         test_name=str(run.test_name or ""),
+        ground_truth_provenance=_ground_truth_provenance(run, label),
     )
 
 
@@ -315,6 +426,7 @@ def build_export_record(
             "attack_run" if window.label == "attack"
             else "benign_workload_run"
         ),
+        "ground_truth_provenance": window.ground_truth_provenance,
         "scenario_markers": scenario_markers,
         "host_catalog": host_catalog,
         "scenario_marker_catalog": scenario_marker_catalog,
@@ -799,7 +911,10 @@ def main(argv=None):
     if not executable:
         raise SystemExit("Vagrant executable was not found.")
 
-    app = create_app()
+    app = create_app({
+        "RECOVERY_RECONCILER_ON_STARTUP": False,
+        "ATTACK_RUN_RECONCILER_ON_STARTUP": False,
+    })
     try:
         with app.app_context():
             pairs = (

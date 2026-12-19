@@ -485,6 +485,11 @@
             const runId = sample?.attack_run_id ?? rule?.attack_run_id;
             const run = runsById.get(String(runId));
             const parsed = sample?.parsed_data || {};
+            const journal = parsed.journal_event || {};
+            const evidenceSource = parsed.evidence_source;
+            const expectedOrigin = evidenceSource === "auditd"
+                ? "controlled_lab_auditd"
+                : "controlled_lab_simulation";
             const testOnly = ["true", "1", "yes"].includes(
                 String(parsed.test_only || "").toLowerCase()
             );
@@ -495,15 +500,25 @@
                     === "completed" &&
                 String(run.evidence_status || "").toLowerCase()
                     === "verified" &&
+                run.evidence_details?.verification_status === "verified" &&
                 String(run.technique_id || "")
                     .toUpperCase()
                     .match(/^T[0-9]{4}(?:\.[0-9]{3})?$/) &&
+                parsed.technique_id === run.technique_id &&
+                parsed.system_id === run.system_id &&
+                parsed.execution_id === run.execution_id &&
+                parsed.evidence_verification === "action_specific" &&
+                ["journal", "auditd"].includes(evidenceSource) &&
+                parsed.event_origin === expectedOrigin &&
+                /^[0-9a-f]{64}$/.test(
+                    String(parsed._splunk_event_id || "")
+                ) &&
                 !testOnly &&
                 String(sample.source || "").startsWith("journald:") &&
                 supportedOrigins.has(parsed.event_origin) &&
-                parsed.journal_event &&
-                typeof parsed.journal_event.MESSAGE === "string" &&
-                parsed.journal_event.MESSAGE.trim()
+                journal &&
+                typeof journal.MESSAGE === "string" &&
+                journal.MESSAGE.trim()
             ) {
                 linkedAttackRunIds.add(String(run.id));
             }
@@ -512,12 +527,38 @@
         (Array.isArray(logs) ? logs : []).forEach((sample) => {
             const run = runsById.get(String(sample?.attack_run_id));
             const parsed = sample?.parsed_data || {};
+            const journal = parsed.journal_event || {};
+            const workloadId = String(run?.attack_name || "")
+                .replace(/^benign_admin_workload:/, "");
+            const isBenignJournalEvent =
+                parsed.event_origin === "native_auditd"
+                    ? String(journal.SYSLOG_FACILITY || "") === "22" &&
+                        /\bkey="?infrasecure_execve"?\b/.test(
+                            String(journal.MESSAGE || "")
+                        ) &&
+                        /\bauid=1000\b/.test(String(journal.MESSAGE || ""))
+                    : ["ssh.service", "sshd.service"].includes(
+                        journal._SYSTEMD_UNIT
+                    ) &&
+                        (
+                            String(journal.MESSAGE || "")
+                                .includes("Accepted publickey for vagrant ") ||
+                            String(journal.MESSAGE || "")
+                                .includes("session opened for user vagrant")
+                        );
             const isBenignWorkload =
                 parsed.label === "benign" &&
                 parsed.sample_type === "benign_admin_workload" &&
                 parsed.test_only === false &&
                 ["native_systemd_journal", "native_auditd"]
                     .includes(parsed.event_origin) &&
+                parsed.workload_id === workloadId &&
+                /^[0-9a-f]{32}$/.test(workloadId) &&
+                /^[0-9a-f]{32}$/.test(String(parsed.session_id || "")) &&
+                /^[0-9a-f]{64}$/.test(
+                    String(parsed._splunk_event_id || "")
+                ) &&
+                isBenignJournalEvent &&
                 String(sample?.source || "").startsWith("journald:") &&
                 run &&
                 String(run.execution_status || "").toLowerCase()
@@ -534,9 +575,9 @@
         return {
             verified_attack_run_groups: linkedAttackRunIds.size,
             benign_workload_run_groups: benignRunIds.size,
-            minimum_run_groups_per_class: 2,
+            minimum_run_groups_per_class: 5,
             minimum_counts_met:
-                linkedAttackRunIds.size >= 2 && benignRunIds.size >= 2
+                linkedAttackRunIds.size >= 5 && benignRunIds.size >= 5
         };
     }
 
@@ -611,7 +652,7 @@
             events,
             attack_run_count: attackCount,
             benign_run_count: benignCount,
-            ready: attackCount >= 2 && benignCount >= 2,
+            ready: attackCount >= 5 && benignCount >= 5,
             message,
             ...metadata
         });
@@ -667,13 +708,13 @@
             sourceSystem.name;
         const getEvidence = (sample, run) => {
             const parsed = sample?.parsed_data || {};
-            const journal = parsed.journal_event;
+            const journal = parsed.journal_event || {};
             const unit = String(journal?.SYSLOG_FACILITY || "") === "22"
                 ? "auditd"
                 : journal?._SYSTEMD_UNIT;
             const source = unit === "auditd"
                 ? "systemd:journal:auditd"
-                : unit === "ssh.service"
+                : ["ssh.service", "sshd.service"].includes(unit)
                     ? "systemd:journal:ssh"
                     : null;
             const startedAt = Date.parse(run?.started_at || "");
@@ -682,17 +723,23 @@
             const testOnly = ["true", "1", "yes"].includes(
                 String(parsed.test_only || "").toLowerCase()
             );
+            const hasStableIdentity =
+                typeof journal.__CURSOR === "string" &&
+                journal.__CURSOR.length > 0 ||
+                /^[0-9a-f]{64}$/.test(
+                    String(parsed._splunk_event_id || "")
+                );
             if (
                 !run ||
                 String(run.execution_status || "").toLowerCase() !== "completed" ||
                 String(run.system_id) !== String(sourceRun.system_id) ||
-                !String(sample?.source || "").startsWith("journald:") ||
-                !journal ||
+                sample?.source !== `journald:${sourceHost}` ||
                 typeof journal.MESSAGE !== "string" ||
                 !journal.MESSAGE.trim() ||
                 !supportedOrigins.has(parsed.event_origin) ||
                 testOnly ||
                 !source ||
+                !hasStableIdentity ||
                 (journal._HOSTNAME || sourceSystem.hostname || sourceSystem.name)
                     !== sourceHost ||
                 !Number.isFinite(startedAt) ||
@@ -735,40 +782,92 @@
 
         const sourceKey = `${sourceEvidence.source}|${sourceEvidence.host}`;
         const candidatesByRun = new Map();
-        samples.forEach((sample) => {
-            const run = runsById.get(String(sample?.attack_run_id));
-            const evidence = getEvidence(sample, run);
-            if (
-                !evidence ||
-                `${evidence.source}|${evidence.host}` !== sourceKey
-            ) {
-                return;
-            }
+        const seenEventIdentities = new Set();
+        [sourceSample, ...samples.filter((sample) => sample !== sourceSample)]
+            .forEach((sample) => {
+                    const run = runsById.get(String(sample?.attack_run_id));
+                    const evidence = getEvidence(sample, run);
+                    if (
+                        !evidence ||
+                        `${evidence.source}|${evidence.host}` !== sourceKey
+                    ) {
+                        return;
+                    }
 
-            const isAttack = String(run.technique_id || "").toUpperCase()
-                === sourceTechnique;
-            const parsed = sample.parsed_data || {};
-            const isBenign =
-                String(run.technique_id || "").toUpperCase() === "BENIGN" &&
-                run.test_name === "benign_admin_workload" &&
-                String(run.attack_name || "")
-                    .startsWith("benign_admin_workload:") &&
-                parsed.label === "benign" &&
-                parsed.sample_type === "benign_admin_workload" &&
-                parsed.test_only === false &&
-                ["native_systemd_journal", "native_auditd"]
-                    .includes(parsed.event_origin);
-            if (!isAttack && !isBenign) {
-                return;
-            }
+                    const parsed = sample.parsed_data || {};
+                    const journal = parsed.journal_event || {};
+                    const isAttack =
+                        String(run.technique_id || "").toUpperCase()
+                            === sourceTechnique &&
+                        String(run.evidence_status || "").toLowerCase()
+                            === "verified" &&
+                        run.evidence_details?.verification_status === "verified" &&
+                        parsed.technique_id === sourceTechnique &&
+                        parsed.system_id === run.system_id &&
+                        parsed.execution_id === run.execution_id &&
+                        parsed.evidence_verification === "action_specific" &&
+                        ["journal", "auditd"].includes(parsed.evidence_source) &&
+                        parsed.event_origin === (
+                            parsed.evidence_source === "auditd"
+                                ? "controlled_lab_auditd"
+                                : "controlled_lab_simulation"
+                        ) &&
+                        /^[0-9a-f]{64}$/.test(
+                            String(parsed._splunk_event_id || "")
+                        );
+                    const workloadId = String(run.attack_name || "")
+                        .replace(/^benign_admin_workload:/, "");
+                    const isBenignJournalEvent =
+                        parsed.event_origin === "native_auditd"
+                            ? String(journal.SYSLOG_FACILITY || "") === "22" &&
+                                /\bkey="?infrasecure_execve"?\b/.test(
+                                    String(journal.MESSAGE || "")
+                                ) &&
+                                /\bauid=1000\b/.test(
+                                    String(journal.MESSAGE || "")
+                                )
+                            : ["ssh.service", "sshd.service"].includes(
+                                journal._SYSTEMD_UNIT
+                            ) &&
+                                (
+                                    String(journal.MESSAGE || "")
+                                        .includes("Accepted publickey for vagrant ") ||
+                                    String(journal.MESSAGE || "")
+                                        .includes("session opened for user vagrant")
+                                );
+                    const isBenign =
+                        String(run.technique_id || "").toUpperCase() === "BENIGN" &&
+                        run.test_name === "benign_admin_workload" &&
+                        /^[0-9a-f]{32}$/.test(workloadId) &&
+                        parsed.workload_id === workloadId &&
+                        /^[0-9a-f]{32}$/.test(String(parsed.session_id || "")) &&
+                        /^[0-9a-f]{64}$/.test(
+                            String(parsed._splunk_event_id || "")
+                        ) &&
+                        parsed.label === "benign" &&
+                        parsed.sample_type === "benign_admin_workload" &&
+                        parsed.test_only === false &&
+                        ["native_systemd_journal", "native_auditd"]
+                            .includes(parsed.event_origin) &&
+                        isBenignJournalEvent;
+                    if (!isAttack && !isBenign) {
+                        return;
+                    }
+                    const eventIdentity = `${evidence.source}|${evidence.host}|${
+                        journal.__CURSOR || parsed._splunk_event_id
+                    }`;
+                    if (seenEventIdentities.has(eventIdentity)) {
+                        return;
+                    }
+                    seenEventIdentities.add(eventIdentity);
 
-            const existing = candidatesByRun.get(String(run.id));
-            if (!existing || evidence.timestamp < existing.timestamp) {
-                candidatesByRun.set(String(run.id), {
-                    ...evidence,
-                    isPositive: isAttack
-                });
-            }
+                    const existing = candidatesByRun.get(String(run.id));
+                    if (!existing || evidence.timestamp < existing.timestamp) {
+                        candidatesByRun.set(String(run.id), {
+                            ...evidence,
+                            isPositive: isAttack
+                        });
+                    }
         });
 
         const sourceCandidate = candidatesByRun.get(String(sourceRun.id));
@@ -811,9 +910,9 @@
                 ? `Completed ${sourceTechnique} lab run`
                 : "Explicit benign administrative workload run"
         }));
-        const message = attackCount >= 2 && benignCount >= 2
+        const message = attackCount >= 5 && benignCount >= 5
             ? `Ready: ${attackCount} attack and ${benignCount} benign run groups.`
-            : `Needs 2 attack and 2 benign run groups; found ${attackCount} and ${benignCount}.`;
+            : `Needs 5 attack and 5 benign run groups; found ${attackCount} and ${benignCount}.`;
         return makeResult(
             events,
             attackCount,

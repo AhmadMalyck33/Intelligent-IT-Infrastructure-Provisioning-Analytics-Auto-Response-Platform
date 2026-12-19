@@ -59,6 +59,27 @@ sanitized real-lab or synthetic JSONL file can be registered with
 `training/register_dataset.py`; the manifest stores metadata and hashes, not
 the dataset contents.
 
+For example, after exporting and independently reviewing a real lab dataset,
+register it from the repository root with its actual source-control commit:
+
+```powershell
+& '.\backend\.venv\Scripts\python.exe' '.\training\register_dataset.py' `
+  --file '.\path\to\reviewed-lab-events.jsonl' `
+  --dataset-id 'ubuntu-lab-2026-01' `
+  --role input `
+  --source 'REAL lab' `
+  --creation-script 'backend/scripts/export_grouped_cv_events.py' `
+  --commit '<40-character-commit-sha>'
+```
+
+Registration records the JSONL path, row count, SHA-256, source, role,
+dataset ID, creation script, and commit; it does not certify the labels.
+Measured grouped-window evaluations additionally require explicit
+`ground_truth_provenance` for every event and at least five independent runs
+per label. Synthetic data is acceptable only for a validation-only dry run.
+The checked-in manifest currently contains synthetic records only, so it
+cannot support a real-lab performance claim.
+
 The supplied package labels negative examples with category `benign`, while
 the model schema uses `None` for a negative classification. The loader maps
 that label to `None` in memory only; it does not edit the versioned JSONL

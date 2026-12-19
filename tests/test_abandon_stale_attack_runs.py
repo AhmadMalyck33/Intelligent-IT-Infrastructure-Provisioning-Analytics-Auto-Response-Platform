@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.extensions import db
-from app.models import AttackRun, System
+from app.models import AttackRun, RecoveryLog, System
 
 
 SCRIPT_PATH = (
@@ -119,7 +119,7 @@ def test_apply_reconciles_only_selected_run_recoveries(app, monkeypatch):
         run_id = run.id
 
     calls = []
-    monkeypatch.setattr(ABANDON, "create_app", lambda: app)
+    monkeypatch.setattr(ABANDON, "create_app", lambda _config=None: app)
     monkeypatch.setattr(
         ABANDON,
         "reconcile_stale_recoveries",
@@ -133,4 +133,49 @@ def test_apply_reconciles_only_selected_run_recoveries(app, monkeypatch):
     assert calls == [(60, [run_id])]
 
     with app.app_context():
-        assert db.session.get(AttackRun, run_id).execution_status == "abandoned"
+        abandoned = db.session.get(AttackRun, run_id)
+        assert abandoned.execution_status == "abandoned"
+        assert abandoned.failure_reason == "abandoned_before_execution"
+        assert abandoned.completed_at is not None
+        assert abandoned.evidence_status == "execution_unverified"
+
+
+def test_abandonment_refuses_system_with_active_recovery(app, monkeypatch):
+    with app.app_context():
+        system = System(name="Active Recovery Abandonment Target")
+        db.session.add(system)
+        db.session.commit()
+        run = AttackRun(
+            system_id=system.id,
+            technique_id="T1059",
+            technique_name="Command and Scripting Interpreter",
+            execution_status="pending",
+        )
+        db.session.add(run)
+        db.session.commit()
+        recovery = RecoveryLog(
+            system_id=system.id,
+            recovery_type="ATTACK_SIMULATION_SNAPSHOT",
+            recovery_method="VirtualBox snapshot restore",
+            recovery_status="running",
+        )
+        db.session.add(recovery)
+        db.session.commit()
+        run_id = run.id
+
+    monkeypatch.setattr(ABANDON, "create_app", lambda _config=None: app)
+    monkeypatch.setattr(
+        ABANDON,
+        "reconcile_stale_recoveries",
+        lambda age, attack_run_ids: {
+            "reconciled_count": 0,
+            "recoveries": [],
+        },
+    )
+
+    assert ABANDON.main(["--run-id", str(run_id), "--apply"]) == 1
+    with app.app_context():
+        assert db.session.get(
+            AttackRun,
+            run_id,
+        ).execution_status == "pending"

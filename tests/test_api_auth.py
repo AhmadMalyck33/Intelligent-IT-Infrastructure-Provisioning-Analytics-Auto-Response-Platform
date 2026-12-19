@@ -251,7 +251,7 @@ def test_startup_rejects_missing_or_example_secret_key(secret_key):
 def test_startup_rejects_missing_api_key():
     with pytest.raises(RuntimeError, match="INFRASECURE_API_KEY"):
         create_app({
-            "SECRET_KEY": "test-secret-key",
+            "SECRET_KEY": "test-secret-key-with-at-least-32-characters",
             "INFRASECURE_API_KEY": None,
         })
 
@@ -259,7 +259,7 @@ def test_startup_rejects_missing_api_key():
 def test_startup_rejects_example_api_key():
     with pytest.raises(RuntimeError, match="INFRASECURE_API_KEY"):
         create_app({
-            "SECRET_KEY": "test-secret-key",
+            "SECRET_KEY": "test-secret-key-with-at-least-32-characters",
             "INFRASECURE_API_KEY": (
                 "replace_with_a_private_random_api_key"
             ),
@@ -269,7 +269,27 @@ def test_startup_rejects_example_api_key():
 def test_startup_rejects_weak_splunk_webhook_token():
     with pytest.raises(RuntimeError, match="SPLUNK_WEBHOOK_TOKEN"):
         create_app({
-            "SECRET_KEY": "test-secret-key",
-            "INFRASECURE_API_KEY": "test-api-key",
+            "SECRET_KEY": "test-secret-key-with-at-least-32-characters",
+            "INFRASECURE_API_KEY": (
+                "test-api-key-with-at-least-32-characters"
+            ),
             "SPLUNK_WEBHOOK_TOKEN": "weak",
+        })
+
+
+def test_startup_rejects_short_secret_key():
+    with pytest.raises(RuntimeError, match="SECRET_KEY"):
+        create_app({
+            "SECRET_KEY": "short",
+            "INFRASECURE_API_KEY": (
+                "test-api-key-with-at-least-32-characters"
+            ),
+        })
+
+
+def test_startup_rejects_short_api_key():
+    with pytest.raises(RuntimeError, match="INFRASECURE_API_KEY"):
+        create_app({
+            "SECRET_KEY": "test-secret-key-with-at-least-32-characters",
+            "INFRASECURE_API_KEY": "short",
         })

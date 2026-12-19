@@ -72,14 +72,35 @@ python .\scripts\reconcile_recoveries.py --max-age-minutes 60
 The command records inspection results and timestamps in `recovery_details`.
 It does not restore VMs, delete snapshots, or infer that recovery succeeded.
 Inspection failures are recorded as partial inspection results while the stale
-recovery is still marked `interrupted`. Startup reconciliation is disabled by
-default; it can be enabled with `RECOVERY_RECONCILER_ON_STARTUP=true` and its
-age threshold set with `RECOVERY_STALE_MAX_AGE_MINUTES`.
+recovery is still marked `interrupted`. By default the application runs this
+inspection at startup when `RECOVERY_RECONCILER_ON_STARTUP=true`; set
+`RECOVERY_STALE_MAX_AGE_MINUTES` to tune the age threshold. A reconciled
+recovery remains unverified and must be explicitly cleaned up before it can
+count as restored.
 
-`abandon_stale_attack_runs.py` keeps its default dry-run behavior. When invoked
-with `--apply`, it first reconciles stale recovery records linked to the
-explicitly selected `--run-id` values, then applies the existing stale-run
-disposition. It still performs no VM restoration or snapshot deletion.
+Attack-run recovery also runs at startup by default through
+`ATTACK_RUN_RECONCILER_ON_STARTUP`. A `pending` run is requeued only when its
+stored scenario and execution ID identify a supported controlled simulation;
+its database compare-and-set claim makes repeated startup submissions
+idempotent. Non-resumable pending rows are failed explicitly. Stale `running`
+runs are marked `failed` with `worker_interrupted` and
+`execution_unverified`; they are not retried because their VM side effects are
+uncertain. Runs associated with a still-running recovery are deferred. The
+snapshot service also verifies the run is still active under a database row
+lock before creating a recovery record, preventing a reconciled run from
+starting snapshot work.
+
+The `reconcile_recoveries.py` command performs the same stale recovery and
+attack-run reconciliation on demand. It records inspection results only and
+never restores the VM. The `abandon_stale_attack_runs.py` command remains a
+dry-run-first path for specifically reviewed pre-execution records; applying
+it records a terminal `abandoned` state and failure reason without restoring
+or deleting VM resources.
+
+The force-cleanup endpoint accepts interrupted or failed recovery records and
+claims the system's unique running-recovery slot before touching the VM. A
+successful snapshot restore, guest check, and original power-state check are
+recorded as completed and verified; failures remain failed and unverified.
 
 The existing recovery record 1 is a test-only API fixture. Its status says
 `completed`, but its details say `test_only=true` and

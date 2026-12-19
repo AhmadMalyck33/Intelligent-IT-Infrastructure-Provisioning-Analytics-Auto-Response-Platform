@@ -116,6 +116,137 @@ Describe "InfraSecure provisioner validation and slot selection" {
         }
     }
 
+    It "resumes only a Vagrant and VirtualBox state pair that agrees" {
+        foreach ($state in @("running", "poweroff", "saved")) {
+            if (
+                -not (Test-InfraSecureVmResumableState `
+                    -VirtualBoxState $state `
+                    -VagrantState $state)
+            ) {
+                throw "Matching $state state should be resumable."
+            }
+        }
+        if (
+            Test-InfraSecureVmResumableState `
+                -VirtualBoxState "poweroff" `
+                -VagrantState "running"
+        ) {
+            throw "Mismatched VM state must not be resumed."
+        }
+        if (
+            Test-InfraSecureVmResumableState `
+                -VirtualBoxState "aborted" `
+                -VagrantState "aborted"
+        ) {
+            throw "An unsupported VM state must not be resumed."
+        }
+    }
+
+    It "preserves quoted native arguments and returns the command result" {
+        $powershell = Join-Path $PSHOME "powershell.exe"
+        $result = Invoke-InfraSecureNativeCommand `
+            -Executable $powershell `
+            -Arguments @(
+                "-NoProfile",
+                "-Command",
+                "Write-Output 'quoted argument works'"
+            ) `
+            -TimeoutSeconds 10 `
+            -WorkingDirectory $PSScriptRoot
+
+        if ($result.ExitCode -ne 0 -or $result.Output -notmatch "quoted argument works") {
+            throw "The timed native command did not preserve its argument or output."
+        }
+    }
+
+    It "terminates native commands that exceed their timeout" {
+        $powershell = Join-Path $PSHOME "powershell.exe"
+        $threw = $false
+        try {
+            Invoke-InfraSecureNativeCommand `
+                -Executable $powershell `
+                -Arguments @("-NoProfile", "-Command", "Start-Sleep -Seconds 5") `
+                -TimeoutSeconds 1 `
+                -WorkingDirectory $PSScriptRoot
+        } catch {
+            $threw = $_.Exception.Message -match "timed out"
+        }
+        if (-not $threw) {
+            throw "The native command did not fail when its timeout elapsed."
+        }
+    }
+
+    It "rejects duplicate managed records and VM identity replacement" {
+        $system = [PSCustomObject]@{
+            id = 12
+            name = "InfraSecure-target03"
+            configuration_state = @{
+                managed_by = "infrasecure-provisioner"
+                vagrant_machine = "target03"
+                vm_uuid = "ab013b6b-8465-4c3b-a1f2-2b9f30fcf803"
+            }
+        }
+        $resolved = Resolve-InfraSecureManagedSystem `
+            -Systems @($system) `
+            -MachineName "target03" `
+            -SystemName "InfraSecure-target03" `
+            -VmUuid "ab013b6b-8465-4c3b-a1f2-2b9f30fcf803"
+        if ($resolved.id -ne 12) {
+            throw "The matching managed registration was not reused."
+        }
+
+        $duplicateRejected = $false
+        try {
+            Resolve-InfraSecureManagedSystem `
+                -Systems @($system, $system) `
+                -MachineName "target03" `
+                -SystemName "InfraSecure-target03" `
+                -VmUuid "ab013b6b-8465-4c3b-a1f2-2b9f30fcf803"
+        } catch {
+            $duplicateRejected = $_.Exception.Message -match "Multiple dashboard records"
+        }
+        if (-not $duplicateRejected) {
+            throw "Duplicate managed records were not rejected."
+        }
+
+        $identityRejected = $false
+        try {
+            Resolve-InfraSecureManagedSystem `
+                -Systems @($system) `
+                -MachineName "target03" `
+                -SystemName "InfraSecure-target03" `
+                -VmUuid "bc013b6b-8465-4c3b-a1f2-2b9f30fcf803"
+        } catch {
+            $identityRejected = $_.Exception.Message -match "UUID"
+        }
+        if (-not $identityRejected) {
+            throw "A different VM UUID was allowed to replace a registered identity."
+        }
+
+        $nameConflict = [PSCustomObject]@{
+            id = 13
+            name = "InfraSecure-target03"
+            configuration_state = @{
+                managed_by = "infrasecure-provisioner"
+                vagrant_machine = "target04"
+                vm_uuid = "cd013b6b-8465-4c3b-a1f2-2b9f30fcf803"
+            }
+        }
+        $nameConflictRejected = $false
+        try {
+            Resolve-InfraSecureManagedSystem `
+                -Systems @($system, $nameConflict) `
+                -MachineName "target03" `
+                -SystemName "InfraSecure-target03" `
+                -VmUuid "ab013b6b-8465-4c3b-a1f2-2b9f30fcf803"
+        } catch {
+            $nameConflictRejected = $_.Exception.Message -match "managed name"
+        }
+        if (-not $nameConflictRejected) {
+            throw "A different system using the managed name was not rejected."
+        }
+    }
+
     It "parses UUIDs for nested machine-readable snapshots" {
         $snapshots = Get-InfraSecureSnapshotEntries -MachineReadableOutput @'
 SnapshotName="InfraSecure-Recovery-Baseline"

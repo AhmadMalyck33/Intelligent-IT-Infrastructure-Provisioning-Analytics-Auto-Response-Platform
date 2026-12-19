@@ -124,8 +124,8 @@ to the imported helper module invalidate the combined digest.
 
 - Every registered `/api/*` method except CORS `OPTIONS` requires
   `X-API-Key`; missing and incorrect values receive `401`. Comparison uses
-  `hmac.compare_digest`. `SECRET_KEY` and the API key fail startup validation
-  when absent or left at their example values.
+  `hmac.compare_digest`. In non-test mode, `SECRET_KEY` and the API key must
+  contain at least 32 characters and cannot be left at their example values.
 - `/health` is public and returns only health/database connection status. Its
   failure response does not return exception details.
 - CORS allows only the configured localhost dashboard origins and the
@@ -141,13 +141,59 @@ to the imported helper module invalidate the combined digest.
 - Controlled simulation and managed-VM destruction retain their loopback and
   target/confirmation checks. Local-only Ollama configuration and disabled by
   default automated response behavior were not weakened.
+- Snapshot force-cleanup also rejects non-loopback callers. Generic recovery
+  log updates cannot mark post-restore checks as verified or reset a failed
+  recovery to pending.
+- Splunk REST and HEC URLs require HTTPS, except for HTTP loopback URLs.
+  Credentials in URLs, query strings, and fragments are rejected. TLS
+  certificate verification cannot be disabled; a configured CA bundle remains
+  supported.
+
+## Additional targeted hardening findings
+
+| # | Severity | File | Lines | Vulnerability | Confidence |
+|---|----------|------|-------|---------------|------------|
+| 1 | 🟡 MEDIUM | `backend/app/api/attack_run_routes.py` | 437-451 | The force-cleanup endpoint could trigger VM restoration without the loopback-client check required by other recovery actions. | 9/10 |
+| 2 | 🟠 HIGH | `backend/app/api/recovery_routes.py` | 171-186, 369-393 | Generic recovery updates could forge `post_restore_verified` or reset a failed recovery to pending, bypassing the simulation safety gate. | 9/10 |
+| 3 | 🟡 MEDIUM | `backend/app/services/splunk_service.py`, `backend/app/services/splunk_hec_service.py` | 38-88, 92-100; 30-31 | Splunk service URLs accepted remote cleartext HTTP, and a configuration flag could disable TLS certificate verification while sending credentials or HEC tokens. | 9/10 |
+| 4 | 🟡 MEDIUM | `backend/app/__init__.py` | 114-139 | Short non-example Flask secrets and API keys were accepted in non-test deployments. | 8/10 |
+| 5 | 🟡 MEDIUM | `frontend/js/api.js` | 19-34 | The shared API key is held in session storage and can be read by same-origin JavaScript, including compromised dashboard code. | 9/10 |
+
+Findings 1-4 are addressed in the current hardening pass. Finding 5 remains a
+documented limitation of a static browser dashboard using a shared API key;
+changing it requires a different authentication architecture. Regression tests
+cover non-loopback cleanup, forged recovery verification, recovery-state
+transitions, TLS enforcement, Splunk URL validation, and production secret
+length checks.
+
+## Recommendations and trust boundary
+
+- Keep the API bound to loopback and the dashboard on the configured localhost
+  origins. The shared API key is available to same-origin dashboard JavaScript;
+  it does not protect against a compromised dashboard script.
+- Do not place an externally reachable reverse proxy in front of this API.
+  Recovery checks use the direct peer address; a local proxy can make remote
+  requests appear to originate from loopback unless the network boundary is
+  independently enforced.
+- Rate-limit counters are in-process and per-client. Use a shared limiter and
+  a separately reviewed authentication model before any multi-worker or
+  remotely reachable deployment.
+- Configuration of a valid HTTPS Splunk hostname remains an operator trust
+  decision; certificate verification is enabled, and custom CA bundles are
+  supported.
 
 ## Validation
 
-- `pytest tests -q`: 404 passed.
-- Focused API/webhook regression tests: 33 passed.
+- CI-equivalent unit suite with coverage: 619 passed, 1 integration test
+  deselected; 80.67% total coverage.
+- Focused security regression tests: 99 passed.
 - Pyflakes: passed on `backend/app`, `backend/scripts`, `tests`, and the
   project's training source files, excluding virtual environments.
 - Bandit: no medium or high findings (`bandit -r backend -ll`, excluding the
   backend virtual environment).
+- `pip-audit`: no known vulnerabilities after aligning local pip with the
+  repository's CI-pinned version; `pip check` reported no broken requirements.
 - `git diff --check`: passed.
+- The PostgreSQL migration integration test was not rerun because it operates
+  on the configured database. The test's fallback secrets were updated to meet
+  the new startup requirement.

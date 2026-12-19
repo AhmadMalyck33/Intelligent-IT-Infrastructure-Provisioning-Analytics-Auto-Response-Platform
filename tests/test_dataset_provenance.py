@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+import training.dataset_provenance as provenance
 from training.train_cpu_lora import (
     DATASET_TARGET_NORMALIZATION,
     DEFAULT_DATA_DIR,
@@ -101,6 +102,28 @@ def test_manifest_rejects_malformed_creation_commit(tmp_path):
         load_manifest(manifest_path)
 
 
+def test_manifest_rejects_non_string_provenance_and_duplicate_roles(tmp_path):
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    malformed = json.loads(json.dumps(manifest))
+    malformed["files"][0]["source"] = []
+    malformed_path = tmp_path / "malformed.json"
+    malformed_path.write_text(json.dumps(malformed), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Invalid dataset provenance"):
+        load_manifest(malformed_path)
+
+    duplicate = json.loads(json.dumps(manifest))
+    duplicate["files"].append({
+        **duplicate["files"][0],
+        "path": "training/datasets/duplicate.jsonl",
+    })
+    duplicate_path = tmp_path / "duplicate.json"
+    duplicate_path.write_text(json.dumps(duplicate), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Duplicate dataset role"):
+        load_manifest(duplicate_path)
+
+
 def test_metric_report_rejects_a_dataset_file_missing_from_manifest():
     report = {
         "dataset_files": {
@@ -181,6 +204,52 @@ def test_current_split_metric_references_are_manifested():
     }
 
     validate_metric_report(report, manifest_path=MANIFEST_PATH)
+    assert all(
+        reference["dataset_id"]
+        for reference in references.values()
+    )
+
+
+def test_metric_report_validation_rechecks_manifested_file_hashes(
+    tmp_path,
+    monkeypatch,
+):
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    dataset_path = repository_root / "events.jsonl"
+    dataset_path.write_text('{"event":"one"}\n', encoding="utf-8")
+    manifest_path = tmp_path / "manifest.json"
+    record = provenance.manifest_record_for_file(
+        dataset_path,
+        dataset_id="lab-events",
+        role="test",
+        source="SYNTHETIC",
+        creation_script="export.py",
+        commit="a" * 40,
+        repository_root=repository_root,
+    )
+    manifest_path.write_text(
+        json.dumps({"schema_version": 1, "files": [record]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(provenance, "REPOSITORY_ROOT", repository_root)
+    references = provenance.dataset_references(
+        {"test": dataset_path},
+        manifest_path=manifest_path,
+        repository_root=repository_root,
+    )
+    report = {
+        "dataset_files": references,
+        "dataset_sha256": {
+            "test": references["test"]["sha256"],
+        },
+    }
+
+    provenance.validate_metric_report(report, manifest_path=manifest_path)
+    dataset_path.write_text('{"event":"changed"}\n', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="SHA-256 is invalid"):
+        provenance.validate_metric_report(report, manifest_path=manifest_path)
 
 
 def test_packaged_generator_recreates_the_manifested_splits(tmp_path):

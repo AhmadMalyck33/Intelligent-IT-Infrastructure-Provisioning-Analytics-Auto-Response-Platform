@@ -11,7 +11,7 @@ from flask import current_app
 from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
-from app.models import RecoveryLog
+from app.models import AttackRun, RecoveryLog
 from app.services.vm_control import VMControlError, VirtualBoxControl
 
 
@@ -30,6 +30,22 @@ class AttackRunSnapshotService:
         ).first():
             raise AttackSnapshotError(
                 "A snapshot or recovery operation is already running for this VM."
+            )
+        unresolved_recoveries = RecoveryLog.query.filter(
+            RecoveryLog.system_id == system.id,
+            RecoveryLog.recovery_status.in_(("interrupted", "failed")),
+        ).order_by(RecoveryLog.id.desc()).all()
+        if any(
+            not (
+                isinstance(recovery.recovery_details, dict)
+                and recovery.recovery_details.get("post_restore_verified")
+                is True
+            )
+            for recovery in unresolved_recoveries
+        ):
+            raise AttackSnapshotError(
+                "A prior VM recovery is unverified; restore and verify the "
+                "target before another simulation."
             )
 
         vm_state, vm_uuid = cls._inspect_vm(target)
@@ -101,6 +117,20 @@ class AttackRunSnapshotService:
                 "splunk_delivery_status": "pending",
             },
         )
+        current_run = (
+            AttackRun.query.filter_by(id=attack_run.id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if (
+            current_run is None
+            or current_run.execution_status != "running"
+        ):
+            db.session.rollback()
+            raise AttackSnapshotError(
+                "The attack run is no longer active; refusing snapshot work."
+            )
         db.session.add(recovery)
         try:
             db.session.commit()

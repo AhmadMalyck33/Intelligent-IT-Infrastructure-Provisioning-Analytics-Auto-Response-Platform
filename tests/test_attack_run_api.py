@@ -1,4 +1,6 @@
 
+from types import SimpleNamespace
+
 from app.extensions import db
 from app.models import AttackRun, RecoveryLog
 
@@ -146,6 +148,124 @@ def test_simulation_is_rejected_without_counting_a_run_during_recovery(
     assert "Traceback" not in response_text
     with app.app_context():
         assert AttackRun.query.filter_by(system_id=system_id).count() == 0
+
+
+def test_simulation_requires_verified_cleanup_after_interrupted_recovery(
+    app,
+    client,
+    monkeypatch,
+):
+    system_id = client.post("/api/systems/", json={
+        "name": "Unverified Recovery Target",
+        "hostname": "fyp-linux-target",
+        "os_type": "Ubuntu Linux",
+        "ip_address": "192.168.56.30",
+        "environment": "lab",
+        "status": "active",
+    }).get_json()["system"]["id"]
+    monkeypatch.setattr(
+        "app.api.attack_run_routes.resolve_simulation_target",
+        lambda _system: None,
+    )
+    with app.app_context():
+        db.session.add(RecoveryLog(
+            system_id=system_id,
+            recovery_type="ATTACK_SIMULATION_SNAPSHOT",
+            recovery_method="Per-run snapshot restore",
+            recovery_status="interrupted",
+            recovery_details={"post_restore_verified": False},
+        ))
+        db.session.commit()
+
+    response = client.post("/api/attack-runs/simulate", json={
+        "system_id": system_id,
+        "scenario": "safe_shell_telemetry",
+    })
+
+    assert response.status_code == 409
+    assert "restoration is unverified" in response.get_json()["error"]
+    assert response.get_json()["recovery_id"] is not None
+    with app.app_context():
+        assert AttackRun.query.filter_by(system_id=system_id).count() == 0
+
+
+def test_force_cleanup_reconciles_interrupted_recovery_once(
+    app,
+    client,
+    monkeypatch,
+):
+    system_id = client.post("/api/systems/", json={
+        "name": "Interrupted Recovery Target",
+        "hostname": "fyp-linux-target",
+        "os_type": "Ubuntu Linux",
+        "ip_address": "192.168.56.30",
+        "environment": "lab",
+        "status": "active",
+    }).get_json()["system"]["id"]
+    with app.app_context():
+        recovery = RecoveryLog(
+            system_id=system_id,
+            recovery_type="ATTACK_SIMULATION_SNAPSHOT",
+            snapshot_identifier="InfraSecure-Attack-Run-1-abcdef01",
+            recovery_method="VirtualBox snapshot restore",
+            recovery_status="interrupted",
+            recovery_details={
+                "vm_name": "FYP-Linux-Target",
+                "original_vm_state": "running",
+                "post_restore_verified": False,
+            },
+        )
+        db.session.add(recovery)
+        db.session.commit()
+        recovery_id = recovery.id
+
+    calls = []
+    monkeypatch.setattr(
+        "app.api.attack_run_routes.resolve_simulation_target",
+        lambda _system: SimpleNamespace(
+            machine_name="default",
+            virtualbox_name="FYP-Linux-Target",
+        ),
+    )
+    monkeypatch.setattr(
+        "app.services.attack_run_snapshot_service.AttackRunSnapshotService._restore_snapshot",
+        classmethod(
+            lambda cls, context, verify_marker: calls.append(
+                (context["snapshot_name"], verify_marker)
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "app.services.attack_run_snapshot_service.AttackRunSnapshotService._restore_power_state",
+        classmethod(lambda cls, _context: calls.append("power_state")),
+    )
+
+    response = client.post(
+        f"/api/attack-runs/system/{system_id}/force-cleanup"
+    )
+
+    assert response.status_code == 200
+    assert calls == [
+        ("InfraSecure-Attack-Run-1-abcdef01", False),
+        "power_state",
+    ]
+    with app.app_context():
+        recovery = db.session.get(RecoveryLog, recovery_id)
+        assert recovery.recovery_status == "completed"
+        assert recovery.recovery_details["post_restore_verified"] is True
+        assert recovery.recovery_details["force_cleanup"]["status"] == (
+            "completed"
+        )
+
+
+def test_force_cleanup_rejects_non_loopback_clients(client):
+    response = client.post(
+        "/api/attack-runs/system/1/force-cleanup",
+        environ_overrides={"REMOTE_ADDR": "192.168.56.99"},
+    )
+
+    assert response.status_code == 403
+    assert "local clients" in response.get_json()["error"]
 
 
 def test_get_attack_run_by_id(client):

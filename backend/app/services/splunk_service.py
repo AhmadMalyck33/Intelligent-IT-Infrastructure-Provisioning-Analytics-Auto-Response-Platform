@@ -1,5 +1,7 @@
 
+import ipaddress
 import re
+from urllib.parse import urlsplit
 
 import requests
 from flask import current_app
@@ -34,13 +36,57 @@ class SplunkService:
 
     @staticmethod
     def _get_tls_verify_setting():
-        """Return the configured CA bundle or the secure verification flag."""
+        """Return the configured CA bundle, with verification always enabled."""
 
         ca_bundle = current_app.config.get("SPLUNK_TLS_CA_BUNDLE")
         if ca_bundle:
             return ca_bundle
 
-        return current_app.config.get("SPLUNK_REST_VERIFY_SSL", True)
+        return True
+
+    @staticmethod
+    def validate_service_url(url, service_name):
+        """Require HTTPS, except for services hosted on loopback."""
+
+        invalid_message = (
+            f"{service_name} URL must be an absolute HTTPS URL or a "
+            "loopback HTTP URL."
+        )
+        if (
+            not isinstance(url, str)
+            or not url
+            or url != url.strip()
+            or any(character.isspace() for character in url)
+        ):
+            raise RuntimeError(invalid_message)
+
+        try:
+            parsed = urlsplit(url)
+            hostname = parsed.hostname
+            parsed.port
+        except ValueError as error:
+            raise RuntimeError(invalid_message) from error
+
+        if (
+            parsed.scheme not in {"https", "http"}
+            or not parsed.netloc
+            or not hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise RuntimeError(invalid_message)
+
+        if parsed.scheme == "http":
+            try:
+                is_loopback = ipaddress.ip_address(hostname).is_loopback
+            except ValueError:
+                is_loopback = hostname.lower() == "localhost"
+            if not is_loopback:
+                raise RuntimeError(invalid_message)
+
+        return url
 
     @staticmethod
     def _get_base_url():
@@ -51,6 +97,7 @@ class SplunkService:
         if not base_url:
             raise RuntimeError("Splunk REST API URL is not configured.")
 
+        SplunkService.validate_service_url(base_url, "Splunk REST")
         return base_url.rstrip("/")
 
     @staticmethod

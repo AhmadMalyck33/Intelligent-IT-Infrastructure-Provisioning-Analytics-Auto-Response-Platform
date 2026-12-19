@@ -9,21 +9,37 @@
 window.API = (() => {
     const BASE_URL = window.APP_CONFIG.API_BASE_URL;
     const TIMEOUT = window.APP_CONFIG.API_TIMEOUT;
+    const MAX_READ_ATTEMPTS = 3;
+    let cachedApiKey = null;
+    let apiKeyPromptDismissed = false;
 
     function getApiKey() {
+        if (cachedApiKey) return cachedApiKey;
         const storageKey = window.APP_CONFIG.API_KEY_SESSION_STORAGE_KEY;
         let apiKey = window.sessionStorage.getItem(storageKey);
 
         if (!apiKey) {
+            if (apiKeyPromptDismissed) {
+                throw new Error("An InfraSecure API key is required.");
+            }
+            apiKeyPromptDismissed = true;
             apiKey = window.prompt("Enter the InfraSecure API key:");
             if (!apiKey || !apiKey.trim()) {
+                window.setTimeout(() => {
+                    apiKeyPromptDismissed = false;
+                }, 0);
                 throw new Error("An InfraSecure API key is required.");
             }
             apiKey = apiKey.trim();
             window.sessionStorage.setItem(storageKey, apiKey);
         }
 
-        return apiKey;
+        cachedApiKey = apiKey;
+        return cachedApiKey;
+    }
+
+    function delay(milliseconds) {
+        return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
     }
 
     /**
@@ -35,71 +51,81 @@ window.API = (() => {
      * @returns {Promise<object>} Parsed API response
      */
     async function request(endpoint, options = {}, timeout = TIMEOUT) {
-        const controller = new AbortController();
+        const method = String(options.method || "GET").toUpperCase();
+        const readOnly = method === "GET";
+        const maxAttempts = readOnly ? MAX_READ_ATTEMPTS : 1;
+        const apiHeaders = endpoint.startsWith("/api/")
+            ? { "X-API-Key": getApiKey() }
+            : {};
+        let lastError;
 
-        const timeoutId = setTimeout(() => {
-            controller.abort();
-        }, timeout);
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+            const controller = new AbortController();
+            const timeoutId = window.setTimeout(
+                () => controller.abort(),
+                timeout
+            );
 
-        try {
-            const apiHeaders = endpoint.startsWith("/api/")
-                ? { "X-API-Key": getApiKey() }
-                : {};
-            const response = await fetch(`${BASE_URL}${endpoint}`, {
-                ...options,
-                signal: controller.signal,
-                headers: {
-                    "Content-Type": "application/json",
-                    ...options.headers,
-                    ...apiHeaders
+            try {
+                const response = await fetch(`${BASE_URL}${endpoint}`, {
+                    ...options,
+                    signal: controller.signal,
+                    headers: {
+                        "Content-Type": "application/json",
+                        ...options.headers,
+                        ...apiHeaders
+                    }
+                });
+
+                if (response.status === 204) return {};
+
+                const contentType = response.headers.get("content-type") || "";
+                const data = contentType.includes("application/json")
+                    ? await response.json()
+                    : await response.text();
+
+                if (!response.ok) {
+                    const message =
+                        typeof data === "object" && data !== null
+                            ? data.message || data.error ||
+                                `HTTP Error ${response.status}`
+                            : data || `HTTP Error ${response.status}`;
+                    const requestError = new Error(message);
+                    requestError.responseData = data;
+                    requestError.status = response.status;
+                    if (!readOnly || response.status < 500) {
+                        throw requestError;
+                    }
+                    lastError = requestError;
+                } else {
+                    return data;
                 }
-            });
+            } catch (error) {
+                if (error.status) throw error;
 
-            if (response.status === 204) {
-                return {};
+                if (error.name === "AbortError") {
+                    lastError = new Error(
+                        "Request timed out. Check whether the Flask backend is running."
+                    );
+                } else if (error instanceof TypeError) {
+                    lastError = new Error(
+                        "Unable to connect to the backend. Check Flask status and API URL."
+                    );
+                } else {
+                    throw error;
+                }
+
+                if (!readOnly) throw lastError;
+            } finally {
+                window.clearTimeout(timeoutId);
             }
 
-            const contentType = response.headers.get("content-type") || "";
-
-            let data = {};
-
-            if (contentType.includes("application/json")) {
-                data = await response.json();
-            } else {
-                data = await response.text();
+            if (attempt < maxAttempts) {
+                await delay(250 * attempt);
             }
-
-            if (!response.ok) {
-                const message =
-                    typeof data === "object" && data !== null
-                        ? data.message || data.error || `HTTP Error ${response.status}`
-                        : data || `HTTP Error ${response.status}`;
-
-                const requestError = new Error(message);
-                requestError.responseData = data;
-                throw requestError;
-            }
-
-            return data;
-
-        } catch (error) {
-            if (error.name === "AbortError") {
-                throw new Error(
-                    "Request timed out. Check whether the Flask backend is running."
-                );
-            }
-
-            if (error instanceof TypeError) {
-                throw new Error(
-                    "Unable to connect to the backend. Check Flask status and API URL."
-                );
-            }
-
-            throw error;
-
-        } finally {
-            clearTimeout(timeoutId);
         }
+
+        throw lastError;
     }
 
     /**

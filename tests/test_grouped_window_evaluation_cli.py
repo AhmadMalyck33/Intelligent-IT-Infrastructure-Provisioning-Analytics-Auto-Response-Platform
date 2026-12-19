@@ -52,6 +52,25 @@ def export_rows(attack_groups=5, benign_groups=5):
                     "attack_run" if label == "attack"
                     else "benign_workload_run"
                 ),
+                "ground_truth_provenance": (
+                    {
+                        "kind": "verified_attack_run",
+                        "execution_status": "completed",
+                        "evidence_status": "verified",
+                        "technique_id": TECHNIQUE_ID,
+                        "execution_id": f"{run_id:032x}",
+                        "evidence_verification": "action_specific",
+                        "evidence_sample_ids": [run_id * 10 + 1],
+                    }
+                    if label == "attack"
+                    else {
+                        "kind": "benign_workload_run",
+                        "technique_id": "BENIGN",
+                        "test_name": "benign_admin_workload",
+                        "workload_id": f"{run_id:032x}",
+                        "evidence_sample_ids": [run_id * 10 + 1],
+                    }
+                ),
                 "scenario_markers": (
                     [TECHNIQUE_ID.casefold()] if label == "attack" else []
                 ),
@@ -72,6 +91,18 @@ def write_export(path, rows):
         encoding="utf-8",
     )
     return path
+
+
+def _test_dataset_metadata(source="SYNTHETIC"):
+    return {
+        "dataset_validation_status": "verified",
+        "dataset_id": "test-grouped-windows",
+        "dataset_source": source,
+        "dataset_path": "tests/fixtures/grouped-windows.jsonl",
+        "dataset_sha256": "a" * 64,
+        "dataset_manifest_path": "training/dataset_manifest.json",
+        "dataset_manifest_sha256": "b" * 64,
+    }
 
 
 def saved_rule():
@@ -132,6 +163,24 @@ def test_source_run_is_pinned_to_training_and_test_groups_do_not_overlap(
         "attack",
         "benign",
     }
+
+
+def test_grouped_windows_reject_unverified_attack_provenance(tmp_path):
+    rows = export_rows()
+    rows[0]["ground_truth_provenance"]["evidence_status"] = "marker_only"
+    groups_file = write_export(tmp_path / "unverified.jsonl", rows)
+
+    with pytest.raises(EVALUATOR.GroupedEvaluationError, match="ground-truth"):
+        EVALUATOR.load_grouped_windows(groups_file)
+
+
+def test_grouped_windows_reject_duplicate_source_event_across_runs(tmp_path):
+    rows = export_rows()
+    rows[0]["event_id"] = rows[1]["event_id"]
+    groups_file = write_export(tmp_path / "duplicate.jsonl", rows)
+
+    with pytest.raises(EVALUATOR.GroupedEvaluationError, match="Duplicate event"):
+        EVALUATOR.load_grouped_windows(groups_file)
 
 
 def test_too_few_independent_runs_are_reported_before_any_splunk_query(
@@ -203,12 +252,13 @@ def test_mocked_splunk_results_create_per_technique_and_pooled_reports(
     }
     assert set(technique_rows) == set(EVALUATOR.DETECTORS)
     assert all(row["status"] == "measured" for row in technique_rows.values())
-    assert technique_rows["ai_rule"]["TP"] == 5
-    assert technique_rows["ai_rule"]["FP"] == 10
-    assert technique_rows["splunk_style_rule"]["TP"] == 4
-    assert technique_rows["manual_rule"]["TP"] == 3
+    assert technique_rows["ai_rule"]["TP"] == 1
+    assert technique_rows["ai_rule"]["FP"] == 2
+    assert technique_rows["splunk_style_rule"]["TP"] == 1
+    assert technique_rows["manual_rule"]["TP"] == 1
     assert technique_rows["always_negative_sanity_check"]["TP"] == 0
-    assert technique_rows["always_negative_sanity_check"]["FN"] == 10
+    assert technique_rows["always_negative_sanity_check"]["FN"] == 1
+    assert technique_rows["always_negative_sanity_check"]["TN"] == 2
     assert technique_rows["always_negative_sanity_check"][
         "mean_detection_delay_seconds"
     ] is None
@@ -231,8 +281,8 @@ def test_mocked_splunk_results_create_per_technique_and_pooled_reports(
         if row["scope"] == "pooled" and row["detector"] == "ai_rule"
     )
     assert pooled_ai["status"] == "measured"
-    assert pooled_ai["TP"] == 5
-    assert pooled_ai["FP"] == 10
+    assert pooled_ai["TP"] == 1
+    assert pooled_ai["FP"] == 2
     assert sum(row["scope"] == "pooled" for row in rows) == len(
         EVALUATOR.DETECTORS
     )
@@ -241,6 +291,53 @@ def test_mocked_splunk_results_create_per_technique_and_pooled_reports(
         "earliest=" in query and "| where _time >=" in query
         for query, _ in calls
     )
+    report_a = tmp_path / "report-a"
+    report_b = tmp_path / "report-b"
+    for output_dir in (report_a, report_b):
+        EVALUATOR.write_reports(
+            output_dir,
+            rows,
+            dry_run=False,
+            bootstrap_replicates=100,
+            seed=17,
+            dataset_metadata=_test_dataset_metadata("REAL lab"),
+        )
+    assert (report_a / "evaluation.csv").read_bytes() == (
+        report_b / "evaluation.csv"
+    ).read_bytes()
+    assert (report_a / "evaluation.md").read_bytes() == (
+        report_b / "evaluation.md"
+    ).read_bytes()
+
+
+def test_missing_splunk_base_events_remain_unavailable(
+    monkeypatch,
+    tmp_path,
+):
+    plans = build_valid_plan(tmp_path)
+    monkeypatch.setattr(
+        EVALUATOR.EvaluationWorkflowService,
+        "_execute_count_query",
+        lambda _query, field: 0 if field == "event_count" else pytest.fail(
+            "Detector queries must not run when a test window has no base events"
+        ),
+    )
+
+    rows = EVALUATOR.evaluate_plans(
+        plans,
+        baseline_catalogs(),
+        replicates=100,
+        seed=17,
+    )
+
+    assert rows
+    assert all(row["status"] == "insufficient_splunk_data" for row in rows)
+    assert all(row["recall"] == "" for row in rows)
+    technique_rows = [row for row in rows if row["scope"] == "technique"]
+    pooled_rows = [row for row in rows if row["scope"] == "pooled"]
+    assert all("no base events" in row["reason"].lower() for row in technique_rows)
+    assert all("incomplete splunk window evidence" in row["reason"].lower()
+               for row in pooled_rows)
 
 
 def test_dry_run_writes_validation_only_and_never_queries_splunk(
@@ -251,7 +348,12 @@ def test_dry_run_writes_validation_only_and_never_queries_splunk(
 ):
     input_path = write_export(tmp_path / "windows.jsonl", export_rows())
     output_dir = tmp_path / "report"
-    monkeypatch.setattr(EVALUATOR, "create_app", lambda: app)
+    monkeypatch.setattr(
+        EVALUATOR,
+        "_dataset_metadata",
+        lambda *_args: _test_dataset_metadata(),
+    )
+    monkeypatch.setattr(EVALUATOR, "create_app", lambda _config=None: app)
     monkeypatch.setattr(
         EVALUATOR,
         "load_saved_ai_rules",
@@ -291,6 +393,15 @@ def test_dry_run_writes_validation_only_and_never_queries_splunk(
         "measured" == row["status"]
         for row in csv.DictReader(report.splitlines())
     )
+    markdown = (output_dir / "evaluation.md").read_text(encoding="utf-8")
+    assert "Dataset SHA-256: " + "a" * 64 in markdown
+    assert "training/dataset_manifest.json" in markdown
+    rows = list(csv.DictReader(report.splitlines()))
+    assert all(
+        row["metric_unit"] == "held_out_run_window"
+        and row["dataset_source"] == "SYNTHETIC"
+        for row in rows
+    )
 
 
 def test_cli_fails_with_insufficient_run_counts_without_querying_splunk(
@@ -304,7 +415,12 @@ def test_cli_fails_with_insufficient_run_counts_without_querying_splunk(
         export_rows(attack_groups=4, benign_groups=5),
     )
     output_dir = tmp_path / "insufficient-report"
-    monkeypatch.setattr(EVALUATOR, "create_app", lambda: app)
+    monkeypatch.setattr(
+        EVALUATOR,
+        "_dataset_metadata",
+        lambda *_args: _test_dataset_metadata(),
+    )
+    monkeypatch.setattr(EVALUATOR, "create_app", lambda _config=None: app)
     monkeypatch.setattr(
         EVALUATOR,
         "load_saved_ai_rules",
@@ -335,6 +451,7 @@ def test_cli_fails_with_insufficient_run_counts_without_querying_splunk(
         str(input_path),
         "--output-dir",
         str(output_dir),
+        "--dry-run",
     ])
 
     captured = capsys.readouterr()
@@ -352,3 +469,59 @@ def test_cli_fails_with_insufficient_run_counts_without_querying_splunk(
     assert ai_row["attack_runs"] == "4"
     assert ai_row["benign_runs"] == "5"
     assert ai_row["recall"] == ""
+
+
+def test_cli_writes_failure_report_when_splunk_query_fails(
+    app,
+    monkeypatch,
+    tmp_path,
+    capsys,
+):
+    input_path = write_export(tmp_path / "windows.jsonl", export_rows())
+    output_dir = tmp_path / "splunk-failure"
+    monkeypatch.setattr(EVALUATOR, "create_app", lambda _config=None: app)
+    monkeypatch.setattr(
+        EVALUATOR,
+        "_dataset_metadata",
+        lambda *_args: _test_dataset_metadata("REAL lab"),
+    )
+    monkeypatch.setattr(
+        EVALUATOR,
+        "load_saved_ai_rules",
+        lambda _techniques: ({TECHNIQUE_ID: saved_rule()}, {}),
+    )
+    monkeypatch.setattr(
+        EVALUATOR,
+        "load_baseline_catalogs",
+        baseline_catalogs,
+    )
+
+    def fail_count(_query, _field):
+        raise EVALUATOR.SplunkEvaluationError(
+            "Splunk returned an invalid count result for evaluation"
+        )
+
+    monkeypatch.setattr(
+        EVALUATOR.EvaluationWorkflowService,
+        "_execute_count_query",
+        fail_count,
+    )
+
+    exit_code = EVALUATOR.main([
+        "--input",
+        str(input_path),
+        "--output-dir",
+        str(output_dir),
+    ])
+
+    assert exit_code == 2
+    assert "Failure report written" in capsys.readouterr().err
+    with (output_dir / "evaluation.csv").open(
+        encoding="utf-8",
+        newline="",
+    ) as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == len(EVALUATOR.DETECTORS)
+    assert all(row["status"] == "splunk_failed" for row in rows)
+    assert all(row["TP"] == "" and row["recall"] == "" for row in rows)
+    assert all(row["dataset_sha256"] == "a" * 64 for row in rows)

@@ -18,6 +18,9 @@ from types import SimpleNamespace
 BACKEND_PATH = Path(__file__).resolve().parents[1]
 if str(BACKEND_PATH) not in sys.path:
     sys.path.insert(0, str(BACKEND_PATH))
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+if str(REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from app import create_app
 from app.models import AIRule
@@ -25,6 +28,11 @@ from app.services.evaluation_service import (
     EvaluationWorkflowService,
     InvalidEvaluationDataset,
     SplunkEvaluationError,
+)
+from training.dataset_provenance import (
+    DEFAULT_MANIFEST_PATH,
+    dataset_references,
+    sha256_file,
 )
 
 
@@ -43,6 +51,7 @@ REQUIRED_FIELDS = {
     "raw_event_text",
     "label",
     "provenance",
+    "ground_truth_provenance",
     "scenario_markers",
     "host_catalog",
     "scenario_marker_catalog",
@@ -57,6 +66,14 @@ REPORT_FIELDS = (
     "detector",
     "status",
     "reason",
+    "dataset_validation_status",
+    "dataset_id",
+    "dataset_source",
+    "dataset_path",
+    "dataset_sha256",
+    "dataset_manifest_path",
+    "dataset_manifest_sha256",
+    "metric_unit",
     "rule_id",
     "rule_text",
     "manual_authoring_time_seconds",
@@ -121,6 +138,12 @@ def build_parser():
     )
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=DEFAULT_MANIFEST_PATH,
+        help="dataset manifest containing the input JSONL file",
+    )
     parser.add_argument(
         "--bootstrap-replicates",
         type=parse_positive_integer,
@@ -207,6 +230,75 @@ def load_grouped_windows(path):
             if expected_provenance is None or row["provenance"] != expected_provenance:
                 raise GroupedEvaluationError(
                     f"Inconsistent label provenance at export line {line_number}"
+                )
+            ground_truth = row["ground_truth_provenance"]
+            if not isinstance(ground_truth, dict):
+                raise GroupedEvaluationError(
+                    f"Missing ground-truth provenance at export line {line_number}"
+                )
+            evidence_sample_ids = ground_truth.get("evidence_sample_ids")
+            valid_sample_ids = (
+                isinstance(evidence_sample_ids, list)
+                and bool(evidence_sample_ids)
+                and all(
+                    isinstance(sample_id, int)
+                    and not isinstance(sample_id, bool)
+                    and sample_id > 0
+                    for sample_id in evidence_sample_ids
+                )
+                and len(evidence_sample_ids) == len(set(evidence_sample_ids))
+            )
+            if label == "attack":
+                valid_ground_truth = (
+                    set(ground_truth) == {
+                        "kind",
+                        "execution_status",
+                        "evidence_status",
+                        "technique_id",
+                        "execution_id",
+                        "evidence_verification",
+                        "evidence_sample_ids",
+                    }
+                    and ground_truth.get("kind") == "verified_attack_run"
+                    and ground_truth.get("execution_status") == "completed"
+                    and ground_truth.get("evidence_status") == "verified"
+                    and ground_truth.get("evidence_verification")
+                    == "action_specific"
+                    and isinstance(ground_truth.get("execution_id"), str)
+                    and re.fullmatch(
+                        r"[0-9a-f]{32}",
+                        ground_truth["execution_id"],
+                    ) is not None
+                    and isinstance(row.get("scenario_markers"), list)
+                    and ground_truth.get("technique_id") in {
+                        marker.upper()
+                        for marker in row["scenario_markers"]
+                        if isinstance(marker, str)
+                        and TECHNIQUE_PATTERN.fullmatch(marker)
+                    }
+                )
+            else:
+                valid_ground_truth = (
+                    set(ground_truth) == {
+                        "kind",
+                        "technique_id",
+                        "test_name",
+                        "workload_id",
+                        "evidence_sample_ids",
+                    }
+                    and ground_truth.get("kind") == "benign_workload_run"
+                    and ground_truth.get("technique_id") == "BENIGN"
+                    and ground_truth.get("test_name")
+                    == "benign_admin_workload"
+                    and isinstance(ground_truth.get("workload_id"), str)
+                    and re.fullmatch(
+                        r"[0-9a-f]{32}",
+                        ground_truth["workload_id"],
+                    ) is not None
+                )
+            if not valid_sample_ids or not valid_ground_truth:
+                raise GroupedEvaluationError(
+                    f"Invalid ground-truth evidence at export line {line_number}"
                 )
             if (
                 not isinstance(row["host"], str)
@@ -556,6 +648,11 @@ def _evaluate_detector(definition, plan, detector, total_counts):
                 delay_query
             )
             if first_detection is not None:
+                if hit_count == 0:
+                    raise SplunkEvaluationError(
+                        f"{detector} returned a timestamp without a hit "
+                        f"for run {run_id}"
+                    )
                 if not started_at.timestamp() <= first_detection <= completed_at.timestamp():
                     raise SplunkEvaluationError(
                         f"{detector} returned a detection outside run {run_id}"
@@ -584,13 +681,13 @@ def _evaluate_detector(definition, plan, detector, total_counts):
 def _confusion(observations):
     result = {"TP": 0, "FP": 0, "TN": 0, "FN": 0}
     for observation in observations:
-        missed_count = observation["event_count"] - observation["hit_count"]
+        detected = observation["hit_count"] > 0
         if observation["label"] == "attack":
-            result["TP"] += observation["hit_count"]
-            result["FN"] += missed_count
+            result["TP"] += int(detected)
+            result["FN"] += int(not detected)
         else:
-            result["FP"] += observation["hit_count"]
-            result["TN"] += missed_count
+            result["FP"] += int(detected)
+            result["TN"] += int(not detected)
     return result
 
 
@@ -709,6 +806,7 @@ def _summary_row(
         "status": status,
         "reason": reason,
         "minimum_runs_per_label": MIN_RUNS_PER_LABEL,
+        "metric_unit": "held_out_run_window",
     })
     if plan is not None:
         row.update({
@@ -981,22 +1079,127 @@ def load_baseline_catalogs():
     return EvaluationWorkflowService._load_baseline_rules()
 
 
-def write_reports(output_dir, rows, *, dry_run, bootstrap_replicates, seed):
+def _dataset_metadata(input_path, manifest_path):
+    references = dataset_references(
+        {"input": input_path},
+        manifest_path=manifest_path,
+    )
+    reference = references["input"]
+    try:
+        manifest_reference = Path(manifest_path).resolve().relative_to(
+            REPOSITORY_ROOT.resolve()
+        ).as_posix()
+    except ValueError as error:
+        raise ValueError(
+            "The dataset manifest must be inside the repository"
+        ) from error
+    return {
+        "dataset_validation_status": "verified",
+        "dataset_id": reference["dataset_id"],
+        "dataset_source": reference["source"],
+        "dataset_path": reference["path"],
+        "dataset_sha256": reference["sha256"],
+        "dataset_manifest_path": manifest_reference,
+        "dataset_manifest_sha256": sha256_file(manifest_path),
+    }
+
+
+def _unverified_dataset_metadata(input_path, manifest_path):
+    try:
+        input_path = Path(input_path).resolve()
+        dataset_path = input_path.relative_to(
+            REPOSITORY_ROOT.resolve()
+        ).as_posix()
+    except (OSError, ValueError):
+        dataset_path = Path(input_path).name
+    try:
+        dataset_hash = sha256_file(Path(input_path)) if Path(input_path).is_file() else ""
+    except OSError:
+        dataset_hash = ""
+    try:
+        manifest_path = Path(manifest_path).resolve()
+        manifest_reference = manifest_path.relative_to(
+            REPOSITORY_ROOT.resolve()
+        ).as_posix()
+        manifest_hash = sha256_file(manifest_path)
+    except (OSError, ValueError):
+        manifest_reference = Path(manifest_path).name
+        manifest_hash = ""
+    return {
+        "dataset_validation_status": "unverified",
+        "dataset_id": "",
+        "dataset_source": "",
+        "dataset_path": dataset_path,
+        "dataset_sha256": dataset_hash,
+        "dataset_manifest_path": manifest_reference,
+        "dataset_manifest_sha256": manifest_hash,
+    }
+
+
+def _failure_rows(status, reason):
+    return [
+        _summary_row(
+            scope="evaluation",
+            technique_id="UNAVAILABLE",
+            detector=detector,
+            status=status,
+            reason=reason,
+        )
+        for detector in DETECTORS
+    ]
+
+
+def write_reports(
+    output_dir,
+    rows,
+    *,
+    dry_run,
+    bootstrap_replicates,
+    seed,
+    dataset_metadata=None,
+    report_status=None,
+):
     output_dir.mkdir(parents=True, exist_ok=False)
     csv_path = output_dir / "evaluation.csv"
     markdown_path = output_dir / "evaluation.md"
+    dataset_metadata = dataset_metadata or {}
+    report_rows = []
+    for row in rows:
+        report_row = {field: "" for field in REPORT_FIELDS}
+        report_row.update(row)
+        report_row.update(dataset_metadata)
+        report_rows.append(report_row)
     with csv_path.open("x", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=REPORT_FIELDS)
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows(report_rows)
 
     with markdown_path.open("x", encoding="utf-8") as handle:
         handle.write("# Grouped-window rule evaluation\n\n")
+        status = report_status or (
+            "dry_run_valid" if dry_run else "evaluation_complete"
+        )
+        handle.write(f"**Status:** {status}\n\n")
         handle.write(
-            "**Status:** Dry-run validation only; Splunk was not queried.\n\n"
-            if dry_run
-            else "**Status:** Results are from the recorded Splunk responses "
-            "for held-out run groups.\n\n"
+            f'- Dataset validation: '
+            f'{dataset_metadata.get("dataset_validation_status", "unverified")}\n'
+        )
+        handle.write(
+            f'- Dataset ID: {dataset_metadata.get("dataset_id") or "Not registered"}\n'
+        )
+        handle.write(
+            f'- Dataset source: {dataset_metadata.get("dataset_source") or "Not verified"}\n'
+        )
+        handle.write(
+            f'- Dataset path: {dataset_metadata.get("dataset_path") or "Unavailable"}\n'
+        )
+        handle.write(
+            f'- Dataset SHA-256: {dataset_metadata.get("dataset_sha256") or "Unavailable"}\n'
+        )
+        handle.write(
+            f'- Manifest reference: '
+            f'{dataset_metadata.get("dataset_manifest_path") or "Unavailable"} '
+            f'({dataset_metadata.get("dataset_manifest_sha256") or "no hash"})\n\n'
         )
         handle.write(
             f"- Minimum independent run groups per label: "
@@ -1016,6 +1219,12 @@ def write_reports(output_dir, rows, *, dry_run, bootstrap_replicates, seed):
             "unmeasured.\n\n"
         )
         handle.write(
+            "Confusion-matrix observations are held-out run windows: a run "
+            "is detected when it has at least one rule hit. Event counts and "
+            "hit counts are retained as diagnostics, not used as independent "
+            "classification observations.\n\n"
+        )
+        handle.write(
             "Blank metric cells mean not measured; no values are imputed. "
             "The pooled result is unavailable if any technique lacks complete "
             "Splunk window evidence. The latest validated saved AI rule per "
@@ -1030,7 +1239,7 @@ def write_reports(output_dir, rows, *, dry_run, bootstrap_replicates, seed):
         handle.write(
             "|---|---|---|---|---:|---:|---:|---:|---|---|---|---|---|---|\n"
         )
-        for row in rows:
+        for row in report_rows:
             recall = _format_ci(
                 row["recall"],
                 row["recall_ci_lower"],
@@ -1081,12 +1290,6 @@ def _format_ci(value, lower, upper):
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    if args.bootstrap_replicates < 100:
-        print(
-            "error: --bootstrap-replicates must be at least 100",
-            file=sys.stderr,
-        )
-        return 2
     if args.output_dir.exists():
         print(
             f"error: refusing to overwrite existing output directory: "
@@ -1094,10 +1297,29 @@ def main(argv=None):
             file=sys.stderr,
         )
         return 2
+    if args.bootstrap_replicates < 100:
+        print(
+            "error: --bootstrap-replicates must be at least 100",
+            file=sys.stderr,
+        )
+        return 2
 
+    dataset_metadata = _unverified_dataset_metadata(
+        args.input,
+        args.manifest,
+    )
     try:
+        dataset_metadata = _dataset_metadata(args.input, args.manifest)
+        if not args.dry_run and dataset_metadata["dataset_source"] != "REAL lab":
+            raise GroupedEvaluationError(
+                "A measured evaluation requires a manifested REAL lab dataset; "
+                "synthetic inputs are validation-only"
+            )
         groups = load_grouped_windows(args.input)
-        with create_app().app_context():
+        with create_app({
+            "RECOVERY_RECONCILER_ON_STARTUP": False,
+            "ATTACK_RUN_RECONCILER_ON_STARTUP": False,
+        }).app_context():
             technique_ids = sorted({
                 group["technique_id"]
                 for group in groups.values()
@@ -1130,6 +1352,14 @@ def main(argv=None):
                     dry_run=args.dry_run,
                     bootstrap_replicates=args.bootstrap_replicates,
                     seed=args.seed,
+                    dataset_metadata=dataset_metadata,
+                    report_status=(
+                        "preflight_failed"
+                        if issues
+                        else "dry_run_valid"
+                        if args.dry_run
+                        else "preflight_ready"
+                    ),
                 )
                 if issues:
                     for technique_id, reason in sorted(issues.items()):
@@ -1152,6 +1382,15 @@ def main(argv=None):
                 dry_run=False,
                 bootstrap_replicates=args.bootstrap_replicates,
                 seed=args.seed,
+                dataset_metadata=dataset_metadata,
+                report_status=(
+                    "insufficient_splunk_data"
+                    if any(
+                        row["status"] == "insufficient_splunk_data"
+                        for row in rows
+                    )
+                    else "evaluation_complete"
+                ),
             )
             incomplete = any(
                 row["status"] == "insufficient_splunk_data"
@@ -1171,6 +1410,31 @@ def main(argv=None):
         RuntimeError,
     ) as error:
         print(f"error: {error}", file=sys.stderr)
+        if not args.output_dir.exists():
+            status = (
+                "splunk_failed"
+                if isinstance(error, SplunkEvaluationError)
+                else "invalid_dataset"
+            )
+            try:
+                write_reports(
+                    args.output_dir,
+                    _failure_rows(status, str(error)),
+                    dry_run=args.dry_run,
+                    bootstrap_replicates=args.bootstrap_replicates,
+                    seed=args.seed,
+                    dataset_metadata=dataset_metadata,
+                    report_status=status,
+                )
+                print(
+                    f"Failure report written to {args.output_dir}",
+                    file=sys.stderr,
+                )
+            except (OSError, ValueError) as report_error:
+                print(
+                    f"error: unable to write failure report: {report_error}",
+                    file=sys.stderr,
+                )
         return 2
 
 

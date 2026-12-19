@@ -72,6 +72,12 @@ to `http://127.0.0.1:<port>` or `http://localhost:<port>`. A machine-wide mutex
 prevents concurrent provisioner runs. If `vagrant up` fails, the script only
 destroys that selected slot when VirtualBox reports a UUID absent from the
 pre-start inventory; otherwise it leaves existing data untouched.
+PowerShell applies bounded timeouts to Vagrant, VirtualBox, and WSL/Ansible
+processes. A timed-out Vagrant create is treated as an uncertain partial
+operation and automatic cleanup is skipped; for other Vagrant failures cleanup
+is attempted only when the VM UUID proves this run created it. A later run
+reconciles old `started` stage records as interrupted failures, rather than
+displaying them as completed.
 
 To register an existing VM without creating or starting one, use:
 
@@ -80,9 +86,12 @@ To register an existing VM without creating or starting one, use:
   -RequestedTargetCount 1 -RegisterExisting
 ```
 
-Only already-running VMs that pass VirtualBox, Vagrant, guest identity, network
-and test-account checks are registered. Dashboard registration retries up to
-three times with backoff; the attempt number is included in each log record.
+Only VMs that pass VirtualBox, Vagrant, guest identity, network, SSH policy,
+and test-account checks are registered. A verified recovery baseline is
+created if one is missing. Dashboard registration retries up to three times
+with backoff; the attempt number is included in each log record. Existing
+system records must match the verified VM UUID and be unambiguous; a different
+UUID or duplicate machine record is reported instead of being overwritten.
 
 To resume a VM that this provisioner created but did not finish configuring,
 name that existing VM explicitly:
@@ -92,11 +101,15 @@ name that existing VM explicitly:
   -CompleteExistingTarget target06
 ```
 
-This mode never creates a VM and requires the selected VM to be unregistered
-and already running. It applies Ansible, verifies the guest, creates a missing
-recovery baseline or verifies and reuses an existing one, and registers that
-same VM. Creating a missing baseline includes a controlled halt and restart of
-the existing VM.
+This mode never creates a VM and requires the selected VM to be unregistered.
+It verifies the VirtualBox and Vagrant state agree, then resumes only an
+allowlisted VM in the matching `poweroff` or `saved` state using
+`vagrant up --no-provision`; it confirms the same UUID is running before
+applying Ansible. Running VMs continue without a restart. The script then
+verifies the guest, creates a missing recovery baseline or verifies and reuses
+an existing one, and registers that same VM. Creating a missing baseline
+includes a controlled halt and restart. Unsupported or mismatched states are
+left untouched and reported for manual inspection.
 
 ## SSH access and the test account
 

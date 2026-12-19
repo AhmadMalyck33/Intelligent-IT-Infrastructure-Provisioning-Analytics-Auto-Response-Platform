@@ -4,12 +4,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app import create_app
 from app.extensions import db
-from app.models import RecoveryLog, System
-from app.services.recovery_reconciler import reconcile_stale_recoveries
+from app.models import AttackRun, RecoveryLog, System
+from app.services.recovery_reconciler import (
+    reconcile_stale_attack_runs,
+    reconcile_stale_recoveries,
+)
 from app.services.vm_control import VirtualBoxControl
 
 
@@ -184,7 +187,161 @@ def test_reconciler_records_inspection_failure_without_restoring(
         )
 
 
-def test_startup_reconciliation_is_explicitly_opt_in(monkeypatch):
+def test_recovery_reconciliation_rolls_back_database_failures(
+    app,
+    monkeypatch,
+):
+    with app.app_context():
+        system = System(name="Recovery Database Failure Target")
+        db.session.add(system)
+        db.session.commit()
+        recovery = create_running_recovery(
+            system.id,
+            datetime.now(timezone.utc) - timedelta(hours=2),
+        )
+        def fake_run_vbox(cls, arguments, **_kwargs):
+            output = (
+                'VMState="poweroff"\nUUID="vm-uuid"\n'
+                if arguments[0] == "showvminfo"
+                else ""
+            )
+            return SimpleNamespace(stdout=output)
+
+        monkeypatch.setattr(
+            VirtualBoxControl,
+            "run_vbox",
+            classmethod(fake_run_vbox),
+        )
+        original_commit = db.session.commit
+
+        def fail_commit():
+            raise SQLAlchemyError("simulated recovery commit failure")
+
+        monkeypatch.setattr(db.session, "commit", fail_commit)
+        with pytest.raises(SQLAlchemyError, match="recovery commit failure"):
+            reconcile_stale_recoveries(max_age_minutes=60)
+        monkeypatch.setattr(db.session, "commit", original_commit)
+
+        db.session.refresh(recovery)
+        assert recovery.recovery_status == "running"
+
+
+def test_stale_attack_run_is_failed_as_unverified_after_restart(app):
+    with app.app_context():
+        system = System(name="Stale Attack Target")
+        db.session.add(system)
+        db.session.commit()
+        stale_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        attack_run = AttackRun(
+            system_id=system.id,
+            technique_id="T1059",
+            technique_name="Command and Scripting Interpreter",
+            execution_status="running",
+            started_at=stale_at,
+            created_at=stale_at,
+            evidence_details={"worker_status": "running"},
+        )
+        db.session.add(attack_run)
+        db.session.commit()
+        recovery = RecoveryLog(
+            system_id=system.id,
+            attack_run_id=attack_run.id,
+            recovery_type="ATTACK_SIMULATION_SNAPSHOT",
+            recovery_method="VirtualBox snapshot restore",
+            recovery_status="interrupted",
+            recovery_details={
+                "post_restore_verified": False,
+                "reconciliation": {
+                    "automatic_restore_performed": False,
+                },
+            },
+        )
+        db.session.add(recovery)
+        db.session.commit()
+
+        result = reconcile_stale_attack_runs(max_age_minutes=60)
+
+        db.session.refresh(attack_run)
+        assert result["reconciled_count"] == 1
+        assert attack_run.execution_status == "failed"
+        assert attack_run.failure_reason == "worker_interrupted"
+        assert attack_run.evidence_status == "execution_unverified"
+        assert attack_run.evidence_details["worker_status"] == "interrupted"
+        assert (
+            attack_run.evidence_details["reconciliation"][
+                "restoration_verified"
+            ]
+            is False
+        )
+        assert attack_run.completed_at is not None
+
+
+def test_stale_attack_run_is_deferred_while_recovery_is_active(app):
+    with app.app_context():
+        system = System(name="Active Recovery Stale Attack Target")
+        db.session.add(system)
+        db.session.commit()
+        stale_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        attack_run = AttackRun(
+            system_id=system.id,
+            technique_id="T1059",
+            technique_name="Command and Scripting Interpreter",
+            execution_status="running",
+            started_at=stale_at,
+            created_at=stale_at,
+        )
+        db.session.add(attack_run)
+        db.session.commit()
+        create_running_recovery(
+            system.id,
+            datetime.now(timezone.utc),
+            attack_run.id,
+        )
+
+        result = reconcile_stale_attack_runs(max_age_minutes=60)
+
+        db.session.refresh(attack_run)
+        assert result["reconciled_count"] == 0
+        assert result["deferred_count"] == 1
+        assert attack_run.execution_status == "running"
+
+
+def test_stale_attack_reconciliation_rolls_back_database_failures(
+    app,
+    monkeypatch,
+):
+    with app.app_context():
+        system = System(name="Stale Attack Database Failure Target")
+        db.session.add(system)
+        db.session.commit()
+        stale_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        attack_run = AttackRun(
+            system_id=system.id,
+            technique_id="T1059",
+            technique_name="Command and Scripting Interpreter",
+            execution_status="pending",
+            created_at=stale_at,
+        )
+        db.session.add(attack_run)
+        db.session.commit()
+        run_id = attack_run.id
+        original_commit = db.session.commit
+
+        def fail_commit():
+            raise SQLAlchemyError("simulated database commit failure")
+
+        monkeypatch.setattr(db.session, "commit", fail_commit)
+        with pytest.raises(SQLAlchemyError, match="commit failure"):
+            reconcile_stale_attack_runs(max_age_minutes=60)
+        monkeypatch.setattr(db.session, "commit", original_commit)
+
+        refreshed = db.session.get(AttackRun, run_id)
+        assert refreshed.execution_status == "pending"
+
+
+def test_recovery_startup_reconciliation_can_be_configured_separately(
+    monkeypatch,
+):
     calls = []
     monkeypatch.setattr(
         "app.services.recovery_reconciler.reconcile_stale_recoveries",
@@ -195,14 +352,44 @@ def test_startup_reconciliation_is_explicitly_opt_in(monkeypatch):
     )
 
     create_app({
-        "SECRET_KEY": "test-secret-key",
-        "INFRASECURE_API_KEY": "test-api-key",
+        "SECRET_KEY": "test-secret-key-with-at-least-32-characters",
+        "INFRASECURE_API_KEY": "test-api-key-with-at-least-32-characters",
         "SQLALCHEMY_DATABASE_URI": "sqlite://",
         "RECOVERY_RECONCILER_ON_STARTUP": True,
+        "ATTACK_RUN_RECONCILER_ON_STARTUP": False,
         "RECOVERY_STALE_MAX_AGE_MINUTES": 45,
     })
 
     assert calls == [45]
+
+
+def test_stale_attack_runs_are_reconciled_on_startup(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "app.services.recovery_reconciler.reconcile_stale_attack_runs",
+        lambda age, statuses=("pending", "running"): (
+            calls.append((age, statuses))
+            or {
+                "reconciled_count": 1,
+                "deferred_count": 0,
+                "attack_runs": [],
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        "app.services.attack_run_worker.resume_pending_attack_runs",
+        lambda _app: {"submitted_count": 0, "failed_count": 0},
+    )
+    create_app({
+        "SECRET_KEY": "test-secret-key-with-at-least-32-characters",
+        "INFRASECURE_API_KEY": "test-api-key-with-at-least-32-characters",
+        "SQLALCHEMY_DATABASE_URI": "sqlite://",
+        "RECOVERY_RECONCILER_ON_STARTUP": False,
+        "ATTACK_RUN_RECONCILER_ON_STARTUP": True,
+        "RECOVERY_STALE_MAX_AGE_MINUTES": 45,
+    })
+
+    assert calls == [(45, ("pending", "running"))]
 
 
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "60"])

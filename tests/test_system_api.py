@@ -640,6 +640,37 @@ def test_create_system_with_duplicate_name(client):
     assert second_response.status_code == 409
 
 
+def test_repeated_managed_vm_registration_cannot_create_duplicate_systems(client):
+    registration = {
+        "name": "InfraSecure-target02",
+        "hostname": "infrasecure-target02",
+        "ip_address": "192.168.56.31",
+        "os_type": "Ubuntu 24.04",
+        "environment": "lab",
+        "status": "active",
+        "configuration_state": {
+            "managed_by": "infrasecure-provisioner",
+            "vagrant_machine": "target02",
+            "vm_uuid": _REGISTERED_VM_UUID,
+            "guest_verified": True,
+            "recovery_baseline_snapshot_uuid": (
+                "11111111-1111-1111-1111-111111111111"
+            ),
+        },
+    }
+
+    first = client.post("/api/systems/", json=registration)
+    retry = client.post("/api/systems/", json=registration)
+
+    assert first.status_code == 201
+    assert retry.status_code == 409
+    systems = client.get("/api/systems/").get_json()["systems"]
+    assert sum(
+        system["configuration_state"].get("vagrant_machine") == "target02"
+        for system in systems
+    ) == 1
+
+
 def test_bulk_create_systems(client):
     systems = [
         {

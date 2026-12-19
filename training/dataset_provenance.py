@@ -12,8 +12,10 @@ DEFAULT_MANIFEST_PATH = (
     Path(__file__).resolve().parent / "dataset_manifest.json"
 )
 VALID_SOURCES = {"REAL lab", "SYNTHETIC"}
+VALID_ROLES = {"source", "train", "validation", "test", "input"}
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}\Z")
+DATASET_ID_PATTERN = re.compile(r"[A-Za-z0-9_.-]{1,80}\Z")
 
 
 def sha256_file(path: Path) -> str:
@@ -56,11 +58,79 @@ def _relative_path(path: str) -> str:
     return candidate.as_posix()
 
 
+def _validate_manifest_record(record, seen_paths, seen_dataset_roles):
+    if not isinstance(record, dict):
+        raise ValueError("Dataset manifest file records must be objects")
+    for field in (
+        "dataset_id",
+        "path",
+        "role",
+        "source",
+        "row_count",
+        "sha256",
+        "creation_script",
+        "commit",
+    ):
+        if field not in record:
+            raise ValueError(f"Dataset manifest record missing {field}")
+
+    dataset_id = record["dataset_id"]
+    if (
+        not isinstance(dataset_id, str)
+        or DATASET_ID_PATTERN.fullmatch(dataset_id) is None
+    ):
+        raise ValueError("Invalid dataset identifier")
+    file_path = _relative_path(record["path"])
+    role = record["role"]
+    if not isinstance(role, str) or role not in VALID_ROLES:
+        raise ValueError(f"Invalid dataset role for {file_path}")
+    if not isinstance(record["source"], str) or record["source"] not in VALID_SOURCES:
+        raise ValueError(f"Invalid dataset provenance for {file_path}")
+    if file_path in seen_paths:
+        raise ValueError(f"Duplicate dataset manifest path: {file_path}")
+    dataset_role = (dataset_id, role)
+    if dataset_role in seen_dataset_roles:
+        raise ValueError(
+            f"Duplicate dataset role {role} for dataset {dataset_id}"
+        )
+    if (
+        isinstance(record["row_count"], bool)
+        or not isinstance(record["row_count"], int)
+        or record["row_count"] < 1
+    ):
+        raise ValueError(f"Invalid dataset row count for {file_path}")
+    if (
+        not isinstance(record["sha256"], str)
+        or not SHA256_PATTERN.fullmatch(record["sha256"])
+    ):
+        raise ValueError(f"Invalid SHA-256 for {file_path}")
+    if record["creation_script"] is not None:
+        if (
+            not isinstance(record["creation_script"], str)
+            or not record["creation_script"].strip()
+        ):
+            raise ValueError(f"Invalid creation script for {file_path}")
+        script_path = Path(record["creation_script"])
+        if script_path.is_absolute() or ".." in script_path.parts:
+            raise ValueError(f"Invalid creation script for {file_path}")
+    if record["commit"] is not None:
+        if (
+            not isinstance(record["commit"], str)
+            or not COMMIT_PATTERN.fullmatch(record["commit"])
+        ):
+            raise ValueError(f"Invalid creation commit for {file_path}")
+
+    record["path"] = file_path
+    seen_paths.add(file_path)
+    seen_dataset_roles.add(dataset_role)
+    return record
+
+
 def load_manifest(path: Path = DEFAULT_MANIFEST_PATH) -> dict[str, Any]:
     try:
         with path.open(encoding="utf-8") as handle:
             manifest = json.load(handle)
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError(f"Unable to read dataset manifest: {path}") from error
 
     if (
@@ -71,56 +141,13 @@ def load_manifest(path: Path = DEFAULT_MANIFEST_PATH) -> dict[str, Any]:
         raise ValueError("Dataset manifest has an unsupported schema")
 
     seen_paths = set()
+    seen_dataset_roles = set()
     for record in manifest["files"]:
-        if not isinstance(record, dict):
-            raise ValueError("Dataset manifest file records must be objects")
-        for field in (
-            "path",
-            "role",
-            "source",
-            "row_count",
-            "sha256",
-            "creation_script",
-            "commit",
-        ):
-            if field not in record:
-                raise ValueError(f"Dataset manifest record missing {field}")
-        file_path = _relative_path(record["path"])
-        if file_path in seen_paths:
-            raise ValueError(f"Duplicate dataset manifest path: {file_path}")
-        seen_paths.add(file_path)
-        if record["source"] not in VALID_SOURCES:
-            raise ValueError(f"Invalid dataset provenance for {file_path}")
-        if (
-            isinstance(record["row_count"], bool)
-            or not isinstance(record["row_count"], int)
-            or record["row_count"] < 1
-        ):
-            raise ValueError(f"Invalid dataset row count for {file_path}")
-        if (
-            not isinstance(record["sha256"], str)
-            or not SHA256_PATTERN.fullmatch(record["sha256"])
-        ):
-            raise ValueError(f"Invalid SHA-256 for {file_path}")
-        if record["creation_script"] is not None:
-            if not isinstance(record["creation_script"], str):
-                raise ValueError(f"Invalid creation script for {file_path}")
-            script_path = Path(record["creation_script"])
-            if (
-                script_path.is_absolute()
-                or ".." in script_path.parts
-            ):
-                raise ValueError(f"Invalid creation script for {file_path}")
-        if record["commit"] is not None and not isinstance(
-            record["commit"],
-            str,
-        ):
-            raise ValueError(f"Invalid creation commit for {file_path}")
-        if record["commit"] is not None and not COMMIT_PATTERN.fullmatch(
-            record["commit"]
-        ):
-            raise ValueError(f"Invalid creation commit for {file_path}")
-        record["path"] = file_path
+        _validate_manifest_record(
+            record,
+            seen_paths,
+            seen_dataset_roles,
+        )
     return manifest
 
 
@@ -179,6 +206,7 @@ def dataset_references(
         references[role] = {
             field: record[field]
             for field in (
+                "dataset_id",
                 "path",
                 "role",
                 "source",
@@ -205,9 +233,7 @@ def manifest_record_for_file(
     repository_root: Path = REPOSITORY_ROOT,
 ) -> dict[str, Any]:
     relative_path = _repository_relative_path(path, repository_root)
-    if source not in VALID_SOURCES:
-        raise ValueError("Dataset source must be REAL lab or SYNTHETIC")
-    return {
+    record = {
         "dataset_id": dataset_id,
         "path": relative_path,
         "role": role,
@@ -217,6 +243,8 @@ def manifest_record_for_file(
         "creation_script": creation_script,
         "commit": commit,
     }
+    _validate_manifest_record(record, set(), set())
+    return record
 
 
 def append_manifest_records(
@@ -226,6 +254,11 @@ def append_manifest_records(
 ) -> None:
     manifest = load_manifest(manifest_path)
     existing = {record["path"]: record for record in manifest["files"]}
+    seen_paths = set(existing)
+    seen_dataset_roles = {
+        (record["dataset_id"], record["role"])
+        for record in manifest["files"]
+    }
     additions = []
     for record in records:
         path = _relative_path(record.get("path"))
@@ -236,6 +269,11 @@ def append_manifest_records(
                     f"Refusing to replace existing manifest record: {path}"
                 )
             continue
+        _validate_manifest_record(
+            record,
+            seen_paths,
+            seen_dataset_roles,
+        )
         additions.append(record)
         existing[path] = record
 
@@ -278,6 +316,7 @@ def validate_metric_report(
                 f"Metric report dataset role is not manifested: {file_path}"
             )
         for field in (
+            "dataset_id",
             "source",
             "row_count",
             "sha256",
@@ -289,6 +328,23 @@ def validate_metric_report(
                     f"Metric report {field} does not match the manifest: "
                     f"{file_path}"
                 )
+        dataset_path = (REPOSITORY_ROOT / file_path).resolve()
+        try:
+            dataset_path.relative_to(REPOSITORY_ROOT.resolve())
+        except ValueError as error:
+            raise ValueError(
+                f"Metric dataset path is outside the repository: {file_path}"
+            ) from error
+        if not dataset_path.is_file():
+            raise ValueError(f"Manifested dataset file is missing: {file_path}")
+        if sha256_file(dataset_path) != record["sha256"]:
+            raise ValueError(
+                f"Manifested dataset SHA-256 is invalid: {file_path}"
+            )
+        if jsonl_row_count(dataset_path) != record["row_count"]:
+            raise ValueError(
+                f"Manifested dataset row count is invalid: {file_path}"
+            )
 
     hashes = report.get("dataset_sha256")
     if isinstance(hashes, dict):

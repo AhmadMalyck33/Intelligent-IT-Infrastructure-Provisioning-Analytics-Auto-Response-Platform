@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
+import json
 import re
 
 import pytest
@@ -39,7 +41,7 @@ def create_labeled_samples(auditd=False, positive_technique="T1110"):
         else "systemd:journal:ssh"
     )
     groups = []
-    for run_number in range(10):
+    for run_number in range(12):
         is_positive = run_number < 6
         started_at = start_base + timedelta(minutes=run_number * 5)
         completed_at = started_at + timedelta(minutes=2)
@@ -53,7 +55,24 @@ def create_labeled_samples(auditd=False, positive_technique="T1110"):
                 if is_positive
                 else "Benign SSH administration"
             ),
+            attack_name=(
+                "Controlled test scenario"
+                if is_positive
+                else f"benign_admin_workload:{run_number + 1:032x}"
+            ),
+            test_name=(
+                "controlled_test_scenario"
+                if is_positive
+                else "benign_admin_workload"
+            ),
             execution_status="completed",
+            execution_id=f"{run_number + 1:032x}" if is_positive else None,
+            evidence_status="verified" if is_positive else "pending",
+            evidence_details=(
+                {"verification_status": "verified"}
+                if is_positive
+                else None
+            ),
             started_at=started_at,
             completed_at=completed_at,
         )
@@ -67,7 +86,11 @@ def create_labeled_samples(auditd=False, positive_technique="T1110"):
                 message = (
                     f"type=EXECVE a0=useradd demo{event_number}"
                     if is_positive
-                    else f"type=EXECVE a0=whoami demo{event_number}"
+                    else (
+                        "type=SYSCALL syscall=execve success=yes "
+                        f"key=infrasecure_execve auid=1000 "
+                        f"a0=whoami event={event_number}"
+                    )
                 )
             else:
                 message = (
@@ -78,11 +101,66 @@ def create_labeled_samples(auditd=False, positive_technique="T1110"):
             journal_event = {
                 "_HOSTNAME": "fyp-linux-target",
                 "MESSAGE": message,
+                "__CURSOR": f"cursor-{run.id}-{event_number}",
+                "__REALTIME_TIMESTAMP": str(
+                    int(event_time.timestamp() * 1_000_000)
+                ),
             }
             if auditd:
                 journal_event["SYSLOG_FACILITY"] = "22"
             else:
                 journal_event["_SYSTEMD_UNIT"] = "ssh.service"
+            parsed_data = {
+                "simulation_type": (
+                    "single_ssh_auth_failure"
+                    if is_positive
+                    else "benign_admin_workload"
+                ),
+                "journal_event": journal_event,
+            }
+            if is_positive:
+                evidence_source = "auditd" if auditd else "journal"
+                parsed_data.update({
+                    "technique_id": run.technique_id,
+                    "system_id": system.id,
+                    "execution_id": run.execution_id,
+                    "event_origin": (
+                        "controlled_lab_auditd"
+                        if auditd
+                        else "controlled_lab_simulation"
+                    ),
+                    "evidence_source": evidence_source,
+                    "evidence_verification": "action_specific",
+                })
+                identity = json.dumps(
+                    {
+                        "execution_id": run.execution_id,
+                        "evidence_source": evidence_source,
+                        "event": journal_event,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                parsed_data["_splunk_event_id"] = hashlib.sha256(
+                    identity.encode("utf-8")
+                ).hexdigest()
+            else:
+                parsed_data.update({
+                    "label": "benign",
+                    "sample_type": "benign_admin_workload",
+                    "workload_id": f"{run_number + 1:032x}",
+                    "session_id": (
+                        f"{run_number * 10 + event_number + 1:032x}"
+                    ),
+                    "event_origin": (
+                        "native_auditd"
+                        if auditd
+                        else "native_systemd_journal"
+                    ),
+                    "_splunk_event_id": hashlib.sha256(
+                        journal_event["__CURSOR"].encode("utf-8")
+                    ).hexdigest(),
+                })
             sample = LogSample(
                 attack_run_id=run.id,
                 source="journald:fyp-linux-target",
@@ -93,14 +171,7 @@ def create_labeled_samples(auditd=False, positive_technique="T1110"):
                 ),
                 log_level="INFO",
                 raw_log=message,
-                parsed_data={
-                    "simulation_type": (
-                        "single_ssh_auth_failure"
-                        if is_positive
-                        else "benign_admin_workload"
-                    ),
-                    "journal_event": journal_event,
-                },
+                parsed_data=parsed_data,
                 timestamp=event_time,
             )
             db.session.add(sample)
@@ -175,7 +246,6 @@ def mock_splunk_rest(
     app.config["SPLUNK_REST_USERNAME"] = "mock-user"
     app.config["SPLUNK_REST_PASSWORD"] = "mock-password"
     app.config["SPLUNK_REST_URL"] = "https://127.0.0.1:8089"
-    app.config["SPLUNK_REST_VERIFY_SSL"] = True
 
     class MockResponse:
         def __init__(self, payload):
@@ -327,10 +397,10 @@ def test_splunk_evaluation_uses_run_holdout_and_persists_counts(
         counts = details["confusion_matrix"]
         assert evaluation.evaluation_status == "completed"
         assert evaluation.evaluated_at is not None
-        assert len(split["train_attack_run_ids"]) == 7
-        assert len(split["test_attack_run_ids"]) == 3
-        assert split["actual_train_fraction"] == 0.7
-        assert split["actual_test_fraction"] == 0.3
+        assert len(split["train_attack_run_ids"]) == 8
+        assert len(split["test_attack_run_ids"]) == 4
+        assert split["actual_train_fraction"] == pytest.approx(2 / 3)
+        assert split["actual_test_fraction"] == pytest.approx(1 / 3)
         assert rule.attack_run_id in split["train_attack_run_ids"]
         assert rule.attack_run_id not in split["test_attack_run_ids"]
         assert source_sample.id in split["train_sample_ids"]
@@ -340,10 +410,10 @@ def test_splunk_evaluation_uses_run_holdout_and_persists_counts(
             "splunk_rest_attack_run_window_holdout"
         )
         assert counts == {
-            "true_positive": 4,
+            "true_positive": 2,
             "false_positive": 2,
-            "true_negative": 1,
-            "false_negative": 2,
+            "true_negative": 0,
+            "false_negative": 0,
         }
         attack_test_windows = [
             window
@@ -363,8 +433,8 @@ def test_splunk_evaluation_uses_run_holdout_and_persists_counts(
         assert details["time_to_detect_measured"] is True
         speed_score = 1.0 - 5.0 / 60.0
         expected_confidence = (
-            0.5 * (2 / 3)
-            + 0.3 * (1 - 2 / 3)
+            0.5 * 1.0
+            + 0.3 * (1 - 1.0)
             + 0.2 * speed_score
         )
         assert evaluation.confidence_score == pytest.approx(
@@ -374,8 +444,10 @@ def test_splunk_evaluation_uses_run_holdout_and_persists_counts(
             speed_score
         )
         assert details["confidence_score_measured"] is True
-        assert len(details["windows"]) == 3
-        assert len(searches) == 6 + len(attack_test_windows)
+        assert len(details["windows"]) == 4
+        assert len(searches) == (
+            2 * len(details["windows"]) + len(attack_test_windows)
+        )
         assert all(
             window["event_count"] == 3
             and window["hit_count"] == 2
@@ -466,7 +538,7 @@ def test_speed_score_is_zero_when_mean_detection_time_exceeds_one_minute(
             "speed_score"
         ] == 0.0
         assert evaluation.confidence_score == pytest.approx(
-            0.5 * (2 / 3) + 0.3 * (1 - 2 / 3)
+            0.5 * 1.0 + 0.3 * (1 - 1.0)
         )
 
 
@@ -489,7 +561,10 @@ def test_splunk_evaluation_supports_auditd_events_with_mocked_responses(
             for window in evaluation.evaluation_details["windows"]
             if window["label"] == "attack"
         ]
-        assert len(searches) == 6 + len(attack_test_windows)
+        assert len(searches) == (
+            2 * len(evaluation.evaluation_details["windows"])
+            + len(attack_test_windows)
+        )
         assert all(
             'source="systemd:journal:auditd"' in query
             for query in searches.values()
@@ -533,7 +608,16 @@ def test_technique_baselines_use_the_same_mocked_splunk_windows(
 
         assert len(comparisons) == 2
         assert BaselineComparison.query.count() == 2
-        assert len(searches) == 6 + 2 + 2 * (3 + 2)
+        test_window_count = len(evaluation.evaluation_details["windows"])
+        attack_window_count = sum(
+            window["label"] == "attack"
+            for window in evaluation.evaluation_details["windows"]
+        )
+        assert len(searches) == (
+            2 * test_window_count
+            + attack_window_count
+            + 2 * (test_window_count + attack_window_count)
+        )
         assert evaluation.evaluation_details[
             "always_negative_sanity_check"
         ]["role"] == "sanity_check_only"
@@ -552,16 +636,16 @@ def test_technique_baselines_use_the_same_mocked_splunk_windows(
             'source="systemd:journal:auditd" '
         )
         assert splunk_style.comparison_details["confusion_matrix"] == {
-            "true_positive": 4,
+            "true_positive": 2,
             "false_positive": 2,
-            "true_negative": 1,
-            "false_negative": 2,
+            "true_negative": 0,
+            "false_negative": 0,
         }
         assert manual.comparison_details["confusion_matrix"] == {
             "true_positive": 2,
-            "false_positive": 1,
-            "true_negative": 2,
-            "false_negative": 4,
+            "false_positive": 2,
+            "true_negative": 0,
+            "false_negative": 0,
         }
         for comparison in comparisons:
             assert comparison.baseline_time_to_detect == pytest.approx(4.0)
@@ -569,7 +653,7 @@ def test_technique_baselines_use_the_same_mocked_splunk_windows(
                 "mean_seconds"
             ] == pytest.approx(4.0)
             windows = comparison.comparison_details["windows"]
-            assert len(windows) == 3
+            assert len(windows) == 4
             assert all(
                 "earliest=" in window["detection_query"]
                 and "latest=" in window["detection_query"]
@@ -644,7 +728,7 @@ def test_evaluation_rejects_mixed_journal_source_pairs(app):
         rule, _, labeled_events = create_labeled_samples(auditd=True)
         sample = db.session.get(
             LogSample,
-            labeled_events[-1]["log_sample_id"],
+            labeled_events[3]["log_sample_id"],
         )
         journal_event = dict(sample.parsed_data["journal_event"])
         journal_event.pop("SYSLOG_FACILITY")
@@ -657,7 +741,7 @@ def test_evaluation_rejects_mixed_journal_source_pairs(app):
 
         with pytest.raises(
             InvalidEvaluationDataset,
-            match="same supported journal unit/source pair",
+            match="verified action-specific attack provenance",
         ):
             EvaluationWorkflowService.evaluate_labeled_rule(
                 rule.id,
@@ -681,7 +765,7 @@ def test_evaluation_rejects_mixed_labels_within_an_attack_run(app):
 
         with pytest.raises(
             InvalidEvaluationDataset,
-            match="same label",
+            match="label conflicts with its verified run provenance",
         ):
             EvaluationWorkflowService.evaluate_labeled_rule(
                 rule.id,
@@ -697,6 +781,98 @@ def test_evaluation_rejects_duplicate_sample_ids(app):
         labeled_events.append(dict(labeled_events[0]))
 
         with pytest.raises(InvalidEvaluationDataset, match="only once"):
+            EvaluationWorkflowService.evaluate_labeled_rule(
+                rule.id,
+                labeled_events,
+            )
+
+
+def test_evaluation_rejects_duplicate_events_with_different_sample_ids(app):
+    with app.app_context():
+        rule, _, labeled_events = create_labeled_samples()
+        first_id = labeled_events[0]["log_sample_id"]
+        second_id = labeled_events[1]["log_sample_id"]
+        first = db.session.get(LogSample, first_id)
+        second = db.session.get(LogSample, second_id)
+        duplicate_journal = dict(first.parsed_data["journal_event"])
+        duplicate_journal["MESSAGE"] = (
+            second.parsed_data["journal_event"]["MESSAGE"]
+        )
+        duplicate_identity = json.dumps(
+            {
+                "execution_id": second.parsed_data["execution_id"],
+                "evidence_source": second.parsed_data["evidence_source"],
+                "event": duplicate_journal,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        second.parsed_data = {
+            **second.parsed_data,
+            "journal_event": duplicate_journal,
+            "_splunk_event_id": hashlib.sha256(
+                duplicate_identity.encode("utf-8")
+            ).hexdigest(),
+        }
+        second.raw_log = first.raw_log
+        db.session.commit()
+
+        with pytest.raises(InvalidEvaluationDataset, match="Duplicate source event"):
+            EvaluationWorkflowService.evaluate_labeled_rule(
+                rule.id,
+                labeled_events,
+            )
+
+        assert Evaluation.query.count() == 0
+
+
+def test_evaluation_requires_five_independent_runs_per_label(app):
+    with app.app_context():
+        rule, _, labeled_events = create_labeled_samples()
+        attack_run_ids = {
+            db.session.get(LogSample, item["log_sample_id"]).attack_run_id
+            for item in labeled_events
+            if item["is_positive"]
+        }
+        excluded_attack_run_ids = sorted(attack_run_ids)[-2:]
+        labeled_events = [
+            item
+            for item in labeled_events
+            if db.session.get(
+                LogSample,
+                item["log_sample_id"],
+            ).attack_run_id not in excluded_attack_run_ids
+        ]
+
+        with pytest.raises(
+            InvalidEvaluationDataset,
+            match="at least 5 independent attack and benign runs",
+        ):
+            EvaluationWorkflowService.evaluate_labeled_rule(
+                rule.id,
+                labeled_events,
+            )
+
+        assert Evaluation.query.count() == 0
+
+
+def test_evaluation_rejects_attack_labels_without_verified_provenance(app):
+    with app.app_context():
+        rule, _, labeled_events = create_labeled_samples()
+        run = db.session.get(
+            AttackRun,
+            db.session.get(
+                LogSample,
+                labeled_events[0]["log_sample_id"],
+            ).attack_run_id,
+        )
+        run.evidence_status = "execution_unverified"
+        db.session.commit()
+
+        with pytest.raises(
+            InvalidEvaluationDataset,
+            match="verified action-specific attack provenance",
+        ):
             EvaluationWorkflowService.evaluate_labeled_rule(
                 rule.id,
                 labeled_events,
@@ -766,16 +942,24 @@ def test_api_creates_splunk_backed_evaluation_and_baseline(
     assert details["evaluation_method"] == (
         "splunk_rest_attack_run_window_holdout"
     )
+    dataset_manifest = details["dataset_manifest"]
+    assert dataset_manifest["source"] == "database:log_samples"
+    assert dataset_manifest["event_count"] == len(labeled_events)
+    assert re.fullmatch(r"[0-9a-f]{64}", dataset_manifest["sha256"])
+    assert all(
+        item["ground_truth_provenance"]
+        in {"verified_attack_run", "benign_workload"}
+        for item in details["labels"]
+    )
     assert details["windows"][0]["detection_query"]
     attack_test_windows = [
         window for window in details["windows"]
         if window["label"] == "attack"
     ]
     assert len(searches) == (
-        6
+        2 * len(details["windows"])
         + len(attack_test_windows)
-        + 2 * len(details["windows"])
-        + 2 * len(attack_test_windows)
+        + 2 * (len(details["windows"]) + len(attack_test_windows))
     )
     assert len(result["baseline_comparisons"]) == 2
     assert result["always_negative_sanity_check"]["role"] == (

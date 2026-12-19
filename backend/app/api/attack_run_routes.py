@@ -4,6 +4,7 @@ import subprocess
 from datetime import datetime, timezone
 
 from flask import Blueprint, current_app, request, jsonify, url_for
+from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.extensions import db
@@ -18,6 +19,8 @@ from app.services.simulation_target_service import (
     resolve_simulation_target,
 )
 from app.services.attack_run_worker import (
+    AttackRunAlreadyClaimed,
+    _mark_worker_failure,
     run_attack_inline,
     submit_attack_run,
 )
@@ -256,6 +259,31 @@ def run_controlled_simulation():
             "recovery_id": active_recovery.id,
             "recovery": recovery_summary_to_dict(active_recovery),
         }), 409
+    unresolved_recoveries = RecoveryLog.query.filter(
+        RecoveryLog.system_id == system.id,
+        RecoveryLog.recovery_status.in_(("interrupted", "failed")),
+    ).order_by(RecoveryLog.id.desc()).all()
+    unresolved_recovery = next(
+        (
+            recovery
+            for recovery in unresolved_recoveries
+            if not (
+                isinstance(recovery.recovery_details, dict)
+                and recovery.recovery_details.get("post_restore_verified")
+                is True
+            )
+        ),
+        None,
+    )
+    if unresolved_recovery is not None:
+        return jsonify({
+            "error": (
+                "The previous VM restoration is unverified. Run force cleanup "
+                "and verify the VM before starting another simulation."
+            ),
+            "recovery_id": unresolved_recovery.id,
+            "recovery": recovery_summary_to_dict(unresolved_recovery),
+        }), 409
 
     try:
         attack_run = AttackSimulationService.prepare_attack_run(
@@ -279,6 +307,12 @@ def run_controlled_simulation():
                 scenario,
                 target.virtualbox_name,
             )
+        except AttackRunAlreadyClaimed:
+            db.session.rollback()
+            return jsonify({
+                "error": "attack_run_already_claimed",
+                "message": "The attack run is already executing or no longer pending.",
+            }), 409
         except AttackSimulationError as error:
             current_app.logger.exception(
                 "Controlled simulation failed for attack run %s",
@@ -292,27 +326,16 @@ def run_controlled_simulation():
                 "recovery_id": error.recovery_id,
                 "recovery": recovery_summary_to_dict(error.recovery),
             }), 502
-        except Exception:
+        except Exception as error:
             current_app.logger.exception(
                 "Controlled simulation worker failed for attack run %s",
                 attack_run.id,
             )
-            db.session.rollback()
-            attack_run = db.session.get(AttackRun, attack_run.id)
-            if attack_run is not None and attack_run.execution_status in {
-                "pending",
-                "running",
-            }:
-                attack_run.execution_status = "failed"
-                attack_run.failure_reason = "worker_error"
-                attack_run.evidence_status = "execution_unverified"
-                attack_run.completed_at = datetime.now(timezone.utc)
-                attack_run.evidence_details = {
-                    **(attack_run.evidence_details or {}),
-                    "verification_status": "execution_unverified",
-                    "worker_status": "crashed",
-                }
-                db.session.commit()
+            _mark_worker_failure(
+                current_app._get_current_object(),
+                attack_run.id,
+                error,
+            )
             return api_error(
                 "simulation_failed",
                 "The controlled simulation could not be completed.",
@@ -345,17 +368,14 @@ def run_controlled_simulation():
             scenario,
             target.virtualbox_name,
         )
-    except RuntimeError:
-        attack_run.execution_status = "failed"
-        attack_run.failure_reason = "worker_error"
-        attack_run.completed_at = datetime.now(timezone.utc)
-        attack_run.evidence_status = "execution_unverified"
-        attack_run.evidence_details = {
-            **(attack_run.evidence_details or {}),
-            "verification_status": "execution_unverified",
-            "worker_status": "unavailable",
-        }
-        db.session.commit()
+    except RuntimeError as error:
+        db.session.rollback()
+        _mark_worker_failure(
+            app,
+            attack_run.id,
+            error,
+            worker_status="unavailable",
+        )
         return api_error(
             "attack_run_worker_unavailable",
             "The controlled simulation worker is unavailable.",
@@ -418,6 +438,18 @@ def get_attack_run_status(attack_run_id):
     "/system/<int:system_id>/force-cleanup", methods=["POST"]
 )
 def force_cleanup_vm(system_id):
+    try:
+        remote_address = ipaddress.ip_address(request.remote_addr)
+    except (TypeError, ValueError):
+        return jsonify({
+            "error": "Recovery is available only to local clients",
+        }), 403
+
+    if not remote_address.is_loopback:
+        return jsonify({
+            "error": "Recovery is available only to local clients",
+        }), 403
+
     system = db.session.get(System, system_id)
 
     if system is None:
@@ -432,16 +464,85 @@ def force_cleanup_vm(system_id):
             403,
         )
 
-    stuck_recovery = RecoveryLog.query.filter_by(
+    active_recovery = RecoveryLog.query.filter_by(
         system_id=system.id,
         recovery_status="running",
     ).order_by(RecoveryLog.started_at.desc()).first()
+    if active_recovery is not None:
+        return jsonify({
+            "error": (
+                "A recovery operation is already running for this system."
+            ),
+            "recovery_id": active_recovery.id,
+        }), 409
+
+    failed_recoveries = RecoveryLog.query.filter(
+        RecoveryLog.system_id == system.id,
+        RecoveryLog.recovery_type == "ATTACK_SIMULATION_SNAPSHOT",
+        RecoveryLog.recovery_status.in_(("interrupted", "failed")),
+    ).order_by(RecoveryLog.id.desc()).all()
+    stuck_recovery = next(
+        (
+            recovery
+            for recovery in failed_recoveries
+            if not (
+                isinstance(recovery.recovery_details, dict)
+                and recovery.recovery_details.get("post_restore_verified")
+                is True
+            )
+        ),
+        None,
+    )
 
     if stuck_recovery is None:
         return jsonify({
             "message": "No stuck recovery found for this system.",
             "cleaned_up": False,
         }), 200
+
+    prior_status = stuck_recovery.recovery_status
+    details = dict(stuck_recovery.recovery_details or {})
+    details["force_cleanup"] = {
+        "status": "running",
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "previous_status": prior_status,
+    }
+    try:
+        claim = db.session.execute(
+            update(RecoveryLog)
+            .where(
+                RecoveryLog.id == stuck_recovery.id,
+                RecoveryLog.recovery_status == prior_status,
+            )
+            .values(
+                recovery_status="running",
+                started_at=datetime.now(timezone.utc),
+                completed_at=None,
+                recovery_details=details,
+            )
+        )
+        if claim.rowcount != 1:
+            db.session.rollback()
+            return jsonify({
+                "error": "The recovery operation was claimed by another worker.",
+            }), 409
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({
+            "error": "Another recovery operation is already running.",
+        }), 409
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception(
+            "Could not claim force cleanup for system %s",
+            system_id,
+        )
+        return api_error(
+            "force_cleanup_claim_failed",
+            "Force cleanup could not be claimed. Check recovery state.",
+            500,
+        )
 
     try:
         AttackRunSnapshotService._restore_snapshot(
@@ -485,20 +586,59 @@ def force_cleanup_vm(system_id):
         current_app.logger.exception(
             "Force cleanup failed for system %s", system_id
         )
+        db.session.rollback()
+        stuck_recovery = db.session.get(RecoveryLog, stuck_recovery.id)
+        if stuck_recovery is not None:
+            details = dict(stuck_recovery.recovery_details or {})
+            details["force_cleanup"] = {
+                "status": "failed",
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+                "previous_status": prior_status,
+                "post_restore_verified": False,
+            }
+            stuck_recovery.recovery_details = details
+            stuck_recovery.recovery_status = "failed"
+            stuck_recovery.completed_at = datetime.now(timezone.utc)
+            try:
+                db.session.commit()
+            except SQLAlchemyError:
+                db.session.rollback()
+                current_app.logger.exception(
+                    "Could not record force-cleanup failure for recovery %s",
+                    stuck_recovery.id,
+                )
         return api_error(
             "force_cleanup_failed",
             "Force cleanup could not complete. Check VirtualBox/Vagrant state manually.",
             502,
         )
 
-    stuck_recovery.recovery_status = "failed"
+    stuck_recovery.recovery_status = "completed"
     stuck_recovery.completed_at = datetime.now(timezone.utc)
     details = dict(stuck_recovery.recovery_details or {})
+    details["force_cleanup"] = {
+        "status": "completed",
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "previous_status": prior_status,
+        "post_restore_verified": True,
+    }
     details["restoration_executed"] = True
-    details["post_restore_verified"] = False
+    details["post_restore_verified"] = True
     details["force_cleaned_up"] = True
     stuck_recovery.recovery_details = details
-    db.session.commit()
+    try:
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception(
+            "Could not persist force-cleanup completion for recovery %s",
+            stuck_recovery.id,
+        )
+        return api_error(
+            "force_cleanup_persistence_failed",
+            "The VM restoration was attempted, but its result could not be recorded.",
+            500,
+        )
 
     return jsonify({
         "message": "Force cleanup completed. The VM was restored to its original power state.",

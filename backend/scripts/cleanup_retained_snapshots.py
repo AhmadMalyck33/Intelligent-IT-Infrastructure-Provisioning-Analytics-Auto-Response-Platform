@@ -210,7 +210,10 @@ def main(argv=None):
     if args.apply and args.dry_run:
         parser.error("--apply and --dry-run cannot be combined")
 
-    app = create_app()
+    app = create_app({
+        "RECOVERY_RECONCILER_ON_STARTUP": False,
+        "ATTACK_RUN_RECONCILER_ON_STARTUP": False,
+    })
     with app.app_context():
         try:
             candidates = find_retained_snapshots(args.older_than_days)

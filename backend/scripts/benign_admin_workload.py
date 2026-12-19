@@ -399,7 +399,11 @@ def main(argv=None):
     if not executable:
         raise WorkloadError("Vagrant executable was not found.")
 
-    app = create_app({"INFRASECURE_API_KEY": api_key})
+    app = create_app({
+        "INFRASECURE_API_KEY": api_key,
+        "RECOVERY_RECONCILER_ON_STARTUP": False,
+        "ATTACK_RUN_RECONCILER_ON_STARTUP": False,
+    })
     with app.app_context():
         system = db.session.get(System, args.system_id)
         target = BenignWorkloadService.resolve_target(system)

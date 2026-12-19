@@ -2,7 +2,7 @@
 import pytest
 
 from app.extensions import db
-from app.models import System, AttackRun
+from app.models import System, AttackRun, RecoveryLog
 
 
 def create_test_data():
@@ -360,6 +360,7 @@ def test_update_recovery_to_completed_sets_timestamp(client):
         {"recovery_status": "completed"},
         {"completed_at": "2026-12-03T00:00:00Z"},
         {"recovery_details": {"restoration_executed": True}},
+        {"recovery_details": {"post_restore_verified": True}},
     ],
 )
 def test_generic_api_cannot_claim_a_snapshot_was_restored(client, claim):
@@ -367,6 +368,54 @@ def test_generic_api_cannot_claim_a_snapshot_was_restored(client, claim):
 
     assert response.status_code == 400
     assert "verified recovery executor" in response.get_json()["error"]
+
+
+def test_generic_api_cannot_claim_post_restore_verification(client):
+    create_response, _ = create_test_recovery(client)
+    recovery_id = create_response.get_json()["recovery"]["id"]
+    with client.application.app_context():
+        recovery = db.session.get(RecoveryLog, recovery_id)
+        recovery.recovery_status = "failed"
+        recovery.recovery_details = {"post_restore_verified": False}
+        db.session.commit()
+
+    response = client.put(
+        f"/api/recovery/{recovery_id}",
+        json={
+            "recovery_details": {
+                "restoration_executed": False,
+                "post_restore_verified": True,
+            },
+        },
+    )
+
+    assert response.status_code == 400
+    assert "verified recovery executor" in response.get_json()["error"]
+    with client.application.app_context():
+        recovery = db.session.get(RecoveryLog, recovery_id)
+        assert recovery.recovery_status == "failed"
+        assert recovery.recovery_details["post_restore_verified"] is False
+
+
+def test_generic_api_cannot_reset_failed_recovery_to_pending(client):
+    create_response, _ = create_test_recovery(client)
+    recovery_id = create_response.get_json()["recovery"]["id"]
+    with client.application.app_context():
+        recovery = db.session.get(RecoveryLog, recovery_id)
+        recovery.recovery_status = "failed"
+        db.session.commit()
+
+    response = client.put(
+        f"/api/recovery/{recovery_id}",
+        json={"recovery_status": "pending"},
+    )
+
+    assert response.status_code == 400
+    assert "verified recovery executor" in response.get_json()["error"]
+    with client.application.app_context():
+        assert db.session.get(
+            RecoveryLog, recovery_id
+        ).recovery_status == "failed"
 
 
 def test_update_recovery_with_mismatched_system(client):

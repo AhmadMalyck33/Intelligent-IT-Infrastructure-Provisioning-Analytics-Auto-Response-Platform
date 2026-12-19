@@ -17,10 +17,13 @@ def test_postgres_migrations_match_models(tmp_path):
     report_directory.mkdir(parents=True, exist_ok=True)
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(backend_directory)
-    environment.setdefault("SECRET_KEY", "integration-test-secret-key")
+    environment.setdefault(
+        "SECRET_KEY",
+        "integration-test-secret-key-with-at-least-32-characters",
+    )
     environment.setdefault(
         "INFRASECURE_API_KEY",
-        "integration-test-api-key",
+        "integration-test-api-key-with-at-least-32-characters",
     )
 
     commands = (

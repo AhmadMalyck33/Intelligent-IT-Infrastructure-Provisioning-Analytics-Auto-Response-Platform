@@ -17,9 +17,12 @@ AI model.
   `systemd:journal:auditd`; auditd is identified by `SYSLOG_FACILITY=22`.
 - Every labeled sample's `AttackRun` must be completed and have valid start
   and end timestamps; the sample timestamp must fall inside that run.
-- Each run must have one consistent label. The dataset must include at least
-  two attack runs and two benign runs, with the rule's source event included
-  in its training partition.
+- Each run must have one consistent, evidence-backed label. Attack labels
+  require completed verified scenario evidence; benign labels require
+  validated benign-workload provenance. Caller-provided label reasons are not
+  ground truth. The dataset must include at least five independent attack runs
+  and five benign runs, with the rule's source event included in its training
+  partition.
 - Run windows must not overlap. This prevents events from the source/training
   run from entering a held-out query window.
 - Splunk REST credentials and TLS verification must be configured. A failed
@@ -32,7 +35,7 @@ AI model.
 
 The **Evaluation & Comparison** page has a **Run held-out evaluation** control
 for Splunk-validated rules. It assembles compatible labeled run groups from
-saved lab evidence and stays disabled until at least two attack and two
+saved lab evidence and stays disabled until at least five attack and five
 explicit benign groups are available. Starting an evaluation requires a
 separate confirmation; AI analysis and attack simulations never start one
 automatically. The backend remains authoritative and reports dataset or
@@ -51,9 +54,9 @@ journal source as that rule. The benign collector supports the legacy Vagrant
 target at `192.168.56.30` and only the verified managed `target05` VM at
 `192.168.56.34`. For target05, it confirms the registered VirtualBox UUID,
 running state, guest hostname, address, and SSH service before collecting.
-It does not start a stopped VM. From the repository root, run it twice with
-the selected target's registered system ID to create two separate benign run
-groups:
+it does not start a stopped VM. From the repository root, run it once for each
+of five separate benign run groups using the selected target's registered
+system ID:
 
 ```powershell
 python backend\scripts\benign_admin_workload.py --system-id 3 --duration-seconds 90 --sessions 3 --minimum-events 1
@@ -64,11 +67,12 @@ Each invocation runs only bounded routine administration and stores genuine
 journal events that pass the benign-event checks. If the selected rule uses a
 different target, those benign runs are incompatible; do not combine data
 from different lab systems. Managed targets other than target05 remain
-unsupported.
+unsupported. Multiple samples from one benign run do not satisfy the
+independent-run minimum.
 
 Start the backend from `backend`. Retrieve IDs from `GET /api/ai-rules/` and
-`GET /api/log-samples/`, then submit each sample with its run-level label and
-reason to `POST /api/evaluations/run-labeled`:
+`GET /api/log-samples/`, then submit each sample with its run-level label to
+`POST /api/evaluations/run-labeled`:
 
 ```json
 {
@@ -76,21 +80,19 @@ reason to `POST /api/evaluations/run-labeled`:
   "labeled_events": [
     {
       "log_sample_id": 5,
-      "is_positive": true,
-      "label_reason": "SSH journal event records an invalid-user attempt."
+      "is_positive": true
     },
     {
       "log_sample_id": 6,
-      "is_positive": false,
-      "label_reason": "Routine successful SSH login from a benign workload."
+      "is_positive": false
     }
   ]
 }
 ```
 
 This is only a payload-shape example, not a sufficient dataset. Include the
-source event and all labeled samples from at least two completed attack
-runs and two completed benign runs. Give every sample from the same
+source event and all labeled samples from at least five completed attack
+runs and five completed benign runs. Give every sample from the same
 `attack_run_id` the same label. The rule's source run is always held in the
 training partition; its source event is never searched as test data.
 
@@ -144,6 +146,10 @@ speed_score = max(0, 1 - mean_time_to_detect_seconds / 60)
 
 The workflow records the weights, inputs, speed score, per-attack-window
 timestamps/delays, and any missing-data reasons in `evaluation_details`.
+
+Confusion counts use one classification outcome per independent held-out run
+window (`hit_count > 0` is detected); event and hit totals remain diagnostic
+counts, not additional independent observations.
 
 The SPL time picker is bounded to the run, then `_time` is filtered against
 the exact UTC start/end timestamps. For a held-out attack run, rule hits and
@@ -206,6 +212,14 @@ python backend/scripts/evaluate_grouped_windows.py `
   --dry-run
 ```
 
+The input must be registered in `training/dataset_manifest.json`. A measured
+evaluation requires a `REAL lab` manifest source, explicit structured
+ground-truth provenance for every row, and intact dataset hash/row-count
+metadata. `SYNTHETIC` inputs are accepted only with `--dry-run`, which validates
+the data and writes a validation-only report without querying Splunk. Reports
+include the input dataset ID, manifest reference, dataset SHA-256, and manifest
+SHA-256.
+
 Preflight requires at least five independent attack runs and five benign
 workload runs for every technique, with the selected rule's host and source.
 It uses the existing deterministic 70/30 run-grouped split and pins each AI
@@ -247,8 +261,9 @@ their individual APIs. A pipeline PASS is not a detection-accuracy verdict.
 
 The runner's read-only preflight requires an active `lab` system in
 `192.168.56.0/24`, a loopback API URL, one independent completed verified
-attack sample for the selected technique, and at least two independent
+attack sample for the selected technique, and at least five independent
 completed benign workload samples for that same system and journal source.
+The requested simulations must bring the attack set to at least five runs.
 The evaluation service's other constraints still apply, including usable
 non-overlapping run windows and the rule source event remaining out of test.
 The runner carries forward each newly generated attack group for subsequent
@@ -263,15 +278,21 @@ $systemId = [int](Read-Host "Active allowlisted lab system ID")
 $attackSampleId = [int](Read-Host "Verified attack sample ID")
 $benignSampleId1 = [int](Read-Host "First independent benign sample ID")
 $benignSampleId2 = [int](Read-Host "Second independent benign sample ID")
+$benignSampleId3 = [int](Read-Host "Third independent benign sample ID")
+$benignSampleId4 = [int](Read-Host "Fourth independent benign sample ID")
+$benignSampleId5 = [int](Read-Host "Fifth independent benign sample ID")
 $python = ".\backend\.venv\Scripts\python.exe"
 
 & $python .\backend\scripts\run_technique_pipeline.py `
   --system-id $systemId `
   --technique T1059.004 `
-  --runs 3 `
+  --runs 4 `
   --attack-log-sample-id $attackSampleId `
   --benign-log-sample-id $benignSampleId1 `
   --benign-log-sample-id $benignSampleId2 `
+  --benign-log-sample-id $benignSampleId3 `
+  --benign-log-sample-id $benignSampleId4 `
+  --benign-log-sample-id $benignSampleId5 `
   --output-dir ".\reports\pipeline-preflight"
 ```
 

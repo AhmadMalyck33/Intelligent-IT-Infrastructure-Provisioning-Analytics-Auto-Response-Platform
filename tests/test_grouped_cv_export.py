@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import json
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -29,11 +30,68 @@ def make_run(**overrides):
         "attack_name": "Safe shell command telemetry",
         "test_name": "test_safe_shell_telemetry",
         "execution_status": "completed",
+        "execution_id": f"{41:032x}",
+        "evidence_status": "verified",
+        "evidence_details": {"verification_status": "verified"},
+        "log_samples": [],
         "started_at": datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc),
         "completed_at": datetime(2026, 12, 8, 10, 1, tzinfo=timezone.utc),
     }
     values.update(overrides)
-    return SimpleNamespace(**values)
+    run = SimpleNamespace(**values)
+    is_benign = str(run.technique_id).upper() == "BENIGN"
+    event = {
+        "__CURSOR": f"cursor-{run.id}",
+        "_HOSTNAME": "fyp-linux-target",
+        "_SYSTEMD_UNIT": "ssh.service",
+        "MESSAGE": (
+            "Accepted publickey for vagrant from 192.168.56.1"
+            if is_benign
+            else "verified controlled action"
+        ),
+    }
+    if is_benign:
+        workload_id = str(run.attack_name).split(":", 1)[-1]
+        parsed_data = {
+            "label": "benign",
+            "sample_type": "benign_admin_workload",
+            "workload_id": workload_id,
+            "session_id": f"{run.id:032x}",
+            "event_origin": "native_systemd_journal",
+            "_splunk_event_id": hashlib.sha256(
+                event["__CURSOR"].encode("utf-8")
+            ).hexdigest(),
+            "journal_event": event,
+        }
+    else:
+        event_identity = json.dumps(
+            {
+                "execution_id": run.execution_id,
+                "evidence_source": "journal",
+                "event": event,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        parsed_data = {
+            "technique_id": run.technique_id,
+            "execution_id": run.execution_id,
+            "system_id": run.system_id,
+            "event_origin": "controlled_lab_simulation",
+            "evidence_source": "journal",
+            "evidence_verification": "action_specific",
+            "_splunk_event_id": hashlib.sha256(
+                event_identity.encode("utf-8")
+            ).hexdigest(),
+            "journal_event": event,
+        }
+    run.log_samples = [
+        SimpleNamespace(
+            id=run.id,
+            parsed_data=parsed_data,
+        ),
+    ]
+    return run
 
 
 def make_system(**overrides):
@@ -62,7 +120,7 @@ def test_provenance_label_ignores_model_or_sample_label_fields():
         id=42,
         technique_id="BENIGN",
         technique_name="Benign administrative activity",
-        attack_name="benign_admin_workload:abc",
+        attack_name=f"benign_admin_workload:{'a' * 32}",
         test_name="benign_admin_workload",
         parsed_label="attack",
         predicted_detected=True,
@@ -90,6 +148,15 @@ def test_run_window_requires_completed_timestamped_lab_run():
                     2026, 12, 8, 10, 0, tzinfo=timezone.utc
                 ),
             ),
+            make_system(),
+            SimpleNamespace(),
+        )
+
+
+def test_attack_provenance_requires_verified_action_specific_evidence():
+    with pytest.raises(EXPORT.ExportError, match="verified event samples"):
+        EXPORT.make_run_window(
+            make_run(evidence_status="execution_unverified"),
             make_system(),
             SimpleNamespace(),
         )
@@ -186,6 +253,15 @@ def test_export_records_keep_raw_text_and_provenance_label():
         "category": "T1059.004",
         "technique_id": "T1059.004",
         "provenance": "attack_run",
+        "ground_truth_provenance": {
+            "kind": "verified_attack_run",
+            "execution_status": "completed",
+            "evidence_status": "verified",
+            "technique_id": "T1059.004",
+            "execution_id": f"{41:032x}",
+            "evidence_verification": "action_specific",
+            "evidence_sample_ids": [41],
+        },
         "scenario_markers": [
             "safe shell command telemetry",
             "t1059.004",
@@ -247,7 +323,7 @@ def test_leak_check_identifies_attack_only_markers():
         id=42,
         technique_id="BENIGN",
         technique_name="Benign administrative activity",
-        attack_name="benign_admin_workload:abc",
+        attack_name=f"benign_admin_workload:{'a' * 32}",
         test_name="benign_admin_workload",
     ))
     counts, comparison = EXPORT.summarize_leaks(
@@ -414,7 +490,7 @@ def test_pilot_mode_reports_both_labels_without_writing_an_export(
         id=42,
         technique_id="BENIGN",
         technique_name="Benign administrative activity",
-        attack_name="benign_admin_workload:abc",
+        attack_name=f"benign_admin_workload:{'a' * 32}",
         test_name="benign_admin_workload",
         started_at=datetime(
             2026, 12, 8, 10, 2, tzinfo=timezone.utc
@@ -451,7 +527,7 @@ def test_pilot_mode_reports_both_labels_without_writing_an_export(
     monkeypatch.setattr(
         EXPORT,
         "create_app",
-        lambda: SimpleNamespace(app_context=nullcontext),
+        lambda _config=None: SimpleNamespace(app_context=nullcontext),
     )
     monkeypatch.setattr(
         EXPORT,

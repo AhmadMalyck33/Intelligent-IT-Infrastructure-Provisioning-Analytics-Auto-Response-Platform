@@ -29,8 +29,8 @@ def test_provisioning_preflight_script_has_required_hard_stops() -> None:
     assert "$memoryCapacity" in text
     assert "$plannedCount" in text
     assert "Register-ManagedSystem" in text
-    assert " list vms " in text
-    assert "list systemproperties" in text
+    assert '"list", "vms"' in text
+    assert '"list", "systemproperties"' in text
     assert "$virtualBoxMachineFolder" in text
     assert "Test-Path -LiteralPath $expectedVmDirectory" in text
     assert "$directoryConflicts" in text
@@ -55,8 +55,16 @@ def test_provisioning_preflight_script_has_required_hard_stops() -> None:
     assert "New-RecoveryBaselineSnapshot" in text
     assert "recovery_baseline_snapshot_uuid" in text
     assert "Test-InfraSecureVmCreatedThisRun" in text
+    assert "Resolve-InfraSecureManagedSystem" in text
+    assert "elseif (-not $RegisterExisting)" not in text
     assert '@("destroy", "-f", $machineName)' in text
     assert "-Attempt $attempt" in text
+    assert "provisioning-logs/reconcile" in text
+    assert '"vm-resume"' in text
+    assert "activeProvisioningStages" in text
+    assert "Invoke-InfraSecureNativeCommand" in text
+    assert "-TimeoutSeconds 1800" in text
+    assert "CleanupSkippedAfterTimeout" in text
 
 
 def test_provisioning_preflight_is_explicitly_selected_and_logged() -> None:
@@ -78,9 +86,15 @@ def test_new_vm_test_password_is_prompted_and_not_embedded() -> None:
     assert '-AsSecureString' in text
     assert 'test:$passwordText' in text
     assert 'test_user_password_set' in text
-    assert '$process.StandardInput.NewLine = "`n"' in text
-    assert '$processInfo.RedirectStandardError = $true' in text
-    assert '$processInfo.RedirectStandardOutput = $true' in text
+    helper_text = (
+        ROOT
+        / "infrastructure"
+        / "multi-machine"
+        / "ProvisioningHelpers.psm1"
+    ).read_text(encoding="utf-8")
+    assert '$startInfo.RedirectStandardError = $true' in helper_text
+    assert '$startInfo.RedirectStandardOutput = $true' in helper_text
+    assert '$process.StandardInput.NewLine = "`n"' in helper_text
     assert '& $Executable @Arguments' not in text
     assert 'useradd --create-home --user-group --shell /bin/bash test' in vagrantfile
     assert 'gpasswd --delete test sudo' in vagrantfile
@@ -135,10 +149,24 @@ def test_ansible_guest_verification_precedes_baseline_snapshot_and_registration(
 
     assert ansible_step < guest_verification < snapshot_step < registration
     assert '@("halt", $MachineName)' in text
-    assert '$vmName take' in text
+    assert '"take"' in text
     assert '@("up", $MachineName, "--no-provision")' in text
     assert 'recovery_baseline_snapshot_uuid' in text
     assert 'install -m 0600 -- "$source_key"' in text
     assert 'trap \'rm -rf -- "$work_dir"\' EXIT' in text
     assert 'StrictHostKeyChecking=yes' in text
     assert 'StrictHostKeyChecking=accept-new' not in text
+    assert "Test-InfraSecureVmResumableState" in text
+    register_existing = text.index(
+        "if ($RegisterExisting) {",
+        text.index('Add-ProvisioningLog $logHost "preflight" "succeeded"'),
+    )
+    baseline_creation = text.index(
+        'Add-ProvisioningLog $machineName "recovery-baseline" "started"',
+        register_existing,
+    )
+    existing_registration = text.index(
+        "$systemId = Register-ManagedSystem",
+        register_existing,
+    )
+    assert baseline_creation < existing_registration

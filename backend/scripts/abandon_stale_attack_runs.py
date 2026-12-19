@@ -3,7 +3,10 @@
 
 import argparse
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
+
+from sqlalchemy.exc import SQLAlchemyError
 
 
 BACKEND_PATH = Path(__file__).resolve().parents[1]
@@ -12,7 +15,7 @@ if str(BACKEND_PATH) not in sys.path:
 
 from app import create_app
 from app.extensions import db
-from app.models import AttackRun, LogSample
+from app.models import AttackRun, LogSample, RecoveryLog
 from app.services.recovery_reconciler import reconcile_stale_recoveries
 
 
@@ -110,7 +113,10 @@ def main(argv=None):
     if len(args.run_id) != len(set(args.run_id)):
         parser.error("--run-id values must be unique")
 
-    app = create_app()
+    app = create_app({
+        "RECOVERY_RECONCILER_ON_STARTUP": False,
+        "ATTACK_RUN_RECONCILER_ON_STARTUP": False,
+    })
     with app.app_context():
         planned = []
         for run_id in args.run_id:
@@ -140,6 +146,19 @@ def main(argv=None):
             f"{reconciliation['reconciled_count']} related stale recovery "
             "record(s); no VM restore or snapshot deletion was performed."
         )
+        selected_system_ids = {run.system_id for run, _reason in planned}
+        active_recoveries = RecoveryLog.query.filter(
+            RecoveryLog.system_id.in_(selected_system_ids),
+            RecoveryLog.recovery_status == "running",
+        ).all()
+        if active_recoveries:
+            print(
+                "error: at least one selected system still has a running "
+                "recovery; no attack-run status was changed.",
+                file=sys.stderr,
+            )
+            db.session.rollback()
+            return 1
 
         for run, reason in planned:
             reason_line = f"[Abandoned disposition] {reason}"
@@ -150,8 +169,32 @@ def main(argv=None):
                     if existing_description else reason_line
                 )
             run.execution_status = "abandoned"
+            run.failure_reason = "abandoned_before_execution"
+            run.evidence_status = "execution_unverified"
+            run.completed_at = datetime.now(timezone.utc)
+            details = dict(run.evidence_details or {})
+            details.update({
+                "verification_status": "execution_unverified",
+                "worker_status": "abandoned",
+                "missing_evidence_reasons": [
+                    "operation_abandoned_before_execution",
+                ],
+                "reconciliation": {
+                    "reconciled_at": datetime.now(timezone.utc).isoformat(),
+                    "reason": "explicit_stale_run_abandonment",
+                },
+            })
+            run.evidence_details = details
 
-        db.session.commit()
+        try:
+            db.session.commit()
+        except SQLAlchemyError as error:
+            db.session.rollback()
+            print(
+                f"error: could not record stale-run abandonment: {error}",
+                file=sys.stderr,
+            )
+            return 1
         print(
             f"Updated {len(planned)} reviewed run statuses; "
             "no rows were deleted."

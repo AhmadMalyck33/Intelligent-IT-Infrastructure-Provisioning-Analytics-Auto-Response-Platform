@@ -1,3 +1,4 @@
+import hashlib
 import json
 import ipaddress
 import math
@@ -20,6 +21,7 @@ from app.models import (
     System,
 )
 from app.services.splunk_service import SplunkService
+from app.services.benign_workload_service import BenignWorkloadService
 
 
 class InvalidEvaluationDataset(ValueError):
@@ -53,6 +55,9 @@ class EvaluationWorkflowService:
     CONFIDENCE_SPECIFICITY_WEIGHT = 0.3
     CONFIDENCE_SPEED_WEIGHT = 0.2
     SPEED_REFERENCE_SECONDS = 60.0
+    MIN_RUNS_PER_LABEL = 5
+    TECHNIQUE_ID_PATTERN = re.compile(r"T[0-9]{4}(?:\.[0-9]{3})?\Z")
+    EVENT_ID_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 
     @classmethod
     def _metrics(cls, true_positive, false_positive, true_negative, false_negative):
@@ -174,6 +179,10 @@ class EvaluationWorkflowService:
             raise InvalidEvaluationDataset(
                 f"Log sample {sample_id} has an invalid host identifier"
             )
+        if sample.source != f"journald:{host}":
+            raise InvalidEvaluationDataset(
+                f"Log sample {sample_id} source does not match its journal host"
+            )
 
         return {
             "sample": sample,
@@ -187,6 +196,107 @@ class EvaluationWorkflowService:
             "run": run,
             "system": system,
         }
+
+    @classmethod
+    def _validated_ground_truth(cls, event):
+        run = event["run"]
+        parsed = event["parsed"]
+        journal = event["journal"]
+        technique_id = str(run.technique_id or "").upper()
+
+        if technique_id == "BENIGN":
+            workload_id = str(run.attack_name or "").removeprefix(
+                "benign_admin_workload:"
+            )
+            sample_workload_id = parsed.get("workload_id")
+            session_id = parsed.get("session_id")
+            expected_origin = (
+                "native_auditd"
+                if str(journal.get("SYSLOG_FACILITY", "")) == "22"
+                else "native_systemd_journal"
+            )
+            cursor = journal.get("__CURSOR")
+            expected_event_id = (
+                hashlib.sha256(cursor.encode("utf-8")).hexdigest()
+                if isinstance(cursor, str) and cursor
+                else None
+            )
+            if (
+                run.test_name != "benign_admin_workload"
+                or not re.fullmatch(r"[0-9a-f]{32}", workload_id)
+                or sample_workload_id != workload_id
+                or not isinstance(session_id, str)
+                or re.fullmatch(r"[0-9a-f]{32}", session_id) is None
+                or parsed.get("label") != "benign"
+                or parsed.get("sample_type") != "benign_admin_workload"
+                or parsed.get("event_origin") != expected_origin
+                or not BenignWorkloadService.is_benign_event(journal)
+                or parsed.get("_splunk_event_id") != expected_event_id
+            ):
+                raise InvalidEvaluationDataset(
+                    f"Log sample {event['sample'].id} lacks verified benign "
+                    "workload provenance"
+                )
+            return "benign_workload"
+
+        verification = run.evidence_details
+        expected_origin = (
+            "controlled_lab_auditd"
+            if str(journal.get("SYSLOG_FACILITY", "")) == "22"
+            else "controlled_lab_simulation"
+        )
+        evidence_source = parsed.get("evidence_source")
+        execution_id = parsed.get("execution_id")
+        event_identity = json.dumps(
+            {
+                "execution_id": execution_id,
+                "evidence_source": evidence_source,
+                "event": journal,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        expected_event_id = hashlib.sha256(
+            event_identity.encode("utf-8")
+        ).hexdigest()
+        if (
+            cls.TECHNIQUE_ID_PATTERN.fullmatch(technique_id) is None
+            or run.evidence_status != "verified"
+            or not isinstance(verification, dict)
+            or verification.get("verification_status") != "verified"
+            or parsed.get("technique_id") != technique_id
+            or parsed.get("event_origin") != expected_origin
+            or parsed.get("evidence_verification") != "action_specific"
+            or evidence_source not in {"journal", "auditd"}
+            or (evidence_source == "auditd") != (expected_origin.endswith("auditd"))
+            or not isinstance(execution_id, str)
+            or execution_id != run.execution_id
+            or parsed.get("system_id") != run.system_id
+            or parsed.get("_splunk_event_id") != expected_event_id
+        ):
+            raise InvalidEvaluationDataset(
+                f"Log sample {event['sample'].id} lacks verified "
+                "action-specific attack provenance"
+            )
+        return "verified_attack_run"
+
+    @classmethod
+    def _event_identity(cls, event):
+        journal = event["journal"]
+        cursor = journal.get("__CURSOR")
+        if isinstance(cursor, str) and cursor:
+            identity = f"cursor:{cursor}"
+        else:
+            event_id = event["parsed"].get("_splunk_event_id")
+            if (
+                not isinstance(event_id, str)
+                or cls.EVENT_ID_PATTERN.fullmatch(event_id) is None
+            ):
+                raise InvalidEvaluationDataset(
+                    f"Log sample {event['sample'].id} has no stable event identity"
+                )
+            identity = f"splunk:{event_id}"
+        return f'{event["host"]}|{event["splunk_source"]}|{identity}'
 
     @classmethod
     def _validate_rule(cls, rule):
@@ -226,6 +336,7 @@ class EvaluationWorkflowService:
                 "The AI rule has no source event to exclude from its test split"
             )
         source = cls._load_lab_journal_sample(source_id)
+        source["event_identity"] = cls._event_identity(source)
         if source["sample"].attack_run_id != rule.attack_run_id:
             raise InvalidEvaluationDataset(
                 "The AI rule and its source event belong to different runs"
@@ -263,10 +374,14 @@ class EvaluationWorkflowService:
             )
             for label in (False, True)
         }
-        if any(len(run_ids) < 2 for run_ids in run_ids_by_label.values()):
+        if any(
+            len(run_ids) < cls.MIN_RUNS_PER_LABEL
+            for run_ids in run_ids_by_label.values()
+        ):
             raise InvalidEvaluationDataset(
-                "The grouped train/test split requires at least two "
-                "attack runs in each label class"
+                "The grouped train/test split requires at least "
+                f"{cls.MIN_RUNS_PER_LABEL} independent attack and benign "
+                "runs each"
             )
 
         run_count = len(groups)
@@ -534,13 +649,13 @@ class EvaluationWorkflowService:
                     "Splunk baseline hit count exceeded the window event count"
                 )
 
-            missed_count = total_count - hit_count
+            detected = hit_count > 0
             if group["is_positive"]:
-                true_positive += hit_count
-                false_negative += missed_count
+                true_positive += int(detected)
+                false_negative += int(not detected)
             else:
-                false_positive += hit_count
-                true_negative += missed_count
+                false_positive += int(detected)
+                true_negative += int(not detected)
 
             baseline_window = {
                 "attack_run_id": run_id,
@@ -549,7 +664,8 @@ class EvaluationWorkflowService:
                 "completed_at": completed_at.isoformat(),
                 "event_count": total_count,
                 "hit_count": hit_count,
-                "miss_count": missed_count,
+                "miss_count": total_count - hit_count,
+                "detected": detected,
                 "detection_query": detection_query,
             }
             if group["is_positive"]:
@@ -573,6 +689,11 @@ class EvaluationWorkflowService:
                         "reason": reason,
                     })
                 else:
+                    if hit_count == 0:
+                        raise SplunkEvaluationError(
+                            "Splunk returned a baseline timestamp without "
+                            "a matching event count"
+                        )
                     start_epoch = started_at.timestamp()
                     end_epoch = completed_at.timestamp()
                     if not start_epoch <= first_detection_epoch <= end_epoch:
@@ -817,10 +938,9 @@ class EvaluationWorkflowService:
             or rule_id <= 0
         ):
             raise InvalidEvaluationDataset("ai_rule_id must be a positive integer")
-        if not isinstance(labeled_events, list) or len(labeled_events) < 4:
+        if not isinstance(labeled_events, list) or not labeled_events:
             raise InvalidEvaluationDataset(
-                "At least four labeled samples across positive and negative "
-                "attack runs are required"
+                "At least one explicitly labeled lab journal sample is required"
             )
 
         rule = db.session.get(AIRule, rule_id)
@@ -829,6 +949,8 @@ class EvaluationWorkflowService:
         source, phrase, index_name = cls._validate_rule(rule)
 
         seen_ids = set()
+        seen_event_identities = set()
+        seen_event_hashes = set()
         groups = {}
         labels = []
         for item in labeled_events:
@@ -862,6 +984,12 @@ class EvaluationWorkflowService:
                 )
 
             event = cls._load_lab_journal_sample(sample_id)
+            provenance = cls._validated_ground_truth(event)
+            if label != (provenance == "verified_attack_run"):
+                raise InvalidEvaluationDataset(
+                    f"Log sample {sample_id} label conflicts with its "
+                    "verified run provenance"
+                )
             if event["system"].id != source["system"].id:
                 raise InvalidEvaluationDataset(
                     "All evaluation runs must belong to the rule's lab system"
@@ -904,6 +1032,31 @@ class EvaluationWorkflowService:
                 raise InvalidEvaluationDataset(
                     f"Log sample {sample_id} falls outside its attack-run window"
                 )
+            event_identity = cls._event_identity(event)
+            if event_identity in seen_event_identities:
+                raise InvalidEvaluationDataset(
+                    f"Duplicate source event in labeled samples: {event_identity}"
+                )
+            seen_event_identities.add(event_identity)
+            event_content = json.dumps(
+                {
+                    "host": event["host"],
+                    "source": event["splunk_source"],
+                    "timestamp": event_timestamp.isoformat(),
+                    "journal_event": event["journal"],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            event_sha256 = hashlib.sha256(
+                event_content.encode("utf-8")
+            ).hexdigest()
+            if event_sha256 in seen_event_hashes:
+                raise InvalidEvaluationDataset(
+                    f"Duplicate journal event content in labeled samples: "
+                    f"{event_sha256}"
+                )
+            seen_event_hashes.add(event_sha256)
 
             group = groups.setdefault(run.id, {
                 "run": run,
@@ -918,17 +1071,24 @@ class EvaluationWorkflowService:
                 "sample_id": sample_id,
                 "is_positive": label,
                 "label_reason": reason.strip(),
+                "event_identity": event_identity,
+                "event_sha256": event_sha256,
+                "ground_truth_provenance": provenance,
             })
             labels.append({
                 "log_sample_id": sample_id,
                 "attack_run_id": run.id,
                 "is_positive": label,
                 "label_reason": reason.strip(),
+                "event_identity": event_identity,
+                "event_sha256": event_sha256,
+                "ground_truth_provenance": provenance,
             })
 
         source_group = groups.get(source["run"].id)
         if (
             source_group is None
+            or not source_group["is_positive"]
             or source["sample"].id not in {
                 event["sample_id"] for event in source_group["events"]
             }
@@ -977,11 +1137,19 @@ class EvaluationWorkflowService:
                     "Per-technique baseline evaluation requires all "
                     "positive attack runs to use the source technique"
                 )
-        if source["sample"].id in {
-            event["sample_id"]
+        test_event_identities = {
+            event["event_identity"]
             for run_id in test_run_ids
             for event in groups[run_id]["events"]
-        }:
+        }
+        if (
+            source["sample"].id in {
+                event["sample_id"]
+                for run_id in test_run_ids
+                for event in groups[run_id]["events"]
+            }
+            or source["event_identity"] in test_event_identities
+        ):
             raise InvalidEvaluationDataset(
                 "The rule source event cannot be part of the test set"
             )
@@ -1023,13 +1191,13 @@ class EvaluationWorkflowService:
                     f"Splunk hit count exceeded event count for attack run {run_id}"
                 )
 
-            missed_count = total_count - hit_count
+            detected = hit_count > 0
             if group["is_positive"]:
-                true_positive += hit_count
-                false_negative += missed_count
+                true_positive += int(detected)
+                false_negative += int(not detected)
             else:
-                false_positive += hit_count
-                true_negative += missed_count
+                false_positive += int(detected)
+                true_negative += int(not detected)
 
             test_window = {
                 "attack_run_id": run_id,
@@ -1040,7 +1208,8 @@ class EvaluationWorkflowService:
                 "detection_query": detection_query,
                 "event_count": total_count,
                 "hit_count": hit_count,
-                "miss_count": missed_count,
+                "miss_count": total_count - hit_count,
+                "detected": detected,
             }
             if group["is_positive"]:
                 first_detection_epoch = cls._execute_min_time_query(
@@ -1064,6 +1233,11 @@ class EvaluationWorkflowService:
                     })
                     first_detection_timestamp = None
                 else:
+                    if hit_count == 0:
+                        raise SplunkEvaluationError(
+                            "Splunk returned a detection timestamp without "
+                            "a matching event count"
+                        )
                     start_epoch = started_at.timestamp()
                     end_epoch = completed_at.timestamp()
                     if not start_epoch <= first_detection_epoch <= end_epoch:
@@ -1094,7 +1268,7 @@ class EvaluationWorkflowService:
         negative_count = false_positive + true_negative
         if positive_count == 0 or negative_count == 0:
             raise InvalidEvaluationDataset(
-                "The held-out attack-run split must contain attack and benign events"
+                "The held-out attack-run split must contain attack and benign runs"
             )
 
         attack_test_window_count = sum(
@@ -1206,6 +1380,23 @@ class EvaluationWorkflowService:
             "rule_query": rule.detection_query,
             "windows": test_windows,
             "labels": labels,
+            "dataset_manifest": {
+                "format": "infrasecure.database_labeled_events.v1",
+                "source": "database:log_samples",
+                "event_count": len(labels),
+                "attack_run_ids": sorted(groups),
+                "sample_ids": sorted(seen_ids),
+                "sha256": hashlib.sha256(
+                    json.dumps(
+                        sorted(
+                            labels,
+                            key=lambda item: item["log_sample_id"],
+                        ),
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest(),
+            },
             "confusion_matrix": confusion_matrix,
             "metrics": metrics,
             "time_to_detect": {

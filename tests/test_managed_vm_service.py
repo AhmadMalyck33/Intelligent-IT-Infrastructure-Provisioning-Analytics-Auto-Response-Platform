@@ -167,7 +167,46 @@ def test_start_managed_vm_provisioner_opens_fixed_script_in_new_console(
         str(Path("infrastructure") / "multi-machine")
     )
     assert options["env"]["INFRASECURE_API_KEY"] == "test-api-key"
+    assert "test-api-key" not in command
     assert options["creationflags"] == 0x10
+
+
+def test_start_managed_vm_provisioner_surfaces_process_launch_failure(
+    app,
+    monkeypatch,
+):
+    def fail_to_launch(*_args, **_kwargs):
+        raise OSError("private executable path")
+
+    app.config["INFRASECURE_API_KEY"] = "test-api-key"
+    monkeypatch.setattr(managed_vm_service.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(
+        managed_vm_service.shutil,
+        "which",
+        lambda executable: "powershell.exe",
+    )
+    monkeypatch.setattr(
+        managed_vm_service.Path,
+        "is_file",
+        lambda _path: True,
+    )
+    monkeypatch.setattr(
+        managed_vm_service.subprocess,
+        "CREATE_NEW_CONSOLE",
+        0x10,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        managed_vm_service.subprocess,
+        "Popen",
+        fail_to_launch,
+    )
+
+    with app.app_context(), pytest.raises(
+        ManagedVMError,
+        match="could not open",
+    ):
+        managed_vm_service.start_managed_vm_provisioner()
 
 
 def test_start_managed_vm_provisioner_rejects_non_windows_host(

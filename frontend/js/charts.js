@@ -97,6 +97,15 @@ window.DashboardCharts = (() => {
         }
     }
 
+    function chartLibraryAvailable(canvas) {
+        if (typeof window.Chart === "function") return true;
+        showEmptyMessage(
+            canvas,
+            "Chart.js is unavailable; chart data could not be displayed."
+        );
+        return false;
+    }
+
     /**
      * Creates an attack execution status doughnut chart.
      *
@@ -146,9 +155,10 @@ window.DashboardCharts = (() => {
             return;
         }
 
+        if (!chartLibraryAvailable(canvas)) return;
         showCanvas(canvas);
 
-        charts.attackStatus = new Chart(canvas, {
+        charts.attackStatus = new window.Chart(canvas, {
             type: "doughnut",
 
             data: {
@@ -244,9 +254,10 @@ window.DashboardCharts = (() => {
                 : `Unknown failure (${code})`;
         });
 
+        if (!chartLibraryAvailable(canvas)) return;
         showCanvas(canvas);
 
-        charts.failedRunReasons = new Chart(canvas, {
+        charts.failedRunReasons = new window.Chart(canvas, {
             type: "bar",
             data: {
                 labels,
@@ -411,9 +422,10 @@ window.DashboardCharts = (() => {
             return;
         }
 
+        if (!chartLibraryAvailable(canvas)) return;
         showCanvas(canvas);
 
-        charts.evaluationMetrics = new Chart(canvas, {
+        charts.evaluationMetrics = new window.Chart(canvas, {
             type: "bar",
 
             data: {

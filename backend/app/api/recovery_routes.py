@@ -174,10 +174,12 @@ def validate_recovery_data(data, creating=True):
         if value is not None and not isinstance(value, dict):
             return None, "recovery_details must be an object or null"
 
-        if (
-            isinstance(value, dict)
-            and "restoration_executed" in value
-            and value["restoration_executed"] is not False
+        if isinstance(value, dict) and (
+            (
+                "restoration_executed" in value
+                and value["restoration_executed"] is not False
+            )
+            or value.get("post_restore_verified") is True
         ):
             return None, (
                 "Only the verified recovery executor can record a restoration"
@@ -378,6 +380,17 @@ def update_recovery(recovery_id):
 
     if error:
         return jsonify({"error": error}), 400
+
+    if (
+        "recovery_status" in data
+        and data["recovery_status"] != recovery.recovery_status
+    ):
+        return jsonify({
+            "error": (
+                "Recovery status is controlled by the verified recovery "
+                "executor"
+            ),
+        }), 400
 
     relationship_data = {
         "system_id": data.get("system_id", recovery.system_id),

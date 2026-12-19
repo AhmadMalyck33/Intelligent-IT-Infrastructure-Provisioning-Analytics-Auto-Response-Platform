@@ -18,6 +18,20 @@ provisioning_log_bp = Blueprint(
 ALLOWED_STATUSES = {"started", "succeeded", "failed", "skipped"}
 SAFE_MACHINE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
 SAFE_STEP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,119}$")
+INTERRUPTIBLE_PROVISIONING_STEPS = (
+    "preflight",
+    "capacity-recheck",
+    "vm-ownership-check",
+    "vagrant-up",
+    "vm-resume-verification",
+    "vm-resume",
+    "test-account-password",
+    "ansible-configuration",
+    "vm-verification",
+    "recovery-baseline",
+    "dashboard-registration",
+    "cleanup",
+)
 SENSITIVE_ASSIGNMENT = re.compile(
     r"\b(password|token|secret|private[_ -]?key|authorization)\b\s*[:=]",
     re.IGNORECASE,
@@ -45,6 +59,46 @@ def _is_loopback_request():
     except (TypeError, ValueError):
         return False
     return address.is_loopback
+
+
+@provisioning_log_bp.route("/reconcile", methods=["POST"])
+def reconcile_interrupted_provisioning_logs():
+    if not _is_loopback_request():
+        return jsonify({"error": "Provisioning logs accept local clients only"}), 403
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Request body must be a JSON object"}), 400
+
+    execution_id = data.get("execution_id")
+    try:
+        parsed_execution_id = uuid.UUID(execution_id)
+    except (AttributeError, TypeError, ValueError):
+        return jsonify({"error": "execution_id must be a UUID"}), 400
+    if str(parsed_execution_id) != execution_id:
+        return jsonify({"error": "execution_id must be a canonical UUID"}), 400
+
+    interrupted_logs = ProvisioningLog.query.filter(
+        ProvisioningLog.status == "started",
+        ProvisioningLog.execution_id != execution_id,
+        ProvisioningLog.step_name.in_(INTERRUPTIBLE_PROVISIONING_STEPS),
+    ).with_for_update().all()
+    for log in interrupted_logs:
+        log.status = "failed"
+        log.error_type = "ProvisioningInterrupted"
+        detail = (
+            "Previous provisioner exited before this stage reported a "
+            "terminal status; verify the VM before retrying."
+        )
+        log.message = f"{log.message or ''} {detail}".strip()[:500]
+
+    try:
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        return jsonify({"error": "Unable to reconcile interrupted provisioning logs"}), 500
+
+    return jsonify({"reconciled": len(interrupted_logs)}), 200
 
 
 @provisioning_log_bp.route("/", methods=["POST"])

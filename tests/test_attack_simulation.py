@@ -89,6 +89,8 @@ def install_vagrant_mock(
     tmp_path,
     with_event=True,
     audit_events=None,
+    action_exit_code=0,
+    cleanup_exit_code=0,
 ):
     app.config["VAGRANT_EXECUTABLE"] = "vagrant"
     app.config["VAGRANT_LAB_DIR"] = str(tmp_path)
@@ -168,12 +170,16 @@ def install_vagrant_mock(
                     marker_data["marker"] = shlex.split(
                         line.split("=", 1)[1]
                     )[0]
+            marker_data["scenario_pid"] = "4711"
             return subprocess.CompletedProcess(
                 command,
-                0,
+                action_exit_code or cleanup_exit_code,
                 stdout=(
                     f"INFRASECURE_RUN_START={SCENARIO_START}\n"
                     f"INFRASECURE_RUN_END={SCENARIO_END}\n"
+                    "INFRASECURE_RUN_PID=4711\n"
+                    f"INFRASECURE_ACTION_EXIT={action_exit_code}\n"
+                    f"INFRASECURE_CLEANUP_EXIT={cleanup_exit_code}\n"
                 ),
                 stderr="",
             )
@@ -509,7 +515,8 @@ def test_action_specific_auditd_evidence_is_correlated_and_deduplicated(
             "MESSAGE": (
                 "type=EXECVE msg=audit(1796385600.123456:810): argc=3 "
                 'a0="getent" a1="passwd" a2="root" pid=4812 '
-                'ppid=4700 comm="getent" exe="/usr/bin/getent" '
+                'ppid=' + marker_data["scenario_pid"] +
+                ' comm="getent" exe="/usr/bin/getent" '
                 'key="infrasecure_execve"'
             ),
             "SYSLOG_FACILITY": "22",
@@ -559,10 +566,13 @@ def test_action_specific_auditd_evidence_is_correlated_and_deduplicated(
     assert audit_log.parsed_data["audit_metadata"]["audit_event_id"] == "810"
     assert audit_log.parsed_data["audit_metadata"]["process_metadata"] == {
         "pid": "4812",
-        "ppid": "4700",
+        "ppid": "4711",
         "comm": "getent",
         "exe": "/usr/bin/getent",
     }
+    assert result["evidence"]["auditd_evidence"]["correlation_basis"] == [
+        "execution_pid_host_timestamp_process_metadata"
+    ]
     forwarded_audit = next(
         event for event in forwarded
         if event["evidence_source"] == "auditd"
@@ -661,6 +671,52 @@ def test_unrelated_host_audit_event_does_not_verify_scenario(
     )
 
 
+def test_unrelated_process_audit_event_does_not_verify_scenario(
+    app,
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    system_id = create_lab_target(client)
+
+    def audit_events(marker_data):
+        return [{
+            "MESSAGE": (
+                "type=EXECVE msg=audit(1796385600.123456:816): argc=3 "
+                'a0="getent" a1="passwd" a2="root" ppid=9999'
+            ),
+            "SYSLOG_FACILITY": "22",
+            "_HOSTNAME": "fyp-linux-target",
+            "__REALTIME_TIMESTAMP": SCENARIO_EVENT_TIMESTAMP,
+        }]
+
+    install_vagrant_mock(
+        monkeypatch,
+        app,
+        tmp_path,
+        audit_events=audit_events,
+    )
+    monkeypatch.setattr(
+        SplunkHecService,
+        "send_event",
+        lambda *args, **kwargs: {"status": "acknowledged"},
+    )
+
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
+        "system_id": system_id,
+        "scenario": "account_discovery",
+    })
+
+    assert response.status_code == 201
+    evidence = response.get_json()["evidence"]
+    assert evidence["verification_status"] == "partial"
+    assert evidence["auditd_evidence"]["matched_event_groups"] == 0
+    assert (
+        "scenario_specific_audit_signature_not_matched"
+        in evidence["missing_evidence_reasons"]
+    )
+
+
 @pytest.mark.parametrize(
     ("timestamp", "expected_status"),
     [
@@ -683,6 +739,7 @@ def test_unrelated_host_audit_event_does_not_verify_scenario(
             ).replace(tzinfo=timezone.utc).timestamp() * 1_000_000) + 1),
             "missing",
         ),
+        ("not-a-timestamp", "missing"),
     ],
 )
 def test_audit_timestamp_window_is_inclusive_and_rejects_outside_events(
@@ -698,7 +755,7 @@ def test_audit_timestamp_window_is_inclusive_and_rejects_outside_events(
     event = {
         "MESSAGE": (
             "type=EXECVE msg=audit(1796385600.123456:813): argc=3 "
-            'a0="getent" a1="passwd" a2="root"'
+            'a0="getent" a1="passwd" a2="root" ppid=4711'
         ),
         "SYSLOG_FACILITY": "22",
         "_HOSTNAME": "fyp-linux-target",
@@ -712,6 +769,7 @@ def test_audit_timestamp_window_is_inclusive_and_rejects_outside_events(
         "started_at": started_at,
         "completed_at": completed_at,
         "evidence_key": "marker",
+        "scenario_pid": 4711,
         "journal_events": [],
         "audit_events": [event],
         "collection_errors": [],
@@ -728,6 +786,11 @@ def test_audit_timestamp_window_is_inclusive_and_rejects_outside_events(
         )
 
     assert details["verification_status"] == expected_status
+    if timestamp == "not-a-timestamp":
+        assert details["rejected_events"]["timestamp_invalid"] == 1
+        assert "event_timestamp_missing_or_invalid" in (
+            details["missing_evidence_reasons"]
+        )
 
 
 def test_hec_failure_does_not_undo_verified_simulation(
@@ -765,6 +828,235 @@ def test_hec_failure_does_not_undo_verified_simulation(
     assert LogSample.query.filter_by(
         attack_run_id=result["attack_run"]["id"]
     ).count() == 1
+
+
+def test_partial_hec_delivery_attempts_every_evidence_event(
+    app,
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    system_id = create_lab_target(client)
+
+    def audit_events(marker_data):
+        return [
+            {
+                "MESSAGE": (
+                    "type=SYSCALL msg=audit(1796385600.123456:815): "
+                    "syscall=59 ppid=" + marker_data["scenario_pid"]
+                ),
+                "SYSLOG_FACILITY": "22",
+                "_HOSTNAME": "fyp-linux-target",
+                "__REALTIME_TIMESTAMP": SCENARIO_EVENT_TIMESTAMP,
+            },
+            {
+                "MESSAGE": (
+                    "type=EXECVE msg=audit(1796385600.123456:815): argc=2 "
+                    'a0="uname" a1="--all" ppid='
+                    + marker_data["scenario_pid"]
+                ),
+                "SYSLOG_FACILITY": "22",
+                "_HOSTNAME": "fyp-linux-target",
+                "__REALTIME_TIMESTAMP": SCENARIO_EVENT_TIMESTAMP,
+            },
+        ]
+
+    install_vagrant_mock(
+        monkeypatch,
+        app,
+        tmp_path,
+        audit_events=audit_events,
+    )
+    deliveries = []
+
+    def acknowledge_first_then_fail(event, host, timestamp):
+        deliveries.append(event)
+        if len(deliveries) == 1:
+            return {"status": "acknowledged"}
+        raise SplunkHecError("Splunk HEC did not accept the event.")
+
+    monkeypatch.setattr(
+        SplunkHecService,
+        "send_event",
+        acknowledge_first_then_fail,
+    )
+
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
+        "system_id": system_id,
+        "scenario": "system_information_discovery",
+    })
+
+    assert response.status_code == 201
+    delivery = response.get_json()["splunk_delivery"]
+    assert delivery["status"] == "partial"
+    assert delivery["acknowledged"] == 1
+    assert delivery["attempted"] == 3
+    assert delivery["failed"] == 2
+    assert delivery["total"] == 3
+    assert len(delivery["failures"]) == 2
+    assert delivery["failures"][0]["error_type"] == "SplunkHecError"
+    assert len(deliveries) == 3
+    assert response.get_json()["recovery"]["recovery_details"][
+        "snapshot_retained"
+    ] is True
+
+
+def test_cleanup_failure_is_recorded_after_evidence_collection_and_restore(
+    app,
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    system_id = create_lab_target(client)
+    install_vagrant_mock(
+        monkeypatch,
+        app,
+        tmp_path,
+        cleanup_exit_code=7,
+    )
+
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
+        "system_id": system_id,
+        "scenario": "safe_shell_telemetry",
+    })
+
+    assert response.status_code == 502
+    run = response.get_json()["attack_run"]
+    assert run["execution_status"] == "failed"
+    assert run["failure_reason"] == "scenario_cleanup_failed"
+    assert run["evidence_status"] == "marker_only"
+    assert run["evidence_details"]["execution"]["cleanup_exit_code"] == 7
+    assert run["evidence_details"]["journal_evidence"]["status"] == (
+        "marker_collected"
+    )
+    assert response.get_json()["recovery"]["recovery_status"] == "completed"
+
+
+def test_failed_scenario_action_still_runs_cleanup_and_restoration(
+    app,
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    system_id = create_lab_target(client)
+    calls = install_vagrant_mock(
+        monkeypatch,
+        app,
+        tmp_path,
+        with_event=False,
+        action_exit_code=9,
+    )
+
+    response = client.post("/api/attack-runs/simulate?wait=true", json={
+        "system_id": system_id,
+        "scenario": "safe_shell_telemetry",
+    })
+
+    assert response.status_code == 502
+    run = response.get_json()["attack_run"]
+    assert run["execution_status"] == "failed"
+    assert run["failure_reason"] == "scenario_action_failed"
+    assert run["evidence_status"] == "missing"
+    assert run["evidence_details"]["execution"]["action_exit_code"] == 9
+    assert run["evidence_details"]["execution"]["cleanup_exit_code"] == 0
+    assert "trap cleanup EXIT HUP INT TERM" in calls[0][0][-1]
+    assert response.get_json()["recovery"]["recovery_status"] == "completed"
+
+
+def test_worker_interruption_still_attempts_vm_restoration(
+    app,
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    system_id = create_lab_target(client)
+    install_vagrant_mock(monkeypatch, app, tmp_path)
+    restored = []
+    original_restore = AttackRunSnapshotService.restore_after_attack
+
+    def track_restore(context, delivery):
+        restored.append(True)
+        return original_restore(context, delivery)
+
+    def interrupt_scenario(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(
+        AttackRunSnapshotService,
+        "restore_after_attack",
+        staticmethod(track_restore),
+    )
+    monkeypatch.setattr(
+        AttackSimulationService,
+        "_execute_scenario_and_collect",
+        staticmethod(interrupt_scenario),
+    )
+
+    with app.app_context():
+        system = db.session.get(System, system_id)
+        with pytest.raises(KeyboardInterrupt):
+            AttackSimulationService.run_technique_scenario(
+                system,
+                "safe_shell_telemetry",
+            )
+
+        run = AttackRun.query.filter_by(system_id=system_id).one()
+        assert run.execution_status == "failed"
+        assert run.failure_reason == "worker_interrupted"
+        assert run.evidence_details["missing_evidence_reasons"] == [
+            "worker_interrupted"
+        ]
+    assert restored == [True]
+
+
+def test_evidence_persistence_error_does_not_skip_restoration(
+    app,
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    system_id = create_lab_target(client)
+    install_vagrant_mock(monkeypatch, app, tmp_path)
+    original_commit = db.session.commit
+    commit_count = 0
+    restored = []
+    original_restore = AttackRunSnapshotService.restore_after_attack
+
+    def fail_evidence_commit_once():
+        nonlocal commit_count
+        commit_count += 1
+        if commit_count == 3:
+            raise SQLAlchemyError("simulated evidence persistence failure")
+        return original_commit()
+
+    def track_restore(context, delivery):
+        restored.append(True)
+        return original_restore(context, delivery)
+
+    monkeypatch.setattr(db.session, "commit", fail_evidence_commit_once)
+    monkeypatch.setattr(
+        AttackRunSnapshotService,
+        "restore_after_attack",
+        staticmethod(track_restore),
+    )
+
+    with app.app_context():
+        system = db.session.get(System, system_id)
+        with pytest.raises(AttackSimulationError) as raised:
+            AttackSimulationService.run_technique_scenario(
+                system,
+                "safe_shell_telemetry",
+            )
+
+        run = db.session.get(AttackRun, raised.value.attack_run.id)
+        assert run.execution_status == "failed"
+        assert run.failure_reason == "database_error"
+        assert run.evidence_details["execution"]["status"] == "verified"
+        assert run.evidence_status == "marker_only"
+        assert "evidence_persistence_failed" in (
+            run.evidence_details["missing_evidence_reasons"]
+        )
+    assert restored == [True]
 
 
 def test_managed_target_uses_its_vagrant_machine_and_environment(
@@ -951,6 +1243,10 @@ def test_technique_scenario_records_metadata_and_cleanup(
     assert stored_run.test_name == test_name
     assert stored_run.evidence_status == "marker_only"
     assert stored_run.evidence_details["execution"]["status"] == "verified"
+    if expected_audit_query:
+        assert "scenario_specific_audit_evidence_missing" in (
+            stored_run.evidence_details["missing_evidence_reasons"]
+        )
 
 
 def test_temporary_account_scenario_uses_supported_username_length():
@@ -988,6 +1284,14 @@ def test_failure_reason_classifies_snapshot_timeout_and_lock():
         timeout,
         "scenario",
     ) == "ssh_timeout"
+    assert AttackSimulationService._failure_reason(
+        timeout,
+        "scenario_execution",
+    ) == "ssh_timeout"
+    assert AttackSimulationService._failure_reason(
+        KeyboardInterrupt(),
+        "scenario_execution",
+    ) == "worker_interrupted"
     assert AttackSimulationService._failure_reason(
         AttackSnapshotError(
             "A snapshot or recovery operation is already running for this VM."

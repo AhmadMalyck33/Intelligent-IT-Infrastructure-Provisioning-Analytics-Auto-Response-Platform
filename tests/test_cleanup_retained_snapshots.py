@@ -63,7 +63,11 @@ def test_cleanup_defaults_to_dry_run_and_lists_nested_vbox_snapshot(
         f'SnapshotName-1-1="{snapshot_name}"\n'
         'SnapshotUUID-1-1="c9373a4f-6141-4803-aa53-1ee18c2dc40a"\n'
     )
-    monkeypatch.setattr(cleanup_retained_snapshots, "create_app", lambda: app)
+    monkeypatch.setattr(
+        cleanup_retained_snapshots,
+        "create_app",
+        lambda _config=None: app,
+    )
     monkeypatch.setattr(
         cleanup_retained_snapshots.VirtualBoxControl,
         "run_vbox",
@@ -97,7 +101,11 @@ def test_cleanup_apply_deletes_only_after_per_vm_confirmation(
         f'SnapshotName-1-1="{snapshot_name}"\n'
         'SnapshotUUID-1-1="c9373a4f-6141-4803-aa53-1ee18c2dc40a"\n'
     )
-    monkeypatch.setattr(cleanup_retained_snapshots, "create_app", lambda: app)
+    monkeypatch.setattr(
+        cleanup_retained_snapshots,
+        "create_app",
+        lambda _config=None: app,
+    )
     monkeypatch.setattr(
         cleanup_retained_snapshots.VirtualBoxControl,
         "run_vbox",
@@ -142,7 +150,11 @@ def test_cleanup_rejects_apply_without_exact_vm_confirmation(
         'SnapshotName-1="InfraSecure-Attack-Run-12-12345678"\n'
         'SnapshotUUID-1="c9373a4f-6141-4803-aa53-1ee18c2dc40a"\n'
     )
-    monkeypatch.setattr(cleanup_retained_snapshots, "create_app", lambda: app)
+    monkeypatch.setattr(
+        cleanup_retained_snapshots,
+        "create_app",
+        lambda _config=None: app,
+    )
     monkeypatch.setattr(
         cleanup_retained_snapshots.VirtualBoxControl,
         "run_vbox",
@@ -171,7 +183,11 @@ def test_cleanup_excludes_recent_or_not_retained_recovery_records(
 ):
     create_retained_snapshot(app, days_old=2)
     create_retained_snapshot(app, retained=False)
-    monkeypatch.setattr(cleanup_retained_snapshots, "create_app", lambda: app)
+    monkeypatch.setattr(
+        cleanup_retained_snapshots,
+        "create_app",
+        lambda _config=None: app,
+    )
 
     with app.app_context():
         candidates = cleanup_retained_snapshots.find_retained_snapshots(30)

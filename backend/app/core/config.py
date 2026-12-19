@@ -82,10 +82,6 @@ class Config:
 
     # Keep certificate verification enabled; use the local CA bundle when set.
     SPLUNK_TLS_CA_BUNDLE = os.getenv("SPLUNK_TLS_CA_BUNDLE")
-    SPLUNK_REST_VERIFY_SSL = (
-        os.getenv("SPLUNK_REST_VERIFY_SSL", "true").lower() == "true"
-    )
-
     SPLUNK_REST_TIMEOUT = int(
         os.getenv("SPLUNK_REST_TIMEOUT", "30")
     )
@@ -141,7 +137,11 @@ class Config:
         os.getenv("SNAPSHOT_MIN_FREE_GB", "10")
     )
     RECOVERY_RECONCILER_ON_STARTUP = (
-        os.getenv("RECOVERY_RECONCILER_ON_STARTUP", "false").lower()
+        os.getenv("RECOVERY_RECONCILER_ON_STARTUP", "true").lower()
+        == "true"
+    )
+    ATTACK_RUN_RECONCILER_ON_STARTUP = (
+        os.getenv("ATTACK_RUN_RECONCILER_ON_STARTUP", "true").lower()
         == "true"
     )
     RECOVERY_STALE_MAX_AGE_MINUTES = int(

@@ -116,6 +116,158 @@ function Test-InfraSecureVmCreatedThisRun {
     return $PreviouslyObservedUuids -notcontains $CurrentUuid
 }
 
+function Test-InfraSecureVmResumableState {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$VirtualBoxState,
+
+        [Parameter(Mandatory)]
+        [string]$VagrantState
+    )
+
+    $virtualBoxState = $VirtualBoxState.ToLowerInvariant()
+    $vagrantState = $VagrantState.ToLowerInvariant()
+    return (
+        $virtualBoxState -in @("running", "poweroff", "saved") -and
+        $virtualBoxState -eq $vagrantState
+    )
+}
+
+function ConvertTo-InfraSecureWindowsArgument {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()]
+        [string]$Argument
+    )
+
+    $escaped = [regex]::Replace($Argument, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
+function Invoke-InfraSecureNativeCommand {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Executable,
+
+        [Parameter(Mandatory)]
+        [string[]]$Arguments,
+
+        [Parameter(Mandatory)]
+        [ValidateRange(1, 86400)]
+        [int]$TimeoutSeconds,
+
+        [string]$WorkingDirectory = (Get-Location).Path,
+
+        [AllowEmptyString()]
+        [string]$StandardInput
+    )
+
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $Executable
+    $startInfo.Arguments = (
+        $Arguments | ForEach-Object {
+            ConvertTo-InfraSecureWindowsArgument -Argument $_
+        }
+    ) -join " "
+    $startInfo.WorkingDirectory = $WorkingDirectory
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+    try {
+        if (-not $process.Start()) {
+            throw "Could not start the requested local process."
+        }
+        $outputTask = $process.StandardOutput.ReadToEndAsync()
+        $errorTask = $process.StandardError.ReadToEndAsync()
+        if ($PSBoundParameters.ContainsKey("StandardInput")) {
+            $process.StandardInput.NewLine = "`n"
+            $process.StandardInput.WriteLine($StandardInput)
+        }
+        $process.StandardInput.Close()
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            try {
+                $process.Kill()
+                if (-not $process.WaitForExit(5000)) {
+                    throw "The process did not exit after termination was requested."
+                }
+            } catch {
+                throw (
+                    "The local process timed out after $TimeoutSeconds seconds " +
+                    "and could not be terminated: $($_.Exception.Message)"
+                )
+            }
+            throw "The local process timed out after $TimeoutSeconds seconds."
+        }
+        $output = $outputTask.Result + $errorTask.Result
+        return [PSCustomObject]@{
+            ExitCode = $process.ExitCode
+            Output = ([string]$output).Trim()
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Resolve-InfraSecureManagedSystem {
+    [CmdletBinding()]
+    param(
+        [object[]]$Systems = @(),
+
+        [Parameter(Mandatory)]
+        [string]$MachineName,
+
+        [Parameter(Mandatory)]
+        [string]$SystemName,
+
+        [Parameter(Mandatory)]
+        [string]$VmUuid
+    )
+
+    $matchingSystems = @(
+        $Systems | Where-Object {
+            $_.configuration_state.vagrant_machine -eq $MachineName
+        }
+    )
+    if ($matchingSystems.Count -gt 1) {
+        throw "Multiple dashboard records already claim $MachineName"
+    }
+
+    $managedSystem = $matchingSystems | Select-Object -First 1
+    if (
+        $managedSystem -and
+        $managedSystem.configuration_state.managed_by -ne
+            "infrasecure-provisioner"
+    ) {
+        throw "A system record already uses $MachineName but is not InfraSecure-managed"
+    }
+    if (
+        $managedSystem -and
+        $managedSystem.configuration_state.vm_uuid -and
+        $managedSystem.configuration_state.vm_uuid -ine $VmUuid
+    ) {
+        throw "The registered VM UUID for $MachineName does not match the verified VM; refusing to replace its identity."
+    }
+    $nameConflict = @(
+        $Systems | Where-Object {
+            $_.name -eq $SystemName -and
+            $_.id -ne $managedSystem.id
+        }
+    )
+    if ($nameConflict.Count -gt 0) {
+        throw "A different dashboard system already uses the managed name for $MachineName"
+    }
+
+    return $managedSystem
+}
+
 function Get-InfraSecureSnapshotEntries {
     [CmdletBinding()]
     param(
@@ -176,6 +328,9 @@ Export-ModuleMember -Function @(
     "Assert-InfraSecureBackendUrl",
     "Select-InfraSecureTargetSlots",
     "Test-InfraSecureVmCreatedThisRun",
+    "Test-InfraSecureVmResumableState",
+    "Invoke-InfraSecureNativeCommand",
+    "Resolve-InfraSecureManagedSystem",
     "Get-InfraSecureSnapshotEntries",
     "Test-InfraSecureNoSnapshotsResponse"
 )

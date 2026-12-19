@@ -16,6 +16,15 @@
 
 window.Dashboard = (() => {
     "use strict";
+    const ACTIVE_SIMULATION_STORAGE_KEY =
+        "infrasecure_active_simulation_run_id";
+    const savedSimulationRunId = Number(
+        window.sessionStorage.getItem(ACTIVE_SIMULATION_STORAGE_KEY)
+    );
+    const activeSimulationRunId =
+        Number.isSafeInteger(savedSimulationRunId) && savedSimulationRunId > 0
+            ? savedSimulationRunId
+            : null;
 
     // --------------------------------------------------
     // Dashboard state
@@ -45,10 +54,25 @@ window.Dashboard = (() => {
         evaluationUserSelectedRuleId: null,
         selectedRuleId: null,
         rulesFilter: { query: "", status: "" },
+        activeSimulationRunId,
         health: null,
         errors: []
     };
-    let controlledSimulationInProgress = false;
+    let controlledSimulationInProgress = activeSimulationRunId !== null;
+    let refreshPromise = null;
+    const MIN_EVALUATION_RUNS_PER_LABEL = 5;
+
+    function setActiveSimulationRunId(runId) {
+        state.activeSimulationRunId = runId;
+        if (runId === null) {
+            window.sessionStorage.removeItem(ACTIVE_SIMULATION_STORAGE_KEY);
+        } else {
+            window.sessionStorage.setItem(
+                ACTIVE_SIMULATION_STORAGE_KEY,
+                String(runId)
+            );
+        }
+    }
 
     const mitreTechniqueCatalog = [
         ["T1059.004", "Unix Shell", ["TA0002"]],
@@ -404,10 +428,12 @@ window.Dashboard = (() => {
     }
 
     function getRecoveryForRun(attackRunId) {
-        return state.recoveries.find(
-            (recovery) =>
-                String(recovery.attack_run_id) === String(attackRunId)
-        );
+        return state.recoveries
+            .filter(
+                (recovery) =>
+                    String(recovery.attack_run_id) === String(attackRunId)
+            )
+            .sort((left, right) => Number(right.id) - Number(left.id))[0];
     }
 
     function getRecoveryVerification(recovery) {
@@ -460,6 +486,22 @@ window.Dashboard = (() => {
             `recovery verification: ${getRecoveryVerification(recovery)}`,
             `snapshot retention: ${getSnapshotRetention(recovery)}`
         ].filter(Boolean).join(" | ");
+    }
+
+    function simulationWorkflowMessageStatus(attackRun, recovery) {
+        if (String(attackRun.execution_status || "").toLowerCase() === "failed") {
+            return "error";
+        }
+        return (
+            String(attackRun.execution_status || "").toLowerCase()
+                === "completed" &&
+            getExecutionStatus(attackRun) === "Executed" &&
+            getRunVerification(attackRun) === "Verified" &&
+            getRecoveryVerification(recovery) === "Restoration verified" &&
+            getHecStatus(attackRun) === "Acknowledged"
+        )
+            ? "success"
+            : "warning";
     }
 
     function getTechniqueCoverage(runs) {
@@ -932,8 +974,13 @@ window.Dashboard = (() => {
             try {
                 const result = await window.API.provisionManagedVM();
                 if (message) {
-                    message.textContent = result.message;
-                    message.className = "dashboard-message show loading";
+                    const started = result.status === "started";
+                    message.textContent = started
+                        ? result.message
+                        : "The backend did not confirm that the VM provisioner started.";
+                    message.className = started
+                        ? "dashboard-message show"
+                        : "dashboard-message show warning";
                 }
             } catch (error) {
                 console.error("Failed to start managed VM provisioning:", error);
@@ -1312,6 +1359,7 @@ window.Dashboard = (() => {
         if (!select || !runButton) return;
 
         const previousSelection = select.value;
+        let blockedByRecovery = false;
         select.replaceChildren();
 
         const supportedTargets = state.systems.filter((system) => {
@@ -1344,6 +1392,10 @@ window.Dashboard = (() => {
                 "Register a supported lab VM or provision a verified InfraSecure target";
             select.appendChild(option);
             runButton.disabled = true;
+            const forceCleanupButton = getElement("force-cleanup-vm");
+            if (forceCleanupButton) {
+                forceCleanupButton.style.display = "none";
+            }
             return;
         }
 
@@ -1366,7 +1418,6 @@ window.Dashboard = (() => {
         });
         const defaultTarget = previousTarget || managedTarget || supportedTargets[0];
         select.value = String(defaultTarget.id);
-        runButton.disabled = controlledSimulationInProgress;
 
         const forceCleanupButton = getElement("force-cleanup-vm");
         if (forceCleanupButton) {
@@ -1374,21 +1425,55 @@ window.Dashboard = (() => {
             const selectedSystem = state.systems.find(
                 (system) => Number(system.id) === selectedSystemId
             );
-            const stuckRecovery = selectedSystem
-                ? state.recoveries.find(
-                    (recovery) =>
-                        Number(recovery.system_id) === selectedSystemId
-                        && String(recovery.recovery_status || "").toLowerCase()
-                            === "running"
-                )
-                : null;
-            forceCleanupButton.style.display = stuckRecovery
+            const recoveries = selectedSystem
+                ? state.recoveries
+                    .filter(
+                        (recovery) =>
+                            Number(recovery.system_id) === selectedSystemId
+                            && recovery.recovery_type
+                                === "ATTACK_SIMULATION_SNAPSHOT"
+                    )
+                    .sort((left, right) => Number(right.id) - Number(left.id))
+                : [];
+            const activeRecovery = recoveries.find(
+                (recovery) =>
+                    String(recovery.recovery_status || "").toLowerCase()
+                    === "running"
+            );
+            const cleanupRecovery = recoveries.find(
+                (recovery) =>
+                    ["interrupted", "failed"].includes(
+                        String(recovery.recovery_status || "").toLowerCase()
+                    ) &&
+                    recovery.recovery_details?.post_restore_verified !== true
+            );
+            forceCleanupButton.style.display = cleanupRecovery
                 ? "inline-block"
                 : "none";
+            forceCleanupButton.disabled = Boolean(activeRecovery);
             forceCleanupButton.dataset.forceCleanupSystemId = String(
                 selectedSystemId
             );
+            forceCleanupButton.title = activeRecovery
+                ? "A recovery is already running; wait for it to finish."
+                : cleanupRecovery
+                    ? `Retry recovery record #${cleanupRecovery.id}.`
+                    : "";
+
+            const unresolvedRecovery = activeRecovery || cleanupRecovery;
+            blockedByRecovery = Boolean(unresolvedRecovery);
+            if (unresolvedRecovery) {
+                const message = getElement("controlled-simulation-message");
+                if (message && !controlledSimulationInProgress) {
+                    message.textContent = activeRecovery
+                        ? "A VM recovery is still running. Wait for it to finish before starting another simulation."
+                        : "The previous VM restoration is unverified. Run force cleanup and verify the VM before starting another simulation.";
+                    message.className = "dashboard-message show error";
+                }
+            }
         }
+        runButton.disabled = controlledSimulationInProgress ||
+            blockedByRecovery;
     }
 
     function setupControlledSimulation() {
@@ -1396,8 +1481,12 @@ window.Dashboard = (() => {
 
         if (!form) return;
 
+        const targetSelect = getElement("controlled-simulation-target");
+        targetSelect?.addEventListener("change", renderControlledSimulationTargets);
+
         form.addEventListener("submit", async (event) => {
             event.preventDefault();
+            if (controlledSimulationInProgress) return;
 
             const select = getElement("controlled-simulation-target");
             const scenarioSelect = getElement(
@@ -1437,6 +1526,7 @@ window.Dashboard = (() => {
                         "The simulation request did not return an attack run ID."
                     );
                 }
+                setActiveSimulationRunId(attackRunId);
 
                 const deadline = Date.now() + 30 * 60 * 1000;
                 let progress = {
@@ -1458,7 +1548,7 @@ window.Dashboard = (() => {
                             `Simulation #${attackRunId} is still running in `
                             + "the background. Refresh the dashboard to check "
                             + "its latest status.";
-                        message.className = "dashboard-message show";
+                        message.className = "dashboard-message show warning";
                         return;
                     }
                     await new Promise((resolve) =>
@@ -1474,6 +1564,7 @@ window.Dashboard = (() => {
                     }
                 }
 
+                setActiveSimulationRunId(null);
                 await refreshDashboard();
                 const attackRun = progress.attack_run;
                 const recovery = progress.recovery
@@ -1483,9 +1574,11 @@ window.Dashboard = (() => {
                     attackRun,
                     recovery
                 );
-                message.className = attackRun.execution_status === "completed"
-                    ? "dashboard-message show"
-                    : "dashboard-message show error";
+                message.className =
+                    `dashboard-message show ${simulationWorkflowMessageStatus(
+                        attackRun,
+                        recovery
+                    )}`;
             } catch (error) {
                 const responseData = error.responseData || {};
                 const recovery = responseData.recovery || {};
@@ -1495,8 +1588,53 @@ window.Dashboard = (() => {
                         "Another simulation is still restoring this VM. "
                         + "This request was not run; wait for recovery to "
                         + "finish, then try again.";
-                    message.className = "dashboard-message show";
+                    message.className = "dashboard-message show warning";
                     return;
+                }
+
+                if (state.activeSimulationRunId !== null) {
+                    try {
+                        const latest = await window.API.getAttackRunStatus(
+                            state.activeSimulationRunId
+                        );
+                        const currentRun = latest?.attack_run;
+                        if (
+                            currentRun &&
+                            ["pending", "running"].includes(
+                                String(currentRun.execution_status).toLowerCase()
+                            )
+                        ) {
+                            message.textContent =
+                                `Could not confirm the status of simulation #${state.activeSimulationRunId}: ${error.message}. ` +
+                                "The run may still be active; it remains locked against duplicate submission. Refresh to check again.";
+                            message.className =
+                                "dashboard-message show warning";
+                            return;
+                        }
+                        if (currentRun) {
+                            setActiveSimulationRunId(null);
+                            await refreshDashboard();
+                            const currentRecovery = latest.recovery
+                                || getRecoveryForRun(currentRun.id)
+                                || null;
+                            message.textContent =
+                                formatSimulationWorkflowSummary(
+                                    currentRun,
+                                    currentRecovery
+                                );
+                            message.className =
+                                `dashboard-message show ${simulationWorkflowMessageStatus(
+                                    currentRun,
+                                    currentRecovery
+                                )}`;
+                            return;
+                        }
+                    } catch (statusError) {
+                        message.textContent =
+                            `Could not confirm simulation #${state.activeSimulationRunId}: ${statusError.message}. Do not start another run until its status is checked.`;
+                        message.className = "dashboard-message show error";
+                        return;
+                    }
                 }
 
                 const recoveryMessage = recovery.recovery_status
@@ -1523,9 +1661,10 @@ window.Dashboard = (() => {
                     + recoveryMessage
                     + snapshotMessage
                     + refreshMessage;
-                message.className = "dashboard-message show";
+                message.className = "dashboard-message show error";
             } finally {
-                controlledSimulationInProgress = false;
+                controlledSimulationInProgress =
+                    state.activeSimulationRunId !== null;
                 renderControlledSimulationTargets();
             }
         });
@@ -1533,6 +1672,7 @@ window.Dashboard = (() => {
         const forceCleanupButton = getElement("force-cleanup-vm");
         if (forceCleanupButton) {
             forceCleanupButton.addEventListener("click", async () => {
+                if (forceCleanupButton.disabled) return;
                 const systemId = Number(
                     forceCleanupButton.dataset.forceCleanupSystemId
                 );
@@ -1556,11 +1696,35 @@ window.Dashboard = (() => {
                 }
 
                 try {
-                    await window.API.forceCleanupVM(systemId);
+                    const result = await window.API.forceCleanupVM(systemId);
+                    if (result.cleaned_up !== true) {
+                        throw new Error(
+                            result.message || "The backend did not confirm VM cleanup."
+                        );
+                    }
                     await refreshDashboard();
+                    const latestRecovery = state.recoveries
+                        .filter(
+                            (recovery) =>
+                                Number(recovery.system_id) === systemId &&
+                                recovery.recovery_type
+                                    === "ATTACK_SIMULATION_SNAPSHOT"
+                        )
+                        .sort(
+                            (left, right) =>
+                                Number(right.id) - Number(left.id)
+                        )[0];
                     if (message) {
-                        message.textContent = "Force cleanup completed. You can now run simulations again.";
-                        message.className = "dashboard-message show success";
+                        const verified =
+                            latestRecovery?.recovery_status === "completed" &&
+                            latestRecovery.recovery_details
+                                ?.post_restore_verified === true;
+                        message.textContent = verified
+                            ? "Force cleanup completed and VM restoration was verified. You can now run simulations again."
+                            : "The backend reported cleanup, but the latest recovery record does not confirm restoration. Do not retry until VM state is verified.";
+                        message.className = verified
+                            ? "dashboard-message show success"
+                            : "dashboard-message show warning";
                     }
                 } catch (error) {
                     if (message) {
@@ -2035,7 +2199,6 @@ function renderTechniqueTacticHeatmap() {
         );
         showRuleDetail(selectedRule || null);
 
-        setupRuleLifecycleActions();
     }
 
     function setupRuleLifecycleActions() {
@@ -2838,8 +3001,14 @@ function renderEvaluationEvidenceGuidance(
         return;
     }
 
-    const attackNeeded = Math.max(0, 2 - dataset.attack_run_count);
-    const benignNeeded = Math.max(0, 2 - dataset.benign_run_count);
+    const attackNeeded = Math.max(
+        0,
+        MIN_EVALUATION_RUNS_PER_LABEL - dataset.attack_run_count
+    );
+    const benignNeeded = Math.max(
+        0,
+        MIN_EVALUATION_RUNS_PER_LABEL - dataset.benign_run_count
+    );
     const target = [
         dataset.system_name || `System ${dataset.system_id}`,
         dataset.system_ip || null,
@@ -4245,31 +4414,96 @@ function renderResponses() {
     // Refresh handling
     // --------------------------------------------------
 
-    async function refreshDashboard() {
-        const refreshButton = getElement("refresh-btn");
+    function refreshDashboard() {
+        if (refreshPromise) return refreshPromise;
 
+        const refreshButton = getElement("refresh-btn");
         if (refreshButton) {
             refreshButton.disabled = true;
             refreshButton.textContent = "Refreshing...";
         }
 
         const message = getElement("dashboard-message");
-
         if (message) {
             message.textContent = "Loading dashboard data...";
             message.className = "dashboard-message show loading";
         }
 
-        try {
+        refreshPromise = (async () => {
             await loadAllData();
-            renderDashboard();
+            let activeRunStatus = null;
+            if (state.activeSimulationRunId !== null) {
+                try {
+                    activeRunStatus = await window.API.getAttackRunStatus(
+                        state.activeSimulationRunId
+                    );
+                    if (!activeRunStatus?.attack_run) {
+                        throw new Error(
+                            "The simulation status response was invalid."
+                        );
+                    }
+                } catch (error) {
+                    const simulationMessage = getElement(
+                        "controlled-simulation-message"
+                    );
+                    if (simulationMessage) {
+                        simulationMessage.textContent =
+                            `Unable to refresh simulation #${state.activeSimulationRunId}: ${error.message}. The run remains locked against duplicate submission.`;
+                        simulationMessage.className =
+                            "dashboard-message show error";
+                    }
+                }
+            }
 
-        } finally {
+            if (activeRunStatus?.attack_run) {
+                const attackRun = activeRunStatus.attack_run;
+                const terminal = !["pending", "running"].includes(
+                    String(attackRun.execution_status || "").toLowerCase()
+                );
+                const simulationMessage = getElement(
+                    "controlled-simulation-message"
+                );
+                if (terminal) {
+                    setActiveSimulationRunId(null);
+                    controlledSimulationInProgress = false;
+                }
+                if (simulationMessage) {
+                    if (terminal) {
+                        const recovery = activeRunStatus.recovery
+                            || getRecoveryForRun(attackRun.id)
+                            || null;
+                        simulationMessage.textContent =
+                            formatSimulationWorkflowSummary(
+                                attackRun,
+                                recovery
+                            );
+                        simulationMessage.className =
+                            `dashboard-message show ${simulationWorkflowMessageStatus(
+                                attackRun,
+                                recovery
+                            )}`;
+                    } else {
+                        simulationMessage.textContent =
+                            `Simulation #${attackRun.id} is ${attackRun.execution_status}; refresh again to check progress.`;
+                        simulationMessage.className =
+                            "dashboard-message show warning";
+                    }
+                }
+            }
+
+            renderDashboard();
+            controlledSimulationInProgress =
+                state.activeSimulationRunId !== null;
+            renderControlledSimulationTargets();
+        })().finally(() => {
             if (refreshButton) {
                 refreshButton.disabled = false;
-                refreshButton.textContent = "Refresh";
+                refreshButton.textContent = "↻ Refresh Data";
             }
-        }
+            refreshPromise = null;
+        });
+
+        return refreshPromise;
     }
 
     // --------------------------------------------------
@@ -4278,6 +4512,7 @@ function renderResponses() {
 
     function initialize() {
         setupNavigation();
+        setupRuleLifecycleActions();
         setupRuleSelection();
         setupRuleFilters();
         setupMitreHeatmap();

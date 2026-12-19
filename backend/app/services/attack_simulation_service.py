@@ -38,6 +38,14 @@ class AttackSimulationError(RuntimeError):
         self.recovery = recovery
 
 
+class VagrantCommandError(RuntimeError):
+    def __init__(self, message, *, returncode=None, stdout="", stderr=""):
+        super().__init__(message)
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
 TECHNIQUE_SCENARIOS = {
     "safe_shell_telemetry": {
         "technique_id": "T1059.004",
@@ -227,6 +235,12 @@ ATTACK_RUN_FAILURES = (
     SQLAlchemyError,
 )
 
+ATTACK_RUN_TERMINAL_FAILURES = (
+    Exception,
+    KeyboardInterrupt,
+    SystemExit,
+)
+
 SCENARIO_AUDIT_COMMANDS = {
     "account_discovery": ("getent", "passwd", "root"),
     "system_information_discovery": ("uname", "--all"),
@@ -295,6 +309,7 @@ class AttackSimulationService:
             evidence_details={
                 "verification_status": "pending",
                 "missing_evidence_reasons": [],
+                "worker_status": "queued",
             },
             description=description,
         )
@@ -392,6 +407,7 @@ class AttackSimulationService:
                 evidence_details={
                     "verification_status": "pending",
                     "missing_evidence_reasons": [],
+                    "worker_status": "running",
                 },
                 started_at=started_at,
                 description=description,
@@ -405,6 +421,9 @@ class AttackSimulationService:
             attack_run.evidence_status = "pending"
             attack_run.started_at = started_at
             attack_run.completed_at = None
+            details = dict(attack_run.evidence_details or {})
+            details["worker_status"] = "running"
+            attack_run.evidence_details = details
         db.session.commit()
 
         snapshot_context = None
@@ -422,6 +441,7 @@ class AttackSimulationService:
             "verification_status": "execution_unverified",
             "missing_evidence_reasons": ["scenario_execution_not_verified"],
         }
+        collection = None
         try:
             snapshot_context = (
                 AttackRunSnapshotService.begin_for_attack(
@@ -430,15 +450,12 @@ class AttackSimulationService:
                     target,
                 )
             )
-            failure_stage = "scenario"
+            failure_stage = "scenario_execution"
             collection = execute_and_collect(
                 target,
                 attack_run.execution_id,
             )
-            if collection["execution"].get("status") != "verified":
-                raise RuntimeError(
-                    "The target did not independently verify scenario execution."
-                )
+            failure_stage = "evidence_assessment"
             scenario_started_at = collection["started_at"]
             scenario_completed_at = collection["completed_at"]
             if scenario_started_at is not None:
@@ -453,6 +470,7 @@ class AttackSimulationService:
                 completed_at=scenario_completed_at,
                 collection=collection,
             )
+            failure_stage = "evidence_persistence"
             log_samples = cls._build_evidence_log_samples(
                 system=system,
                 attack_run=attack_run,
@@ -475,6 +493,7 @@ class AttackSimulationService:
             if attack_run.completed_at is None:
                 attack_run.completed_at = datetime.now(timezone.utc)
             db.session.commit()
+            failure_stage = "hec_delivery"
             splunk_delivery = cls._forward_to_splunk(
                 system,
                 attack_run,
@@ -484,30 +503,102 @@ class AttackSimulationService:
                 **splunk_delivery,
                 "provenance": "Splunk HEC acknowledgement response",
             }
+            execution = evidence_details.get("execution", {})
+            if execution.get("status") != "verified":
+                simulation_error = RuntimeError(
+                    "The scenario action or its cleanup did not complete successfully."
+                )
+                attack_run.failure_reason = execution.get(
+                    "failure_reason",
+                    "scenario_execution_error",
+                )
+            failure_stage = "delivery_persistence"
             attack_run.evidence_details = evidence_details
             db.session.commit()
-        except ATTACK_RUN_FAILURES as error:
+        except ATTACK_RUN_TERMINAL_FAILURES as error:
             db.session.rollback()
             attack_run = db.session.get(AttackRun, attack_run.id)
-            attack_run.evidence_status = "execution_unverified"
-            evidence_details["verification_status"] = "execution_unverified"
-            evidence_details["execution"] = {
-                "status": "not_verified",
-                "provenance": "target command did not return verified execution",
+            failure_reason = cls._failure_reason(error, failure_stage)
+            if failure_stage in {
+                "evidence_persistence",
+                "hec_delivery",
+                "delivery_persistence",
+            }:
+                if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                    missing_reason = "worker_interrupted"
+                elif failure_stage == "hec_delivery":
+                    missing_reason = "hec_delivery_failed"
+                else:
+                    missing_reason = "evidence_persistence_failed"
+                evidence_details.setdefault(
+                    "missing_evidence_reasons",
+                    [],
+                )
+                if missing_reason not in evidence_details[
+                    "missing_evidence_reasons"
+                ]:
+                    evidence_details["missing_evidence_reasons"].append(
+                        missing_reason
+                    )
+                if failure_stage == "hec_delivery":
+                    evidence_details["splunk_delivery"] = {
+                        **splunk_delivery,
+                        "status": "failed",
+                        "failure_reason": missing_reason,
+                    }
+                attack_run.evidence_status = evidence_details.get(
+                    "verification_status",
+                    "execution_unverified",
+                )
+            elif failure_stage == "evidence_assessment" and collection:
+                missing_reason = "evidence_assessment_failed"
+                evidence_details["verification_status"] = "missing"
+                evidence_details["execution"] = {
+                    **collection["execution"],
+                    "started_at": collection["started_at"].isoformat(),
+                    "completed_at": collection["completed_at"].isoformat(),
+                    "scenario_pid": collection.get("scenario_pid"),
+                }
+                evidence_details["missing_evidence_reasons"] = [
+                    missing_reason,
+                ]
+                attack_run.evidence_status = "missing"
+            else:
+                missing_reason = (
+                    "worker_interrupted"
+                    if isinstance(error, (KeyboardInterrupt, SystemExit))
+                    else "scenario_execution_not_verified"
+                )
+                evidence_details["verification_status"] = (
+                    "execution_unverified"
+                )
+                evidence_details["execution"] = {
+                    "status": "not_verified",
+                    "provenance": (
+                        "Target command did not return verified execution"
+                    ),
+                }
+                evidence_details["missing_evidence_reasons"] = [
+                    missing_reason,
+                ]
+                attack_run.evidence_status = "execution_unverified"
+            evidence_details["failure"] = {
+                "stage": failure_stage,
+                "reason": missing_reason,
+                "error_type": type(error).__name__,
             }
-            evidence_details["missing_evidence_reasons"] = [
-                "scenario_execution_not_verified",
-            ]
-            attack_run.evidence_details = evidence_details
-            attack_run.failure_reason = cls._failure_reason(
-                error,
-                failure_stage,
+            evidence_details["worker_status"] = (
+                "interrupted"
+                if isinstance(error, (KeyboardInterrupt, SystemExit))
+                else "failed"
             )
+            attack_run.evidence_details = evidence_details
+            attack_run.failure_reason = failure_reason
             if attack_run.completed_at is None:
                 attack_run.completed_at = datetime.now(timezone.utc)
-            db.session.commit()
             simulation_error = error
 
+        recovery = None
         # If snapshot preparation began (a snapshot was taken or attempted)
         # but we never reached scenario execution, the VM may be left in a
         # bad state with an orphaned snapshot. Always attempt restoration so
@@ -516,7 +607,10 @@ class AttackSimulationService:
             try:
                 delivery_for_restoration = {
                     **splunk_delivery,
-                    "evidence_verified": False,
+                    "evidence_verified": (
+                        evidence_details.get("verification_status")
+                        == "verified"
+                    ),
                 }
                 recovery = AttackRunSnapshotService.restore_after_attack(
                     snapshot_context,
@@ -534,7 +628,7 @@ class AttackSimulationService:
                 }
                 attack_run.evidence_details = evidence_details
                 db.session.commit()
-            except ATTACK_RUN_FAILURES as restore_error:
+            except ATTACK_RUN_TERMINAL_FAILURES as restore_error:
                 db.session.rollback()
                 attack_run = db.session.get(AttackRun, attack_run.id)
                 evidence_details["restoration"] = {
@@ -547,6 +641,7 @@ class AttackSimulationService:
                     ),
                     "missing_evidence_reason": "snapshot_restoration_failed",
                 }
+                evidence_details["worker_status"] = "failed"
                 attack_run.evidence_details = evidence_details
                 attack_run.execution_status = "failed"
                 recovery_failure_reason = cls._failure_reason(
@@ -573,8 +668,7 @@ class AttackSimulationService:
                     recovery=snapshot_context["recovery"],
                 ) from restore_error
 
-        recovery = None
-        if snapshot_context is not None:
+        if snapshot_context is not None and simulation_error is None:
             try:
                 delivery_for_restoration = {
                     **splunk_delivery,
@@ -599,7 +693,7 @@ class AttackSimulationService:
                 }
                 attack_run.evidence_details = evidence_details
                 db.session.commit()
-            except ATTACK_RUN_FAILURES as error:
+            except ATTACK_RUN_TERMINAL_FAILURES as error:
                 db.session.rollback()
                 attack_run = db.session.get(AttackRun, attack_run.id)
                 evidence_details["restoration"] = {
@@ -612,6 +706,7 @@ class AttackSimulationService:
                     ),
                     "missing_evidence_reason": "snapshot_restoration_failed",
                 }
+                evidence_details["worker_status"] = "failed"
                 attack_run.evidence_details = evidence_details
                 attack_run.execution_status = "failed"
                 recovery_failure_reason = cls._failure_reason(
@@ -643,6 +738,8 @@ class AttackSimulationService:
             if attack_run.completed_at is None:
                 attack_run.completed_at = datetime.now(timezone.utc)
             db.session.commit()
+            if isinstance(simulation_error, (KeyboardInterrupt, SystemExit)):
+                raise simulation_error
             recovery_id = (
                 recovery.id
                 if recovery is not None
@@ -663,6 +760,9 @@ class AttackSimulationService:
             ) from simulation_error
 
         attack_run.execution_status = "completed"
+        evidence_details = dict(attack_run.evidence_details or {})
+        evidence_details["worker_status"] = "completed"
+        attack_run.evidence_details = evidence_details
         if attack_run.completed_at is None:
             attack_run.completed_at = datetime.now(timezone.utc)
         db.session.commit()
@@ -683,6 +783,8 @@ class AttackSimulationService:
             chain.append(cause)
             cause = cause.__cause__
 
+        if any(isinstance(item, (KeyboardInterrupt, SystemExit)) for item in chain):
+            return "worker_interrupted"
         messages = " ".join(
             str(item).casefold()
             for item in chain
@@ -696,6 +798,11 @@ class AttackSimulationService:
             for item in chain
         ):
             return "recovery_lock"
+        if any(
+            "recovery is unverified" in str(item).casefold()
+            for item in chain
+        ):
+            return "recovery_unverified"
 
         if any(
             isinstance(item, subprocess.TimeoutExpired)
@@ -704,13 +811,24 @@ class AttackSimulationService:
             return {
                 "snapshot": "snapshot_timeout",
                 "scenario": "ssh_timeout",
+                "scenario_execution": "ssh_timeout",
+                "evidence_assessment": "evidence_timeout",
+                "hec_delivery": "hec_delivery_timeout",
                 "recovery": "recovery_timeout",
-            }[stage]
+            }.get(stage, "operation_timeout")
 
         if stage == "snapshot":
             return "snapshot_error"
         if stage == "recovery":
             return "recovery_error"
+        if isinstance(error, VagrantCommandError):
+            return "scenario_command_error"
+        if stage == "hec_delivery":
+            return "hec_delivery_error"
+        if stage == "evidence_assessment":
+            return "evidence_error"
+        if stage in {"evidence_persistence", "delivery_persistence"}:
+            return "database_error"
         if "evidence" in messages or isinstance(
             error,
             (ValueError, KeyError, TypeError),
@@ -848,7 +966,13 @@ class AttackSimulationService:
         return False
 
     @classmethod
-    def _audit_group_matches(cls, scenario, execution_id, group):
+    def _audit_group_matches(
+        cls,
+        scenario,
+        execution_id,
+        group,
+        scenario_pid=None,
+    ):
         messages = group["messages"]
         if scenario in SCENARIO_AUDIT_PATHS:
             expected_path = SCENARIO_AUDIT_PATHS[scenario].format(
@@ -868,8 +992,11 @@ class AttackSimulationService:
                 for message in messages
             )
         arguments = SCENARIO_AUDIT_COMMANDS.get(scenario)
+        process_metadata = group["process_metadata"]
         return bool(
             arguments
+            and scenario_pid is not None
+            and process_metadata.get("ppid") == str(scenario_pid)
             and cls._audit_execve_matches(messages, arguments)
         )
 
@@ -891,7 +1018,11 @@ class AttackSimulationService:
         audit_events = cls._deduplicate_events(
             collection.get("audit_events", [])
         )
-        rejected = {"host_mismatch": 0, "timestamp_outside_window": 0}
+        rejected = {
+            "host_mismatch": 0,
+            "timestamp_outside_window": 0,
+            "timestamp_invalid": 0,
+        }
 
         def in_window_for_host(event):
             hostname = event.get("_HOSTNAME")
@@ -899,11 +1030,10 @@ class AttackSimulationService:
                 rejected["host_mismatch"] += 1
                 return False
             event_time = cls._event_timestamp(event)
-            if (
-                event_time is None
-                or event_time < started_at
-                or event_time > completed_at
-            ):
+            if event_time is None:
+                rejected["timestamp_invalid"] += 1
+                return False
+            if event_time < started_at or event_time > completed_at:
                 rejected["timestamp_outside_window"] += 1
                 return False
             return True
@@ -934,12 +1064,21 @@ class AttackSimulationService:
         audit_groups = cls._group_audit_events(audit_candidates)
         matched_audit_groups = [
             group for group in audit_groups
-            if cls._audit_group_matches(scenario, execution_id, group)
+            if cls._audit_group_matches(
+                scenario,
+                execution_id,
+                group,
+                collection.get("scenario_pid"),
+            )
         ]
         for group in matched_audit_groups:
             if any(execution_id in message for message in group["messages"]):
                 group["correlation_basis"] = (
                     "execution_id_host_timestamp_audit_event_id"
+                )
+            elif scenario in SCENARIO_AUDIT_COMMANDS:
+                group["correlation_basis"] = (
+                    "execution_pid_host_timestamp_process_metadata"
                 )
             elif group["audit_event_id"] is not None:
                 group["correlation_basis"] = (
@@ -1005,6 +1144,10 @@ class AttackSimulationService:
         rejected_events = sum(rejected.values())
         if rejected_events:
             missing_reasons.append("unrelated_host_or_out_of_window_events_rejected")
+        if rejected["timestamp_invalid"]:
+            missing_reasons.append("event_timestamp_missing_or_invalid")
+        if rejected["timestamp_outside_window"]:
+            missing_reasons.append("event_timestamp_outside_execution_window")
 
         journal_status = (
             "action_verified"
@@ -1041,6 +1184,7 @@ class AttackSimulationService:
                 **collection["execution"],
                 "started_at": started_at.isoformat(),
                 "completed_at": completed_at.isoformat(),
+                "scenario_pid": collection.get("scenario_pid"),
             },
             "journal_evidence": {
                 "status": journal_status,
@@ -1227,15 +1371,38 @@ class AttackSimulationService:
             run_tag,
             marker,
         )
-        output = cls._run_vagrant(
-            executable,
-            ["ssh", target.machine_name, "-c", remote_command],
-            target,
-            timeout,
-        )
+        command_error = None
+        try:
+            output = cls._run_vagrant(
+                executable,
+                ["ssh", target.machine_name, "-c", remote_command],
+                target,
+                timeout,
+            )
+        except VagrantCommandError as error:
+            command_error = error
+            output = error.stdout
         scenario_started_at, scenario_completed_at = (
             cls._parse_scenario_timestamps(output)
         )
+        scenario_pid, action_exit_code, cleanup_exit_code = (
+            cls._parse_scenario_execution_status(output)
+        )
+        execution_status = (
+            "verified"
+            if command_error is None
+            and action_exit_code == 0
+            and cleanup_exit_code == 0
+            else "failed"
+        )
+        if cleanup_exit_code:
+            execution_failure_reason = "scenario_cleanup_failed"
+        elif action_exit_code:
+            execution_failure_reason = "scenario_action_failed"
+        elif command_error is not None:
+            execution_failure_reason = "scenario_command_failed"
+        else:
+            execution_failure_reason = None
 
         journal_events = []
         audit_events = []
@@ -1254,6 +1421,8 @@ class AttackSimulationService:
                 cls._matches_shell_marker,
                 marker,
             )
+        except (KeyboardInterrupt, SystemExit):
+            raise
         except ATTACK_RUN_FAILURES as error:
             collection_errors.append({
                 "source": "journal",
@@ -1279,6 +1448,8 @@ class AttackSimulationService:
                     lambda event, key: True,
                     None,
                 )
+            except (KeyboardInterrupt, SystemExit):
+                raise
             except ATTACK_RUN_FAILURES as error:
                 collection_errors.append({
                     "source": "auditd",
@@ -1289,12 +1460,26 @@ class AttackSimulationService:
         return (
             {
                 "execution": {
-                    "status": "verified",
+                    "status": execution_status,
                     "provenance": (
-                        "Vagrant command exit status and target-reported "
-                        "start/end timestamps"
+                        "Target-reported action and cleanup exit statuses "
+                        "with UTC timestamps and a per-run process ID"
+                    ),
+                    "action_exit_code": action_exit_code,
+                    "cleanup_exit_code": cleanup_exit_code,
+                    "failure_reason": execution_failure_reason,
+                    "command_exit_code": (
+                        command_error.returncode
+                        if command_error is not None
+                        else None
+                    ),
+                    "command_error_type": (
+                        type(command_error).__name__
+                        if command_error is not None
+                        else None
                     ),
                 },
+                "scenario_pid": scenario_pid,
                 "started_at": scenario_started_at,
                 "completed_at": scenario_completed_at,
                 "evidence_key": marker,
@@ -1341,6 +1526,7 @@ class AttackSimulationService:
             *variables,
             "cleanup() {",
             "  result=$?",
+            "  action_status=$result",
             "  trap - EXIT HUP INT TERM",
             "  set +e",
             "  cleanup_status=0",
@@ -1350,12 +1536,15 @@ class AttackSimulationService:
             ],
             '  run_completed_at=$(date -u +%Y-%m-%dT%H:%M:%S.%6NZ)',
             '  printf "INFRASECURE_RUN_END=%s\\n" "$run_completed_at"',
+            '  printf "INFRASECURE_ACTION_EXIT=%s\\n" "$action_status"',
+            '  printf "INFRASECURE_CLEANUP_EXIT=%s\\n" "$cleanup_status"',
             '  if [ "$result" -eq 0 ]; then result="$cleanup_status"; fi',
             '  exit "$result"',
             "}",
             "trap cleanup EXIT HUP INT TERM",
             'run_started_at=$(date -u +%Y-%m-%dT%H:%M:%S.%6NZ)',
             'printf "INFRASECURE_RUN_START=%s\\n" "$run_started_at"',
+            'printf "INFRASECURE_RUN_PID=%s\\n" "$$"',
             *definition["actions"],
             'logger --tag "$run_tag" -- "$marker"',
         ]
@@ -1399,6 +1588,33 @@ class AttackSimulationService:
                 "The target scenario end timestamp precedes its start."
             )
         return started_at, completed_at
+
+    @staticmethod
+    def _parse_scenario_execution_status(output):
+        fields = {}
+        for line in output.splitlines():
+            key, separator, value = line.partition("=")
+            if separator and key in {
+                "INFRASECURE_RUN_PID",
+                "INFRASECURE_ACTION_EXIT",
+                "INFRASECURE_CLEANUP_EXIT",
+            }:
+                fields[key] = value.strip()
+
+        try:
+            scenario_pid = int(fields["INFRASECURE_RUN_PID"])
+            action_exit_code = int(fields["INFRASECURE_ACTION_EXIT"])
+            cleanup_exit_code = int(fields["INFRASECURE_CLEANUP_EXIT"])
+        except (KeyError, ValueError) as error:
+            raise RuntimeError(
+                "The target did not return valid process and cleanup status markers."
+            ) from error
+
+        if scenario_pid <= 0 or action_exit_code < 0 or cleanup_exit_code < 0:
+            raise ValueError(
+                "The target returned an invalid scenario process or exit status."
+            )
+        return scenario_pid, action_exit_code, cleanup_exit_code
 
     @classmethod
     def _execute_ssh_auth_failure_and_collect(cls, target, execution_id):
@@ -1487,6 +1703,8 @@ class AttackSimulationService:
                 cls._matches_ssh_auth_failure,
                 username,
             )
+        except (KeyboardInterrupt, SystemExit):
+            raise
         except ATTACK_RUN_FAILURES as error:
             journal_events = []
             collection_errors.append({
@@ -1632,7 +1850,12 @@ class AttackSimulationService:
             )
             if detail:
                 message += f": {detail[-1000:]}"
-            raise RuntimeError(message) from error
+            raise VagrantCommandError(
+                message,
+                returncode=error.returncode,
+                stdout=error.stdout or error.output or "",
+                stderr=error.stderr or "",
+            ) from error
         return result.stdout
 
     @staticmethod
@@ -1653,10 +1876,16 @@ class AttackSimulationService:
             return {
                 "status": "not_attempted",
                 "acknowledged": 0,
+                "attempted": 0,
+                "failed": 0,
                 "total": 0,
+                "failures": [],
             }
 
         acknowledged = 0
+        attempted = 0
+        not_configured = 0
+        failures = []
 
         for log_sample in log_samples:
             parsed_data = log_sample.parsed_data
@@ -1687,33 +1916,53 @@ class AttackSimulationService:
                 "journal_event": journal_event,
             }
 
+            attempted += 1
             try:
                 result = SplunkHecService.send_event(
                     event,
                     host,
                     log_sample.timestamp,
                 )
-            except SplunkHecError:
+            except SplunkHecError as error:
                 current_app.logger.exception(
                     "Splunk HEC delivery failed for attack run %s",
                     attack_run.id,
                 )
-                return {
-                    "status": "failed",
-                    "acknowledged": acknowledged,
-                    "total": len(log_samples),
-                }
+                failures.append({
+                    "event_id": parsed_data["_splunk_event_id"],
+                    "error_type": type(error).__name__,
+                    "reason": str(error),
+                })
+                continue
 
             if result["status"] == "acknowledged":
                 acknowledged += 1
+            elif result["status"] == "not_configured":
+                not_configured += 1
+            else:
+                failures.append({
+                    "event_id": parsed_data["_splunk_event_id"],
+                    "error_type": "UnexpectedAcknowledgement",
+                    "reason": (
+                        "Splunk HEC returned an unrecognized delivery status."
+                    ),
+                })
 
-        status = (
-            "acknowledged"
-            if acknowledged == len(log_samples)
-            else "not_configured"
-        )
+        if failures:
+            status = "partial" if acknowledged else "failed"
+        elif not_configured:
+            status = (
+                "partial"
+                if acknowledged
+                else "not_configured"
+            )
+        else:
+            status = "acknowledged"
         return {
             "status": status,
             "acknowledged": acknowledged,
+            "attempted": attempted,
+            "failed": len(failures),
             "total": len(log_samples),
+            "failures": failures,
         }

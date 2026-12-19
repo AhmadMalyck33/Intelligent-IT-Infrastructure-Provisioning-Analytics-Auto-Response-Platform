@@ -115,6 +115,57 @@ def test_attack_snapshot_integrity_race_returns_already_running_error(
         ).count() == 1
 
 
+def test_snapshot_start_refuses_attack_run_terminalized_by_reconciliation(
+    app,
+    monkeypatch,
+):
+    with app.app_context():
+        system = create_system()
+        attack_run = AttackRun(
+            system_id=system.id,
+            technique_id="T1059",
+            technique_name="Command and Scripting Interpreter",
+            execution_status="failed",
+            execution_id="0123456789abcdef0123456789abcdef",
+        )
+        db.session.add(attack_run)
+        db.session.commit()
+        target = SimpleNamespace(
+            machine_name="target03",
+            virtualbox_name="InfraSecure-target03",
+            expected_vm_uuid=None,
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_inspect_vm",
+            classmethod(lambda cls, _target: ("poweroff", "vm-uuid")),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_vagrant_state",
+            classmethod(lambda cls, _target: "poweroff"),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_list_snapshots",
+            classmethod(lambda cls, _target: []),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_check_snapshot_disk_space",
+            classmethod(lambda cls, _target: None),
+        )
+
+        with pytest.raises(AttackSnapshotError, match="no longer active"):
+            AttackRunSnapshotService.begin_for_attack(
+                system,
+                attack_run,
+                target,
+            )
+
+        assert RecoveryLog.query.filter_by(system_id=system.id).count() == 0
+
+
 def test_approved_restore_integrity_race_returns_already_running_error(
     app,
     monkeypatch,

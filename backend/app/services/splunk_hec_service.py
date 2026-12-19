@@ -27,6 +27,8 @@ class SplunkHecService:
                 "Splunk HEC URL and token must both be configured."
             )
 
+        SplunkService.validate_service_url(url, "Splunk HEC")
+
         payload = {
             "time": timestamp.timestamp(),
             "host": host,

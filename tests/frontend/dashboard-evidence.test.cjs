@@ -284,12 +284,15 @@ test("readiness counts verified attack and explicit benign provenance groups", (
         attackRuns: [
             {
                 ...run(11, "T1110"),
-                evidence_status: "verified"
+                system_id: 1,
+                execution_id: "a".repeat(32),
+                evidence_status: "verified",
+                evidence_details: { verification_status: "verified" }
             },
             {
                 ...run(12, "BENIGN"),
                 test_name: "benign_admin_workload",
-                attack_name: "benign_admin_workload:abc"
+                attack_name: `benign_admin_workload:${"b".repeat(32)}`
             }
         ],
         logs: [
@@ -299,6 +302,12 @@ test("readiness counts verified attack and explicit benign provenance groups", (
                 source: "journald:ssh",
                 parsed_data: {
                     event_origin: "controlled_lab_simulation",
+                    technique_id: "T1110",
+                    system_id: 1,
+                    execution_id: "a".repeat(32),
+                    evidence_source: "journal",
+                    evidence_verification: "action_specific",
+                    _splunk_event_id: "c".repeat(64),
                     journal_event: { MESSAGE: "verified event" }
                 }
             },
@@ -309,8 +318,15 @@ test("readiness counts verified attack and explicit benign provenance groups", (
                 parsed_data: {
                     label: "benign",
                     sample_type: "benign_admin_workload",
+                    workload_id: "b".repeat(32),
+                    session_id: "d".repeat(32),
+                    _splunk_event_id: "e".repeat(64),
                     event_origin: "native_systemd_journal",
-                    test_only: false
+                    test_only: false,
+                    journal_event: {
+                        _SYSTEMD_UNIT: "ssh.service",
+                        MESSAGE: "Accepted publickey for vagrant from 192.168.56.1"
+                    }
                 }
             },
             {
@@ -415,9 +431,10 @@ test("labeled evaluation dataset requires a validated rule and compatible indepe
     };
     const attackRuns = [];
     const logs = [];
-    for (let index = 0; index < 4; index += 1) {
-        const isAttack = index < 2;
+    for (let index = 0; index < 10; index += 1) {
+        const isAttack = index < 5;
         const id = index + 1;
+        const runUuid = id.toString(16).padStart(32, "0");
         const startedAt = new Date(Date.UTC(2026, 0, 1, 0, index * 5));
         const completedAt = new Date(startedAt.getTime() + 60_000);
         attackRuns.push({
@@ -425,10 +442,15 @@ test("labeled evaluation dataset requires a validated rule and compatible indepe
             system_id: 1,
             technique_id: isAttack ? "T1059.004" : "BENIGN",
             execution_status: "completed",
+            evidence_status: isAttack ? "verified" : "legacy_unverified",
+            evidence_details: isAttack
+                ? { verification_status: "verified" }
+                : null,
+            execution_id: isAttack ? runUuid : null,
             test_name: isAttack ? "safe_shell" : "benign_admin_workload",
             attack_name: isAttack
                 ? "safe_shell"
-                : `benign_admin_workload:${id}`,
+                : `benign_admin_workload:${runUuid}`,
             started_at: startedAt.toISOString(),
             completed_at: completedAt.toISOString()
         });
@@ -440,7 +462,14 @@ test("labeled evaluation dataset requires a validated rule and compatible indepe
             parsed_data: isAttack
                 ? {
                     event_origin: "controlled_lab_simulation",
+                    technique_id: "T1059.004",
+                    system_id: 1,
+                    execution_id: runUuid,
+                    evidence_source: "journal",
+                    evidence_verification: "action_specific",
+                    _splunk_event_id: runUuid.padStart(64, "0"),
                     journal_event: {
+                        __CURSOR: `attack-cursor-${id}`,
                         _HOSTNAME: "lab-target",
                         _SYSTEMD_UNIT: "ssh.service",
                         MESSAGE: "safe shell telemetry"
@@ -449,12 +478,16 @@ test("labeled evaluation dataset requires a validated rule and compatible indepe
                 : {
                     label: "benign",
                     sample_type: "benign_admin_workload",
+                    workload_id: runUuid,
+                    session_id: runUuid,
+                    _splunk_event_id: runUuid.padStart(64, "0"),
                     test_only: false,
                     event_origin: "native_systemd_journal",
                     journal_event: {
+                        __CURSOR: `benign-cursor-${id}`,
                         _HOSTNAME: "lab-target",
                         _SYSTEMD_UNIT: "ssh.service",
-                        MESSAGE: "routine administration"
+                        MESSAGE: "Accepted publickey for vagrant from 192.168.56.1"
                     }
                 }
         });
@@ -481,12 +514,12 @@ test("labeled evaluation dataset requires a validated rule and compatible indepe
     });
 
     assert.equal(result.ready, true);
-    assert.equal(result.attack_run_count, 2);
-    assert.equal(result.benign_run_count, 2);
+    assert.equal(result.attack_run_count, 5);
+    assert.equal(result.benign_run_count, 5);
     assert.equal(result.system_id, 1);
     assert.equal(result.system_ip, "192.168.56.30");
     assert.ok(result.events.some((event) => event.log_sample_id === 101));
-    assert.equal(result.events.filter((event) => event.is_positive).length, 2);
+    assert.equal(result.events.filter((event) => event.is_positive).length, 5);
 
     const insufficient = buildLabeledEvaluationDataset({
         rule: {
@@ -504,11 +537,11 @@ test("labeled evaluation dataset requires a validated rule and compatible indepe
             }
         },
         attackRuns,
-        logs: logs.filter((sample) => sample.id !== 104),
+        logs: logs.filter((sample) => sample.id !== 109),
         systems: [system]
     });
     assert.equal(insufficient.ready, false);
-    assert.equal(insufficient.benign_run_count, 1);
+    assert.equal(insufficient.benign_run_count, 4);
 });
 
 test("labeled evaluation dataset rejects rules without Splunk validation", () => {

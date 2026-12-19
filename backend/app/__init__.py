@@ -116,10 +116,13 @@ def create_app(test_config=None):
     if (
         not isinstance(secret_key, str)
         or not secret_key.strip()
+        or secret_key != secret_key.strip()
         or secret_key.strip() == "replace_with_a_private_random_value"
+        or (not app.testing and len(secret_key) < 32)
     ):
         raise RuntimeError(
-            "SECRET_KEY must be configured with a private, non-example value."
+            "SECRET_KEY must be a private, non-example value of at least "
+            "32 characters."
         )
 
     api_key = app.config.get("INFRASECURE_API_KEY")
@@ -128,9 +131,11 @@ def create_app(test_config=None):
         or not api_key.strip()
         or api_key != api_key.strip()
         or api_key.strip() == "replace_with_a_private_random_api_key"
+        or (not app.testing and len(api_key) < 32)
     ):
         raise RuntimeError(
-            "INFRASECURE_API_KEY must be configured with a private value."
+            "INFRASECURE_API_KEY must be a private value of at least "
+            "32 characters."
         )
 
     webhook_token = app.config.get("SPLUNK_WEBHOOK_TOKEN")
@@ -298,19 +303,39 @@ def create_app(test_config=None):
     # Initialize database migration support
     migrate.init_app(app, db)
 
-    if app.config.get("RECOVERY_RECONCILER_ON_STARTUP") is True:
+    if (
+        app.config.get("RECOVERY_RECONCILER_ON_STARTUP") is True
+        or app.config.get("ATTACK_RUN_RECONCILER_ON_STARTUP") is True
+    ):
         from app.services.recovery_reconciler import (
             reconcile_stale_recoveries,
+            reconcile_stale_attack_runs,
         )
+        from app.services.attack_run_worker import resume_pending_attack_runs
 
         with app.app_context():
-            result = reconcile_stale_recoveries(
-                app.config["RECOVERY_STALE_MAX_AGE_MINUTES"]
-            )
-        app.logger.info(
-            "Startup recovery reconciliation interrupted %s stale records",
-            result["reconciled_count"],
-        )
+            if app.config.get("RECOVERY_RECONCILER_ON_STARTUP") is True:
+                recovery_result = reconcile_stale_recoveries(
+                    app.config["RECOVERY_STALE_MAX_AGE_MINUTES"]
+                )
+                app.logger.info(
+                    "Startup recovery reconciliation interrupted %s stale records",
+                    recovery_result["reconciled_count"],
+                )
+            if app.config.get("ATTACK_RUN_RECONCILER_ON_STARTUP") is True:
+                attack_result = reconcile_stale_attack_runs(
+                    app.config["RECOVERY_STALE_MAX_AGE_MINUTES"],
+                )
+                resume_result = resume_pending_attack_runs(app)
+                app.logger.info(
+                    "Startup attack-run reconciliation failed %s stale runs "
+                    "and deferred %s with active recoveries; resumed %s "
+                    "pending runs and failed %s non-resumable runs",
+                    attack_result["reconciled_count"],
+                    attack_result["deferred_count"],
+                    resume_result["submitted_count"],
+                    resume_result["failed_count"],
+                )
 
     # Register API blueprints
     app.register_blueprint(system_bp)

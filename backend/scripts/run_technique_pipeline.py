@@ -2,6 +2,7 @@
 """Run and report a fail-fast, single-technique lab pipeline."""
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
@@ -29,6 +30,7 @@ DEFAULT_POLL_SECONDS = 5.0
 DEFAULT_SIMULATION_INTERVAL_SECONDS = 155.0
 DEFAULT_RUN_TIMEOUT_SECONDS = 1800
 DEFAULT_RECOVERY_TIMEOUT_SECONDS = 900
+MIN_EVALUATION_RUNS_PER_LABEL = 5
 SUPPORTED_TECHNIQUES = {
     "T1059.004": {
         "name": "Command and Scripting Interpreter: Unix Shell",
@@ -304,11 +306,14 @@ class TechniquePipelineRunner:
             attack_sample_ids
         ):
             raise PipelineFailure("attack_seed_sample_ids_required_and_unique")
-        if len(benign_sample_ids) < 2 or len(set(benign_sample_ids)) != len(
-            benign_sample_ids
+        if (
+            len(benign_sample_ids) < MIN_EVALUATION_RUNS_PER_LABEL
+            or len(set(benign_sample_ids)) != len(
+                benign_sample_ids
+            )
         ):
             raise PipelineFailure(
-                "at_least_two_unique_benign_seed_sample_ids_required"
+                "at_least_five_unique_benign_seed_sample_ids_required"
             )
         if any(not _is_positive_id(item) for item in (
             *attack_sample_ids,
@@ -540,6 +545,8 @@ class TechniquePipelineRunner:
         )
         if not isinstance(event_host, str) or not event_host.strip():
             raise PipelineFailure("seed_sample_missing_host")
+        if sample["source"] != f"journald:{event_host}":
+            raise PipelineFailure("seed_sample_source_host_mismatch")
 
         run_id = sample["attack_run_id"]
         run_response = self._call("GET", f"/api/attack-runs/{run_id}")
@@ -572,22 +579,82 @@ class TechniquePipelineRunner:
             raise PipelineFailure("seed_sample_outside_run_window")
 
         if positive:
+            evidence_source = parsed.get("evidence_source")
+            expected_origin = (
+                "controlled_lab_auditd"
+                if evidence_source == "auditd"
+                else "controlled_lab_simulation"
+            )
+            event_identity = json.dumps(
+                {
+                    "execution_id": parsed.get("execution_id"),
+                    "evidence_source": evidence_source,
+                    "event": journal,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
             if (
                 run.get("technique_id") != self.technique_id
                 or parsed.get("technique_id") != self.technique_id
-                or not str(parsed.get("event_origin", "")).startswith(
-                    "controlled_lab_"
-                )
+                or parsed.get("system_id") != self.system_id
+                or parsed.get("execution_id") != run.get("execution_id")
+                or parsed.get("event_origin") != expected_origin
+                or parsed.get("evidence_verification") != "action_specific"
+                or evidence_source not in {"journal", "auditd"}
+                or parsed.get("_splunk_event_id")
+                != hashlib.sha256(
+                    event_identity.encode("utf-8")
+                ).hexdigest()
             ):
                 raise PipelineFailure("attack_seed_technique_mismatch")
-            if run.get("evidence_status") != "verified":
+            if (
+                run.get("evidence_status") != "verified"
+                or not isinstance(run.get("evidence_details"), dict)
+                or run["evidence_details"].get("verification_status")
+                != "verified"
+            ):
                 raise PipelineFailure("attack_seed_evidence_not_verified")
-        elif (
-            run.get("technique_id") != "BENIGN"
-            or run.get("test_name") != "benign_admin_workload"
-            or parsed.get("label") != "benign"
-        ):
-            raise PipelineFailure("benign_seed_provenance_mismatch")
+        else:
+            workload_id = str(run.get("attack_name") or "").removeprefix(
+                "benign_admin_workload:"
+            )
+            expected_origin = (
+                "native_auditd"
+                if pair[0] == "auditd"
+                else "native_systemd_journal"
+            )
+            cursor = journal.get("__CURSOR")
+            message = str(journal.get("MESSAGE", ""))
+            expected_message = (
+                re.search(r'\bkey="?infrasecure_execve"?\b', message)
+                and re.search(r"\bauid=1000\b", message)
+                if pair[0] == "auditd"
+                else (
+                    "Accepted publickey for vagrant " in message
+                    or "session opened for user vagrant" in message
+                )
+            )
+            if (
+                run.get("technique_id") != "BENIGN"
+                or run.get("test_name") != "benign_admin_workload"
+                or re.fullmatch(r"[0-9a-f]{32}", workload_id) is None
+                or parsed.get("label") != "benign"
+                or parsed.get("sample_type") != "benign_admin_workload"
+                or parsed.get("workload_id") != workload_id
+                or not isinstance(parsed.get("session_id"), str)
+                or re.fullmatch(
+                    r"[0-9a-f]{32}",
+                    parsed["session_id"],
+                ) is None
+                or parsed.get("event_origin") != expected_origin
+                or parsed.get("test_only") is not False
+                or not isinstance(cursor, str)
+                or parsed.get("_splunk_event_id")
+                != hashlib.sha256(cursor.encode("utf-8")).hexdigest()
+                or not expected_message
+            ):
+                raise PipelineFailure("benign_seed_provenance_mismatch")
 
         return {
             "sample_id": sample_id,
@@ -630,10 +697,18 @@ class TechniquePipelineRunner:
             self._load_labeled_sample(sample_id, False, system)
             for sample_id in self.benign_sample_ids
         ]
-        if len({item["run_id"] for item in attack_samples}) < 1:
-            raise PipelineFailure("attack_seed_run_required")
-        if len({item["run_id"] for item in benign_samples}) < 2:
-            raise PipelineFailure("two_independent_benign_seed_runs_required")
+        attack_run_count = len({
+            item["run_id"] for item in attack_samples
+        })
+        benign_run_count = len({
+            item["run_id"] for item in benign_samples
+        })
+        if attack_run_count + self.run_count < MIN_EVALUATION_RUNS_PER_LABEL:
+            raise PipelineFailure(
+                "insufficient_attack_runs_after_requested_simulations"
+            )
+        if benign_run_count < MIN_EVALUATION_RUNS_PER_LABEL:
+            raise PipelineFailure("five_independent_benign_seed_runs_required")
 
         all_samples = attack_samples + benign_samples
         host = attack_samples[0]["host"]
@@ -666,9 +741,11 @@ class TechniquePipelineRunner:
                     "attack_runs": len({
                         item["run_id"] for item in attack_samples
                     }),
-                    "benign_runs": len({
-                        item["run_id"] for item in benign_samples
-                    }),
+                    "planned_attack_runs": attack_run_count + self.run_count,
+                    "benign_runs": benign_run_count,
+                    "minimum_runs_per_label": (
+                        MIN_EVALUATION_RUNS_PER_LABEL
+                    ),
                     "supported_journal_pair": list(pair),
                     "overlapping_windows": False,
                 },
@@ -866,9 +943,20 @@ class TechniquePipelineRunner:
         self._check(
             record,
             "action_evidence_verified",
-            run.get("evidence_status") == "verified",
+            (
+                run.get("evidence_status") == "verified"
+                and isinstance(run.get("evidence_details"), dict)
+                and run["evidence_details"].get("verification_status")
+                == "verified"
+                and isinstance(run.get("execution_id"), str)
+                and re.fullmatch(
+                    r"[0-9a-f]{32}",
+                    run["execution_id"],
+                ) is not None
+            ),
             {"evidence_status": run.get("evidence_status")},
         )
+        record["execution_id"] = run.get("execution_id")
         self._check(
             record,
             "utc_execution_window_valid",
@@ -929,18 +1017,38 @@ class TechniquePipelineRunner:
             if (
                 sample.get("attack_run_id") == record["attack_run_id"]
                 and isinstance(sample.get("source"), str)
-                and sample["source"].startswith("journald:")
+                and sample["source"] == f"journald:{context['host']}"
                 and isinstance(parsed, dict)
                 and str(parsed.get("test_only", "")).casefold()
                 not in {"true", "1", "yes"}
                 and parsed.get("technique_id") == self.technique_id
-                and isinstance(parsed.get("event_origin"), str)
-                and parsed["event_origin"].startswith("controlled_lab_")
+                and parsed.get("system_id") == self.system_id
+                and parsed.get("execution_id") == record.get("execution_id")
+                and parsed.get("evidence_verification") == "action_specific"
+                and parsed.get("evidence_source") in {"journal", "auditd"}
+                and parsed.get("event_origin") == (
+                    "controlled_lab_auditd"
+                    if parsed.get("evidence_source") == "auditd"
+                    else "controlled_lab_simulation"
+                )
+                and isinstance(parsed.get("_splunk_event_id"), str)
                 and pair == context["source_pair"]
                 and isinstance(journal.get("MESSAGE"), str)
                 and journal["MESSAGE"].strip()
             ):
-                candidates.append(sample)
+                identity = json.dumps(
+                    {
+                        "execution_id": parsed["execution_id"],
+                        "evidence_source": parsed["evidence_source"],
+                        "event": journal,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                if parsed["_splunk_event_id"] == hashlib.sha256(
+                    identity.encode("utf-8")
+                ).hexdigest():
+                    candidates.append(sample)
         if not candidates:
             raise PipelineFailure("no_supported_collected_event")
         valid_candidates = [
@@ -1635,7 +1743,7 @@ def build_parser():
         required=True,
         help=(
             "Sample from an independent completed benign workload run; "
-            "provide at least two."
+            f"provide at least {MIN_EVALUATION_RUNS_PER_LABEL}."
         ),
     )
     parser.add_argument(

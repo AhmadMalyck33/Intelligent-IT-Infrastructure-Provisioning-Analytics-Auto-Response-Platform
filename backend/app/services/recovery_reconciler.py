@@ -5,7 +5,7 @@ from flask import current_app
 from sqlalchemy import func
 
 from app.extensions import db
-from app.models import RecoveryLog
+from app.models import AttackRun, RecoveryLog
 from app.services.vm_control import VMControlError, VirtualBoxControl
 
 
@@ -51,54 +51,190 @@ def reconcile_stale_recoveries(max_age_minutes, attack_run_ids=None):
         query = query.filter(RecoveryLog.attack_run_id.in_(attack_run_ids))
 
     stale_rows = query.order_by(RecoveryLog.id.asc()).all()
-    inspection_cache = {}
     reconciled = []
 
     for stale_row in stale_rows:
-        details = stale_row.recovery_details
-        vm_name = details.get("vm_name") if isinstance(details, dict) else None
-        if vm_name not in inspection_cache:
-            inspection_cache[vm_name] = _inspect_vm(vm_name)
-
-        locked_row = (
-            RecoveryLog.query.filter_by(
-                id=stale_row.id,
-                recovery_status="running",
+        try:
+            locked_row = (
+                RecoveryLog.query.filter_by(
+                    id=stale_row.id,
+                    recovery_status="running",
+                )
+                .with_for_update()
+                .populate_existing()
+                .first()
             )
-            .with_for_update()
-            .populate_existing()
-            .first()
-        )
-        if locked_row is None or not _is_stale(locked_row, cutoff):
-            db.session.rollback()
-            continue
+            if locked_row is None or not _is_stale(locked_row, cutoff):
+                db.session.rollback()
+                continue
 
-        current_details = locked_row.recovery_details
-        if not isinstance(current_details, dict):
-            current_details = {}
-        else:
-            current_details = dict(current_details)
-        current_details["reconciliation"] = {
-            "reconciled_at": now.isoformat(),
-            "status": "interrupted",
-            "automatic_restore_performed": False,
-            "virtualbox_inspection": inspection_cache[vm_name],
-        }
-        locked_row.recovery_details = current_details
-        locked_row.recovery_status = "interrupted"
-        locked_row.completed_at = now
-        db.session.commit()
-        reconciled.append({
-            "recovery_id": locked_row.id,
-            "system_id": locked_row.system_id,
-            "attack_run_id": locked_row.attack_run_id,
-            "vm_name": vm_name,
-            "recovery_status": "interrupted",
-        })
+            details = locked_row.recovery_details
+            vm_name = details.get("vm_name") if isinstance(details, dict) else None
+            inspection = _inspect_vm(vm_name)
+            current_details = (
+                dict(details) if isinstance(details, dict) else {}
+            )
+            current_details["reconciliation"] = {
+                "reconciled_at": now.isoformat(),
+                "status": "interrupted",
+                "automatic_restore_performed": False,
+                "virtualbox_inspection": inspection,
+            }
+            locked_row.recovery_details = current_details
+            locked_row.recovery_status = "interrupted"
+            locked_row.completed_at = now
+            db.session.commit()
+            reconciled.append({
+                "recovery_id": locked_row.id,
+                "system_id": locked_row.system_id,
+                "attack_run_id": locked_row.attack_run_id,
+                "vm_name": vm_name,
+                "recovery_status": "interrupted",
+            })
+        except Exception:
+            db.session.rollback()
+            raise
 
     return {
         "reconciled_count": len(reconciled),
         "recoveries": reconciled,
+    }
+
+
+def reconcile_stale_attack_runs(
+    max_age_minutes,
+    attack_run_ids=None,
+    statuses=("pending", "running"),
+):
+    if (
+        isinstance(max_age_minutes, bool)
+        or not isinstance(max_age_minutes, int)
+        or max_age_minutes <= 0
+    ):
+        raise ValueError("max_age_minutes must be a positive integer")
+    statuses = tuple(statuses)
+    if not statuses or any(
+        status not in {"pending", "running"} for status in statuses
+    ):
+        raise ValueError("statuses must contain pending or running states")
+    if attack_run_ids is not None:
+        attack_run_ids = tuple(attack_run_ids)
+        if any(
+            isinstance(run_id, bool)
+            or not isinstance(run_id, int)
+            or run_id <= 0
+            for run_id in attack_run_ids
+        ):
+            raise ValueError("attack_run_ids must contain positive integers")
+        if not attack_run_ids:
+            return {
+                "reconciled_count": 0,
+                "deferred_count": 0,
+                "attack_runs": [],
+            }
+
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(minutes=max_age_minutes)
+    age_column = func.coalesce(AttackRun.started_at, AttackRun.created_at)
+    query = AttackRun.query.filter(
+        AttackRun.execution_status.in_(statuses),
+        age_column <= cutoff,
+    )
+    if attack_run_ids is not None:
+        query = query.filter(AttackRun.id.in_(attack_run_ids))
+
+    stale_ids = [
+        run_id
+        for (run_id,) in query.with_entities(AttackRun.id)
+        .order_by(AttackRun.id.asc())
+        .all()
+    ]
+    reconciled = []
+    deferred_count = 0
+    for run_id in stale_ids:
+        try:
+            run = (
+                AttackRun.query.filter(
+                    AttackRun.id == run_id,
+                    AttackRun.execution_status.in_(statuses),
+                )
+                .with_for_update()
+                .populate_existing()
+                .first()
+            )
+            if run is None or not _is_stale(run, cutoff):
+                db.session.rollback()
+                continue
+
+            if (
+                run.execution_status == "pending"
+                and isinstance(run.evidence_details, dict)
+                and run.evidence_details.get("worker_status") == "queued"
+            ):
+                db.session.rollback()
+                continue
+
+            active_recovery = RecoveryLog.query.filter_by(
+                system_id=run.system_id,
+                recovery_status="running",
+            ).first()
+            if active_recovery is not None:
+                deferred_count += 1
+                db.session.rollback()
+                continue
+
+            recovery = RecoveryLog.query.filter_by(
+                attack_run_id=run.id,
+            ).order_by(RecoveryLog.id.desc()).first()
+            details = dict(run.evidence_details or {})
+            reasons = details.get("missing_evidence_reasons")
+            missing_reasons = list(reasons) if isinstance(reasons, list) else []
+            if "worker_interrupted" not in missing_reasons:
+                missing_reasons.append("worker_interrupted")
+            details.update({
+                "verification_status": "execution_unverified",
+                "worker_status": "interrupted",
+                "missing_evidence_reasons": missing_reasons,
+                "reconciliation": {
+                    "reconciled_at": now.isoformat(),
+                    "reason": "stale_worker_after_restart_or_loss",
+                    "previous_execution_status": run.execution_status,
+                    "recovery_status": (
+                        recovery.recovery_status if recovery else "not_created"
+                    ),
+                    "restoration_verified": (
+                        isinstance(recovery.recovery_details, dict)
+                        and recovery.recovery_details.get(
+                            "post_restore_verified"
+                        ) is True
+                        if recovery
+                        else False
+                    ),
+                },
+            })
+            run.execution_status = "failed"
+            run.failure_reason = run.failure_reason or "worker_interrupted"
+            run.evidence_status = "execution_unverified"
+            run.evidence_details = details
+            run.completed_at = now
+            db.session.commit()
+            reconciled.append({
+                "attack_run_id": run.id,
+                "system_id": run.system_id,
+                "execution_status": "failed",
+                "failure_reason": run.failure_reason,
+                "recovery_status": (
+                    recovery.recovery_status if recovery else "not_created"
+                ),
+            })
+        except Exception:
+            db.session.rollback()
+            raise
+
+    return {
+        "reconciled_count": len(reconciled),
+        "deferred_count": deferred_count,
+        "attack_runs": reconciled,
     }
 
 

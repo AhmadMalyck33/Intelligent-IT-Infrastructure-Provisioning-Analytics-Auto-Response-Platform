@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -21,15 +22,25 @@ def _iso(value):
 
 
 def _seed_run(run_id, technique_id, start, test_name):
+    positive = technique_id != "BENIGN"
     return {
         "id": run_id,
         "system_id": 1,
         "technique_id": technique_id,
         "technique_name": "Test technique",
         "test_name": test_name,
+        "attack_name": (
+            "Controlled test scenario"
+            if positive
+            else f"benign_admin_workload:{run_id:032x}"
+        ),
         "execution_status": "completed",
         "evidence_status": (
-            "verified" if technique_id != "BENIGN" else "legacy_unverified"
+            "verified" if positive else "legacy_unverified"
+        ),
+        "execution_id": f"{run_id:032x}" if positive else None,
+        "evidence_details": (
+            {"verification_status": "verified"} if positive else None
         ),
         "started_at": _iso(start),
         "completed_at": _iso(start + timedelta(minutes=1)),
@@ -40,21 +51,55 @@ def _seed_sample(sample_id, run_id, start, positive):
     parsed = {
         "test_only": False,
         "journal_event": {
+            "__CURSOR": f"cursor-{run_id}-{sample_id}",
+            "__REALTIME_TIMESTAMP": str(
+                int((start + timedelta(seconds=30)).timestamp() * 1_000_000)
+            ),
             "_SYSTEMD_UNIT": "auditd",
             "SYSLOG_FACILITY": "22",
             "_HOSTNAME": "fyp-linux-target",
-            "MESSAGE": "type=EXECVE a0=fixture",
+            "MESSAGE": (
+                "type=EXECVE a0=fixture"
+                if positive
+                else (
+                    "type=SYSCALL syscall=execve success=yes "
+                    "key=infrasecure_execve auid=1000 a0=whoami"
+                )
+            ),
         },
     }
     if positive:
         parsed.update({
             "technique_id": "T1059.004",
             "event_origin": "controlled_lab_auditd",
+            "evidence_source": "auditd",
+            "evidence_verification": "action_specific",
+            "system_id": 1,
+            "execution_id": f"{run_id:032x}",
         })
+        identity = json.dumps(
+            {
+                "execution_id": parsed["execution_id"],
+                "evidence_source": "auditd",
+                "event": parsed["journal_event"],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        parsed["_splunk_event_id"] = hashlib.sha256(
+            identity.encode("utf-8")
+        ).hexdigest()
     else:
+        cursor = parsed["journal_event"]["__CURSOR"]
         parsed.update({
             "label": "benign",
             "event_origin": "native_auditd",
+            "sample_type": "benign_admin_workload",
+            "workload_id": f"{run_id:032x}",
+            "session_id": f"{sample_id:032x}",
+            "_splunk_event_id": hashlib.sha256(
+                cursor.encode("utf-8")
+            ).hexdigest(),
         })
     return {
         "id": sample_id,
@@ -94,6 +139,24 @@ class FakePipelineApi:
                 self.epoch + timedelta(hours=4),
                 "benign_admin_workload",
             ),
+            4: _seed_run(
+                4,
+                "BENIGN",
+                self.epoch + timedelta(hours=6),
+                "benign_admin_workload",
+            ),
+            5: _seed_run(
+                5,
+                "BENIGN",
+                self.epoch + timedelta(hours=8),
+                "benign_admin_workload",
+            ),
+            6: _seed_run(
+                6,
+                "BENIGN",
+                self.epoch + timedelta(hours=10),
+                "benign_admin_workload",
+            ),
         }
         self.seed_samples = {
             10: _seed_sample(10, 1, self.epoch, True),
@@ -109,16 +172,34 @@ class FakePipelineApi:
                 self.epoch + timedelta(hours=4),
                 False,
             ),
+            22: _seed_sample(
+                22,
+                4,
+                self.epoch + timedelta(hours=6),
+                False,
+            ),
+            23: _seed_sample(
+                23,
+                5,
+                self.epoch + timedelta(hours=8),
+                False,
+            ),
+            24: _seed_sample(
+                24,
+                6,
+                self.epoch + timedelta(hours=10),
+                False,
+            ),
         }
 
     @staticmethod
     def summary(completed_runs):
         return {
             "attack_runs": {
-                "total": 3 + completed_runs,
-                "by_status": {"completed": 3 + completed_runs},
+                "total": 6 + completed_runs,
+                "by_status": {"completed": 6 + completed_runs},
             },
-            "log_samples": {"total": 3 + completed_runs},
+            "log_samples": {"total": 6 + completed_runs},
             "ai_rules": {
                 "total": 1 + completed_runs,
                 "by_status": {"candidate": 1 + completed_runs},
@@ -192,6 +273,12 @@ class FakePipelineApi:
                     "execution_status": "failed" if failed else "completed",
                     "failure_reason": "scenario_error" if failed else None,
                     "evidence_status": "missing" if failed else "verified",
+                    "evidence_details": (
+                        None
+                        if failed
+                        else {"verification_status": "verified"}
+                    ),
+                    "execution_id": f"{run_id:032x}",
                     "started_at": _iso(start),
                     "completed_at": _iso(start + timedelta(minutes=1)),
                 }
@@ -315,7 +402,7 @@ class FakePipelineApi:
         raise AssertionError(f"Unexpected mocked request: {method} {path}")
 
 
-def make_runner(api, *, runs=1, execute=True, clock=None, sleep=None):
+def make_runner(api, *, runs=4, execute=True, clock=None, sleep=None):
     kwargs = {}
     if clock is not None:
         kwargs["clock"] = clock
@@ -327,7 +414,7 @@ def make_runner(api, *, runs=1, execute=True, clock=None, sleep=None):
         technique_id="T1059.004",
         run_count=runs,
         attack_sample_ids=[10],
-        benign_sample_ids=[20, 21],
+        benign_sample_ids=[20, 21, 22, 23, 24],
         execute=execute,
         poll_interval_seconds=0.1,
         simulation_interval_seconds=0,
@@ -338,11 +425,13 @@ def make_runner(api, *, runs=1, execute=True, clock=None, sleep=None):
 def test_runner_completes_each_pipeline_and_carries_forward_attack_groups():
     api = FakePipelineApi()
 
-    report = make_runner(api, runs=2).run()
+    report = make_runner(api, runs=4).run()
 
     assert report["overall"]["status"] == "PASS"
-    assert report["overall"]["completed_runs"] == 2
+    assert report["overall"]["completed_runs"] == 4
     assert [item["pass_fail"] for item in report["runs"]] == [
+        "PASS",
+        "PASS",
         "PASS",
         "PASS",
     ]
@@ -354,7 +443,7 @@ def test_runner_completes_each_pipeline_and_carries_forward_attack_groups():
     assert [
         len(payload["labeled_events"])
         for payload in api.evaluation_payloads
-    ] == [4, 5]
+    ] == [7, 8, 9, 10]
     recovery_checks = [
         index
         for index, request in enumerate(api.requests)
@@ -367,7 +456,7 @@ def test_runner_completes_each_pipeline_and_carries_forward_attack_groups():
         if request[0] == "POST"
         and request[1] == "/api/attack-runs/simulate"
     ]
-    assert len(simulation_posts) == 2
+    assert len(simulation_posts) == 4
     assert sum(index < simulation_posts[0] for index in recovery_checks) == 1
     assert any(
         simulation_posts[0] < index < simulation_posts[1]
@@ -379,7 +468,7 @@ def test_runner_completes_each_pipeline_and_carries_forward_attack_groups():
 def test_runner_stops_after_first_failed_simulation_and_does_not_generate_rule():
     api = FakePipelineApi(failure_on_run=0)
 
-    report = make_runner(api, runs=3).run()
+    report = make_runner(api, runs=4).run()
 
     assert report["overall"]["status"] == "FAIL"
     assert report["overall"]["failed_run_number"] == 1
@@ -397,7 +486,7 @@ def test_runner_stops_after_first_failed_simulation_and_does_not_generate_rule()
 def test_preflight_only_does_not_submit_mutating_requests():
     api = FakePipelineApi()
 
-    report = make_runner(api, runs=2, execute=False).run()
+    report = make_runner(api, runs=4, execute=False).run()
 
     assert report["overall"]["status"] == "PREFLIGHT_ONLY"
     assert not any(method == "POST" for method, _, _ in api.requests)

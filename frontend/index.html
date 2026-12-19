@@ -7,7 +7,7 @@
 
     <title>IT Infrastructure Security Platform</title>
 
-    <link rel="stylesheet" href="css/style.css?v=3">
+    <link rel="stylesheet" href="css/style.css?v=7">
 
     <!-- Chart.js for dashboard visualizations -->
     <script
@@ -523,6 +523,7 @@
                     </div>
 
                     <div class="panel">
+
                         <div class="panel-header">
                             <div>
                                 <h3>Controlled Lab Simulation</h3>
@@ -649,14 +650,15 @@
                                         <th>Technique ID</th>
                                         <th>Technique Name</th>
                                         <th>Recorded Runs</th>
-                                        <th>Coverage Status</th>
-                                        <th>Detection Evidence</th>
+                                        <th>Latest AI Assessment</th>
+                                        <th>Execution Evidence Status</th>
+                                        <th>Held-Out Detection Evidence</th>
                                     </tr>
                                 </thead>
 
                                 <tbody id="mitre-table">
                                     <tr>
-                                        <td colspan="5" class="empty-state">
+                                        <td colspan="6" class="empty-state">
                                             Loading MITRE technique records...
                                         </td>
                                     </tr>
@@ -685,6 +687,23 @@
                             <li><span class="heatmap-swatch heatmap-untested"></span>Untested</li>
                             <li><span class="heatmap-swatch heatmap-unavailable"></span>Evidence unavailable</li>
                         </ul>
+                        <div class="mitre-heatmap-controls">
+                            <label for="mitre-status-filter">Filter evidence status</label>
+                            <select id="mitre-status-filter">
+                                <option value="">All statuses</option>
+                                <option value="detected">Detected</option>
+                                <option value="missed">Missed</option>
+                                <option value="partial">Partial / false positive</option>
+                                <option value="untested">Untested</option>
+                                <option value="unavailable">Evidence unavailable</option>
+                            </select>
+                        </div>
+                        <p
+                            id="mitre-heatmap-detail"
+                            class="dashboard-message"
+                            role="status"
+                            aria-live="polite"
+                        ></p>
                         <div class="table-wrapper">
                             <table class="heatmap-table">
                                 <thead>
@@ -901,6 +920,52 @@
 
                     </div>
 
+                    <div class="panel evaluation-runner-panel">
+                        <div class="panel-header">
+                            <div>
+                                <h3>Run held-out evaluation</h3>
+                            </div>
+                        </div>
+                        <div class="evaluation-run-controls">
+                            <label for="evaluation-rule-select">Mapped lab AI rule</label>
+                            <select id="evaluation-rule-select">
+                                <option value="">Loading rules...</option>
+                            </select>
+                            <button
+                                id="validate-selected-rule"
+                                class="text-button"
+                                type="button"
+                                hidden
+                            >
+                                Validate selected rule in Splunk
+                            </button>
+                            <button
+                                id="run-labeled-evaluation"
+                                class="text-button"
+                                type="button"
+                                disabled
+                            >
+                                Run evaluation
+                            </button>
+                        </div>
+                        <p
+                            id="evaluation-run-status"
+                            class="evaluation-run-status"
+                            role="status"
+                            aria-live="polite"
+                        >
+                            Loading evaluation readiness...
+                        </p>
+                        <details
+                            id="evaluation-evidence-guidance"
+                            class="evaluation-evidence-guidance"
+                            hidden
+                        >
+                            <summary>Why evaluation is blocked and how to continue</summary>
+                            <div id="evaluation-evidence-guidance-content"></div>
+                        </details>
+                    </div>
+
                     <div class="panel evaluation-readiness-panel">
                         <div class="panel-header">
                             <div>
@@ -919,6 +984,13 @@
                         >
                             Loading provenance readiness...
                         </div>
+                        <div
+                            id="evaluation-workflow-explanation"
+                            class="evaluation-readiness-message"
+                            role="status"
+                        >
+                            Loading evaluation workflow status...
+                        </div>
                         <div class="table-wrapper">
                             <table>
                                 <thead>
@@ -926,7 +998,7 @@
                                         <th>AI Rule</th>
                                         <th>Attack Run</th>
                                         <th>Technique / Test</th>
-                                        <th>Model Assessment</th>
+                                        <th>Ollama Assessment</th>
                                         <th>Splunk Syntax</th>
                                         <th>Exact Source Event</th>
                                         <th>Candidate Status</th>
@@ -955,12 +1027,14 @@
                             <article class="architecture-card">
                                 <h4>Ollama · Llama 3.2 3B</h4>
                                 <p>Operational candidate-rule generation. Backend validation and human review remain required.</p>
-                                <span class="status-badge status-operational">Operational path</span>
+                                <span id="ollama-model-status-badge" class="status-badge status-operational">Operational path</span>
+                                <button id="ollama-model-check-btn" class="text-button" type="button">Refresh Ollama status</button>
                             </article>
                             <article class="architecture-card">
                                 <h4>SmolLM2 LoRA adapter</h4>
-                                <p>Separate LoRA experiment; not the frozen classification head. Its optional CPU advisory path is disabled by default and cannot trigger response actions.</p>
-                                <span class="status-badge status-optional">Optional advisory; disabled by default</span>
+                                <p>Separate LoRA experiment; not the frozen classification head. Its optional CPU advisory path requires human review and cannot trigger response actions.</p>
+                                <span id="smollm2-model-status-badge" class="status-badge status-optional">Checking status...</span>
+                                <button id="smollm2-model-check-btn" class="text-button" type="button">Run on latest eligible log</button>
                             </article>
                             <article class="architecture-card">
                                 <h4>Frozen SmolLM2 classification head</h4>
@@ -1297,10 +1371,10 @@
 
     <!-- JAVASCRIPT FILES -->
     <script src="js/config.js?v=3"></script>
-    <script src="js/api.js?v=4"></script>
+    <script src="js/api.js?v=7"></script>
     <script src="js/charts.js?v=3"></script>
-    <script src="js/evidence_views.js?v=2"></script>
-    <script src="js/dashboard.js?v=14"></script>
+    <script src="js/evidence_views.js?v=6"></script>
+    <script src="js/dashboard.js?v=25"></script>
 
 </body>
 </html>

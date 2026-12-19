@@ -1,9 +1,10 @@
 # Splunk-backed detection-rule evaluation
 
-The labeled-evaluation endpoint now executes each validated SPL candidate or
-active rule through the configured Splunk Management REST API. It evaluates
-held-out, completed attack-run windows containing labeled attack and benign
-SSH or auditd journal events. It does not fine-tune or retrain the AI model.
+The labeled-evaluation endpoint executes each validated SPL rule in candidate,
+approved, or active status through the configured Splunk Management REST API.
+It evaluates held-out, completed attack-run windows containing labeled attack
+and benign SSH or auditd journal events. It does not fine-tune or retrain the
+AI model.
 
 ## Requirements
 
@@ -28,6 +29,42 @@ SSH or auditd journal events. It does not fine-tune or retrain the AI model.
   completed evaluation.
 
 ## Submit labeled runs
+
+The **Evaluation & Comparison** page has a **Run held-out evaluation** control
+for Splunk-validated rules. It assembles compatible labeled run groups from
+saved lab evidence and stays disabled until at least two attack and two
+explicit benign groups are available. Starting an evaluation requires a
+separate confirmation; AI analysis and attack simulations never start one
+automatically. The backend remains authoritative and reports dataset or
+Splunk errors without recording a completed evaluation.
+
+The rule selector shows each rule's technique, source target, connectivity, and
+validation state. Reachable lab targets are listed first and selected by
+default unless the user chooses another rule. A locally valid candidate that
+still needs Splunk validation remains visible; **Validate selected rule in
+Splunk** runs the read-only syntax and source-event checks. It cannot be
+evaluated until both checks pass.
+
+The UI explains how many compatible groups are missing for the selected rule.
+Attack groups must use the same technique, registered lab system, host, and
+journal source as that rule. The benign collector supports the legacy Vagrant
+target at `192.168.56.30` and only the verified managed `target05` VM at
+`192.168.56.34`. For target05, it confirms the registered VirtualBox UUID,
+running state, guest hostname, address, and SSH service before collecting.
+It does not start a stopped VM. From the repository root, run it twice with
+the selected target's registered system ID to create two separate benign run
+groups:
+
+```powershell
+python backend\scripts\benign_admin_workload.py --system-id 3 --duration-seconds 90 --sessions 3 --minimum-events 1
+```
+
+Replace `3` with the registered system ID.
+Each invocation runs only bounded routine administration and stores genuine
+journal events that pass the benign-event checks. If the selected rule uses a
+different target, those benign runs are incompatible; do not combine data
+from different lab systems. Managed targets other than target05 remain
+unsupported.
 
 Start the backend from `backend`. Retrieve IDs from `GET /api/ai-rules/` and
 `GET /api/log-samples/`, then submit each sample with its run-level label and

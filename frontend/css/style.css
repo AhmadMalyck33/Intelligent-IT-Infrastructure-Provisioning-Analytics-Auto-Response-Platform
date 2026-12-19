@@ -554,6 +554,18 @@ button {
     cursor: not-allowed;
 }
 
+.log-ai-actions {
+    display: flex;
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.log-ai-actions .status-badge {
+    max-width: 180px;
+    white-space: normal;
+}
+
 .ai-model-status {
     margin-bottom: 8px;
     font-weight: 700;
@@ -891,6 +903,54 @@ tbody tr:last-child td {
     margin-bottom: 20px;
 }
 
+.evaluation-runner-panel {
+    margin-bottom: 20px;
+}
+
+.evaluation-run-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+}
+
+.evaluation-run-controls select {
+    min-width: 240px;
+    max-width: 100%;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    padding: 8px 10px;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+}
+
+.evaluation-run-status {
+    margin: 10px 0 0;
+    color: var(--text-secondary);
+}
+
+.evaluation-evidence-guidance {
+    margin-top: 10px;
+    color: var(--text-secondary);
+}
+
+.evaluation-evidence-guidance summary {
+    cursor: pointer;
+    color: var(--accent-blue);
+}
+
+.evaluation-evidence-guidance p {
+    margin: 8px 0;
+}
+
+.evaluation-evidence-guidance code {
+    display: block;
+    overflow-wrap: anywhere;
+    padding: 8px;
+    border-radius: 6px;
+    background: var(--bg-secondary);
+}
+
 .evaluation-readiness-message {
     margin: 0 0 14px;
     padding: 12px 14px;
@@ -899,6 +959,42 @@ tbody tr:last-child td {
     background: var(--bg-secondary);
     color: var(--text-secondary);
     line-height: 1.6;
+}
+
+.mitre-heatmap-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin: 0 0 14px;
+}
+
+.mitre-heatmap-controls select {
+    min-width: 220px;
+    max-width: 100%;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    padding: 8px 10px;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+}
+
+.mitre-heatmap-controls select option {
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+}
+
+.heatmap-cell {
+    cursor: pointer;
+}
+
+.heatmap-cell.heatmap-not_applicable {
+    cursor: default;
+}
+
+.heatmap-cell:focus {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 2px;
 }
 
 .heatmap-legend {

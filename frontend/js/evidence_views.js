@@ -540,11 +540,297 @@
         };
     }
 
+    function isSplunkValidatedRule(rule) {
+        const validation = rule?.analysis_result?.rule_validation;
+        return (
+            validation?.valid === true &&
+            validation.splunk_syntax_verified === true &&
+            validation.sample_event_matched === true
+        );
+    }
+
+    function buildEvaluationRuleOptions({ rules, attackRuns, systems }) {
+        const runsById = indexRuns(attackRuns);
+        const systemsById = new Map(
+            (Array.isArray(systems) ? systems : []).map(
+                (system) => [String(system?.id), system]
+            )
+        );
+        return (Array.isArray(rules) ? rules : [])
+            .filter((rule) => (
+                ["candidate", "approved", "active"].includes(
+                    String(rule?.status || "").toLowerCase()
+                ) &&
+                rule?.rule_type === "SPL" &&
+                rule?.analysis_result?.rule_validation?.valid === true
+            ))
+            .map((rule) => {
+                const run = runsById.get(String(rule.attack_run_id));
+                const system = systemsById.get(String(run?.system_id));
+                return {
+                    rule,
+                    run,
+                    system,
+                    validationReady: isSplunkValidatedRule(rule)
+                };
+            })
+            .filter(({ run, system }) => (
+                run &&
+                system &&
+                /^T[0-9]{4}(?:\.[0-9]{3})?$/.test(
+                    String(run.technique_id || "").toUpperCase()
+                ) &&
+                String(system.environment || "").toLowerCase() === "lab" &&
+                String(system.status || "").toLowerCase() !== "inactive" &&
+                system.configuration_state?.virtual_machine_state !== "destroyed"
+            ))
+            .sort((left, right) => {
+                const reachability = (entry) =>
+                    String(entry.system.connectivity_status || "").toLowerCase()
+                        === "reachable"
+                        ? 1
+                        : 0;
+                return reachability(right) - reachability(left) ||
+                    Number(right.rule.id) - Number(left.rule.id);
+            });
+    }
+
+    function buildLabeledEvaluationDataset({
+        rule,
+        attackRuns,
+        logs,
+        systems
+    }) {
+        const makeResult = (
+            events,
+            attackCount,
+            benignCount,
+            message,
+            metadata = {}
+        ) => ({
+            events,
+            attack_run_count: attackCount,
+            benign_run_count: benignCount,
+            ready: attackCount >= 2 && benignCount >= 2,
+            message,
+            ...metadata
+        });
+        const validation = rule?.analysis_result?.rule_validation;
+        if (
+            !["candidate", "approved", "active"].includes(
+                String(rule?.status || "").toLowerCase()
+            ) ||
+            rule?.rule_type !== "SPL" ||
+            validation?.valid !== true ||
+            validation?.splunk_syntax_verified !== true ||
+            validation?.sample_event_matched !== true
+        ) {
+            return makeResult([], 0, 0, "Select a rule that passed Splunk validation.");
+        }
+
+        const runsById = indexRuns(attackRuns);
+        const samples = Array.isArray(logs) ? logs : [];
+        const samplesById = new Map(
+            samples.map((sample) => [String(sample?.id), sample])
+        );
+        const systemsById = new Map(
+            (Array.isArray(systems) ? systems : []).map(
+                (system) => [String(system?.id), system]
+            )
+        );
+        const sourceSample = samplesById.get(
+            String(rule.source_log_sample_id)
+        );
+        const sourceRun = runsById.get(
+            String(sourceSample?.attack_run_id ?? rule.attack_run_id)
+        );
+        const sourceSystem = systemsById.get(String(sourceRun?.system_id));
+        if (
+            !sourceSample ||
+            !sourceRun ||
+            String(sourceRun.id) !== String(rule.attack_run_id) ||
+            !sourceSystem ||
+            String(sourceSystem.environment || "").toLowerCase() !== "lab"
+        ) {
+            return makeResult([], 0, 0, "The rule's source lab event is unavailable.");
+        }
+
+        const supportedOrigins = new Set([
+            "controlled_lab_simulation",
+            "controlled_lab_auditd",
+            "native_systemd_journal",
+            "native_auditd"
+        ]);
+        const sourceJournal = sourceSample.parsed_data?.journal_event;
+        const sourceHost = sourceJournal?._HOSTNAME ||
+            sourceSystem.hostname ||
+            sourceSystem.name;
+        const getEvidence = (sample, run) => {
+            const parsed = sample?.parsed_data || {};
+            const journal = parsed.journal_event;
+            const unit = String(journal?.SYSLOG_FACILITY || "") === "22"
+                ? "auditd"
+                : journal?._SYSTEMD_UNIT;
+            const source = unit === "auditd"
+                ? "systemd:journal:auditd"
+                : unit === "ssh.service"
+                    ? "systemd:journal:ssh"
+                    : null;
+            const startedAt = Date.parse(run?.started_at || "");
+            const completedAt = Date.parse(run?.completed_at || "");
+            const timestamp = Date.parse(sample?.timestamp || "");
+            const testOnly = ["true", "1", "yes"].includes(
+                String(parsed.test_only || "").toLowerCase()
+            );
+            if (
+                !run ||
+                String(run.execution_status || "").toLowerCase() !== "completed" ||
+                String(run.system_id) !== String(sourceRun.system_id) ||
+                !String(sample?.source || "").startsWith("journald:") ||
+                !journal ||
+                typeof journal.MESSAGE !== "string" ||
+                !journal.MESSAGE.trim() ||
+                !supportedOrigins.has(parsed.event_origin) ||
+                testOnly ||
+                !source ||
+                (journal._HOSTNAME || sourceSystem.hostname || sourceSystem.name)
+                    !== sourceHost ||
+                !Number.isFinite(startedAt) ||
+                !Number.isFinite(completedAt) ||
+                completedAt <= startedAt ||
+                !Number.isFinite(timestamp) ||
+                timestamp < startedAt ||
+                timestamp > completedAt
+            ) {
+                return null;
+            }
+            return {
+                sample,
+                run,
+                startedAt,
+                completedAt,
+                timestamp,
+                source,
+                host: sourceHost
+            };
+        };
+
+        const sourceEvidence = getEvidence(sourceSample, sourceRun);
+        const sourceTechnique = String(sourceRun.technique_id || "")
+            .toUpperCase();
+        if (
+            !sourceEvidence ||
+            !/^T[0-9]{4}(?:\.[0-9]{3})?$/.test(sourceTechnique)
+        ) {
+            return makeResult([], 0, 0, "The rule's source event is not eligible.");
+        }
+        const sourceMetadata = {
+            system_id: sourceSystem.id,
+            system_name: sourceSystem.name,
+            system_ip: sourceSystem.ip_address,
+            host: sourceEvidence.host,
+            source: sourceEvidence.source,
+            technique_id: sourceTechnique
+        };
+
+        const sourceKey = `${sourceEvidence.source}|${sourceEvidence.host}`;
+        const candidatesByRun = new Map();
+        samples.forEach((sample) => {
+            const run = runsById.get(String(sample?.attack_run_id));
+            const evidence = getEvidence(sample, run);
+            if (
+                !evidence ||
+                `${evidence.source}|${evidence.host}` !== sourceKey
+            ) {
+                return;
+            }
+
+            const isAttack = String(run.technique_id || "").toUpperCase()
+                === sourceTechnique;
+            const parsed = sample.parsed_data || {};
+            const isBenign =
+                String(run.technique_id || "").toUpperCase() === "BENIGN" &&
+                run.test_name === "benign_admin_workload" &&
+                String(run.attack_name || "")
+                    .startsWith("benign_admin_workload:") &&
+                parsed.label === "benign" &&
+                parsed.sample_type === "benign_admin_workload" &&
+                parsed.test_only === false &&
+                ["native_systemd_journal", "native_auditd"]
+                    .includes(parsed.event_origin);
+            if (!isAttack && !isBenign) {
+                return;
+            }
+
+            const existing = candidatesByRun.get(String(run.id));
+            if (!existing || evidence.timestamp < existing.timestamp) {
+                candidatesByRun.set(String(run.id), {
+                    ...evidence,
+                    isPositive: isAttack
+                });
+            }
+        });
+
+        const sourceCandidate = candidatesByRun.get(String(sourceRun.id));
+        if (!sourceCandidate || !sourceCandidate.isPositive) {
+            return makeResult(
+                [],
+                0,
+                0,
+                "The source event is not in an eligible attack run.",
+                sourceMetadata
+            );
+        }
+        sourceCandidate.sample = sourceSample;
+        sourceCandidate.timestamp = Date.parse(sourceSample.timestamp);
+
+        const selected = [sourceCandidate];
+        Array.from(candidatesByRun.values())
+            .filter(
+                (candidate) =>
+                    String(candidate.run.id) !== String(sourceRun.id)
+            )
+            .sort((left, right) => left.startedAt - right.startedAt)
+            .forEach((candidate) => {
+                const overlaps = selected.some(
+                    (existing) =>
+                        existing.startedAt <= candidate.completedAt &&
+                        candidate.startedAt <= existing.completedAt
+                );
+                if (!overlaps) selected.push(candidate);
+            });
+
+        const attackCount = selected.filter(
+            (candidate) => candidate.isPositive
+        ).length;
+        const benignCount = selected.length - attackCount;
+        const events = selected.map((candidate) => ({
+            log_sample_id: candidate.sample.id,
+            is_positive: candidate.isPositive,
+            label_reason: candidate.isPositive
+                ? `Completed ${sourceTechnique} lab run`
+                : "Explicit benign administrative workload run"
+        }));
+        const message = attackCount >= 2 && benignCount >= 2
+            ? `Ready: ${attackCount} attack and ${benignCount} benign run groups.`
+            : `Needs 2 attack and 2 benign run groups; found ${attackCount} and ${benignCount}.`;
+        return makeResult(
+            events,
+            attackCount,
+            benignCount,
+            message,
+            sourceMetadata
+        );
+    }
+
     return Object.freeze({
         buildTechniqueTacticHeatmap,
         buildPerTechniqueBaselineComparisons,
         formatEvidenceMetric,
         buildAIEventOutcomes,
-        summarizeEvaluationReadiness
+        summarizeEvaluationReadiness,
+        isSplunkValidatedRule,
+        buildEvaluationRuleOptions,
+        buildLabeledEvaluationDataset
     });
 });

@@ -190,9 +190,13 @@ class EvaluationWorkflowService:
 
     @classmethod
     def _validate_rule(cls, rule):
-        if rule.rule_type != "SPL" or rule.status not in {"candidate", "active"}:
+        if rule.rule_type != "SPL" or rule.status not in {
+            "candidate",
+            "approved",
+            "active",
+        }:
             raise InvalidEvaluationDataset(
-                "Only a saved SPL candidate or active rule can be evaluated"
+                "Only a saved SPL candidate, approved, or active rule can be evaluated"
             )
         analysis = rule.analysis_result
         if not isinstance(analysis, dict):

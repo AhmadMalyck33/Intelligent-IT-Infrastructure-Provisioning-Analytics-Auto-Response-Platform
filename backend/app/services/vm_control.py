@@ -133,8 +133,11 @@ class VirtualBoxControl:
         if result.returncode != 0:
             if (
                 operation == "snapshot_list"
-                and str(result.stderr or "").strip().casefold()
-                == cls.NO_SNAPSHOTS_MESSAGE.casefold()
+                and cls.NO_SNAPSHOTS_MESSAGE.casefold()
+                in "\n".join((
+                    str(result.stdout or ""),
+                    str(result.stderr or ""),
+                )).casefold()
             ):
                 # VBoxManage reports an empty snapshot list with exit code 1.
                 return subprocess.CompletedProcess(

@@ -39,6 +39,22 @@ def create_test_ai_rule(client, attack_run_id):
     })
 
 
+def test_classify_event_validates_sample_id(client):
+    response = client.post(
+        "/api/ai-rules/classify-event",
+        json={"log_sample_id": "52"},
+    )
+    assert response.status_code == 400
+
+
+def test_classify_event_rejects_unknown_sample(client):
+    response = client.post(
+        "/api/ai-rules/classify-event",
+        json={"log_sample_id": 999999},
+    )
+    assert response.status_code == 404
+
+
 def test_create_ai_rule(client):
     system_id = create_test_system(client)
     attack_run_id = create_test_attack_run(client, system_id)

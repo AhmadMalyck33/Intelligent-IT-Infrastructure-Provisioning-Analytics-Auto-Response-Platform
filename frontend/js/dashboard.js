@@ -36,8 +36,13 @@ window.Dashboard = (() => {
         aiModelStatus: null,
         aiWorkflowMessage: null,
         analyzingLogIds: new Set(),
+        classifyingLogIds: new Set(),
         validatingRuleIds: new Set(),
         updatingRuleIds: new Set(),
+        evaluatingRuleId: null,
+        evaluationRunFeedback: null,
+        evaluationSelectedRuleId: null,
+        evaluationUserSelectedRuleId: null,
         selectedRuleId: null,
         rulesFilter: { query: "", status: "" },
         health: null,
@@ -440,9 +445,13 @@ window.Dashboard = (() => {
 
     function formatSimulationWorkflowSummary(attackRun, recovery) {
         const detection = getDetectionOutcome(attackRun.id);
+        const failureReason = String(
+            attackRun.failure_reason || ""
+        ).trim();
         return [
             `Run #${attackRun.id}`,
             `scenario execution: ${getExecutionStatus(attackRun)}`,
+            failureReason ? `failure reason: ${failureReason}` : null,
             `local evidence: ${getRunVerification(attackRun)}`,
             `journal marker/action: ${getJournalEvidenceStatus(attackRun)}`,
             `auditd: ${getAuditdStatus(attackRun)}`,
@@ -450,7 +459,7 @@ window.Dashboard = (() => {
             `Held-out Splunk detection: ${detection.status}`,
             `recovery verification: ${getRecoveryVerification(recovery)}`,
             `snapshot retention: ${getSnapshotRetention(recovery)}`
-        ].join(" | ");
+        ].filter(Boolean).join(" | ");
     }
 
     function getTechniqueCoverage(runs) {
@@ -1573,6 +1582,15 @@ window.Dashboard = (() => {
 
 
 function renderMitreCoverage() {
+    const aiRuleOutcomes = window.DashboardEvidence.buildAIEventOutcomes({
+        rules: state.rules.filter(
+            (rule) =>
+                String(rule.generated_by || "").trim().toLowerCase()
+                === "ollama"
+        ),
+        attackRuns: state.attacks,
+        logs: state.logs
+    });
     const techniqueRecords = mitreTechniqueCatalog.map(
         ([techniqueId, techniqueName, tacticIds]) => {
             const runs = state.attacks.filter(
@@ -1582,12 +1600,29 @@ function renderMitreCoverage() {
                         .toUpperCase() === techniqueId
             );
             const coverage = getTechniqueCoverage(runs);
+            const runIds = new Set(runs.map((run) => String(run.id)));
+            const latestAIOutcome = aiRuleOutcomes.find(
+                (outcome) => runIds.has(String(outcome.run_id))
+            );
+            const aiAssessment = sourceError("attacks") || sourceError("rules")
+                ? "Unavailable"
+                : latestAIOutcome
+                    ? latestAIOutcome.model_detected === null
+                        ? "Assessment unavailable"
+                        : `${latestAIOutcome.model_detected ? "Detected" : "Not detected"}`
+                            + (
+                                latestAIOutcome.severity
+                                    ? ` · ${formatStatus(latestAIOutcome.severity)}`
+                                    : ""
+                            )
+                    : "Not analyzed";
 
             return {
                 technique_id: techniqueId,
                 technique_name: techniqueName,
                 tactic_ids: tacticIds,
                 run_count: sourceError("attacks") ? "—" : runs.length,
+                ai_assessment: aiAssessment,
                 coverage_status: coverage.status,
                 detection_summary: coverage.detectionSummary
             };
@@ -1610,6 +1645,7 @@ function renderMitreCoverage() {
             { key: "technique_id" },
             { key: "technique_name" },
             { key: "run_count" },
+            { key: "ai_assessment" },
             {
                 render: (item) =>
                     statusBadge(item.coverage_status, item.detection_summary)
@@ -1646,7 +1682,7 @@ function renderTechniqueTacticHeatmap() {
         missed: "Missed",
         partial: "Partial / false positive",
         untested: "Untested",
-        unavailable: "Unavailable",
+        unavailable: "Evidence unavailable",
         not_applicable: "—"
     };
     const columns = [
@@ -1678,6 +1714,13 @@ function renderTechniqueTacticHeatmap() {
                         "aria-label",
                         `${statusLabels[evidence.status]}; ${support.textContent}`
                     );
+                    cell.setAttribute("role", "button");
+                    cell.setAttribute("tabindex", "0");
+                    cell.dataset.heatmapTechnique = item.technique_id;
+                    cell.dataset.heatmapTactic = tacticId;
+                    cell.dataset.heatmapStatus = evidence.status;
+                    cell.title =
+                        `View ${item.technique_id} ${statusLabels[evidence.status]} evidence`;
                 } else {
                     cell.setAttribute("aria-label", "Not applicable");
                 }
@@ -1686,11 +1729,29 @@ function renderTechniqueTacticHeatmap() {
         }))
     ];
 
+    const filter = getElement("mitre-status-filter");
+    const selectedStatus = filter?.value || "";
+    const filteredRecords = selectedStatus
+        ? records.filter((item) =>
+            mitreTacticCatalog.some(([tacticId]) =>
+                item.cells[tacticId]?.status === selectedStatus
+            )
+        )
+        : records;
+    const detail = getElement("mitre-heatmap-detail");
+    if (detail) {
+        detail.textContent = "";
+        detail.className = "dashboard-message";
+    }
+
+    const emptyMessage = selectedStatus
+        ? `No techniques have ${statusLabels[selectedStatus] || selectedStatus} evidence. Choose "All statuses" to view every technique.`
+        : "No technique records available.";
     renderTable(
         "mitre-heatmap-table",
-        records,
+        filteredRecords,
         columns,
-        "No technique records available."
+        emptyMessage
     );
 }
 
@@ -1742,6 +1803,33 @@ function renderTechniqueTacticHeatmap() {
                         ? "The configured model is not installed in Ollama."
                         : "Start local Ollama and verify the configured model."
                 );
+        }
+
+        const ollamaBadge = getElement("ollama-model-status-badge");
+        if (ollamaBadge) {
+            ollamaBadge.textContent = ready
+                ? "Available · operational"
+                : "Unavailable · check Ollama";
+            ollamaBadge.className = ready
+                ? "status-badge status-operational"
+                : "status-badge status-optional";
+        }
+
+        const classifier = status.models?.optional_advisory_classifier;
+        const classifierBadge = getElement("smollm2-model-status-badge");
+        if (classifierBadge) {
+            const classifierStatus = String(
+                classifier?.status || "not reported"
+            ).replaceAll("_", " ");
+            classifierBadge.textContent = classifier?.enabled
+                ? `Enabled · ${classifierStatus}`
+                : "Disabled · advisory only";
+            classifierBadge.className = classifier?.status === "configured_not_loaded"
+                ? "status-badge status-optional"
+                : classifier?.status === "scored" ||
+                    classifier?.status === "configured_not_loaded"
+                    ? "status-badge status-operational"
+                    : "status-badge status-offline";
         }
 
         const message = getElement("ai-workflow-message");
@@ -2153,7 +2241,8 @@ function renderTechniqueTacticHeatmap() {
 
         if (evalsForRule.length === 0) {
             const note = document.createElement("p");
-            note.textContent = "No evaluation results linked to this rule yet.";
+            note.textContent =
+                "Not evaluated: AI analysis creates a rule candidate; it does not run a held-out Splunk evaluation.";
             evalSection.appendChild(note);
         } else {
             const table = document.createElement("table");
@@ -2574,6 +2663,355 @@ function renderEvaluations() {
     );
 
     renderPerTechniqueBaselineComparisons();
+    renderLabeledEvaluationAction();
+}
+
+function isSplunkValidatedRule(rule) {
+    return window.DashboardEvidence?.isSplunkValidatedRule(rule) === true;
+}
+
+function renderLabeledEvaluationAction() {
+    const select = getElement("evaluation-rule-select");
+    const button = getElement("run-labeled-evaluation");
+    const status = getElement("evaluation-run-status");
+    const guidance = getElement("evaluation-evidence-guidance");
+    const guidanceContent = getElement(
+        "evaluation-evidence-guidance-content"
+    );
+    if (!select || !button || !status) return;
+
+    const unavailableResource = [
+        "systems",
+        "rules",
+        "attacks",
+        "logs"
+    ].find((resource) => sourceError(resource));
+    if (unavailableResource) {
+        select.replaceChildren();
+        button.disabled = true;
+        status.textContent =
+            `Evaluation unavailable: ${unavailableResource} data could not be loaded.`;
+        if (guidance) guidance.hidden = true;
+        const validationButton = getElement(
+            "validate-selected-rule"
+        );
+        if (validationButton) validationButton.hidden = true;
+        return;
+    }
+
+    const evaluationRules =
+        window.DashboardEvidence?.buildEvaluationRuleOptions({
+            rules: state.rules,
+            attackRuns: state.attacks,
+            systems: state.systems
+        }) || [];
+    const previousEntry = evaluationRules.find(
+        ({ rule }) => String(rule.id) === state.evaluationSelectedRuleId
+    );
+    const userSelectedEntry = evaluationRules.find(
+        ({ rule }) => String(rule.id) === state.evaluationUserSelectedRuleId
+    );
+    const isReachable = (entry) =>
+        String(entry?.system?.connectivity_status || "").toLowerCase()
+            === "reachable";
+    const recommendedEntry = evaluationRules.find(isReachable) ||
+        evaluationRules[0];
+    const selectedOption = userSelectedEntry ||
+        (isReachable(previousEntry) ? previousEntry : recommendedEntry);
+    select.replaceChildren();
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = evaluationRules.length
+        ? "Select an AI rule"
+        : "No mapped SPL rules";
+    select.appendChild(placeholder);
+
+    evaluationRules.forEach(({ rule, system, validationReady }) => {
+        const option = document.createElement("option");
+        option.value = String(rule.id);
+        const validationState = validationReady
+            ? "validated"
+            : "validation required";
+        const target = system
+            ? `${system.name} (${system.ip_address || "IP unavailable"})`
+                + (
+                    String(system.connectivity_status || "").toLowerCase()
+                        === "reachable"
+                        ? ""
+                        : " · currently unreachable"
+                )
+            : "system unavailable";
+        option.textContent =
+            `#${rule.id} · ${rule.rule_name} (${rule.technique_id}) · ` +
+            `${target} · ${validationState}`;
+        select.appendChild(option);
+    });
+
+    select.value = selectedOption ? String(selectedOption.rule.id) : "";
+    state.evaluationSelectedRuleId = select.value || null;
+    if (!userSelectedEntry) {
+        state.evaluationUserSelectedRuleId = null;
+    }
+    select.disabled = evaluationRules.length === 0 ||
+        state.evaluatingRuleId !== null;
+
+    const selectedEntry = evaluationRules.find(
+        ({ rule }) => String(rule.id) === select.value
+    );
+    const selectedRule = selectedEntry?.rule;
+    const validationReady = selectedEntry?.validationReady === true;
+    const validationInProgress = selectedRule &&
+        state.validatingRuleIds.has(Number(selectedRule.id));
+    const validationButton = getElement("validate-selected-rule");
+    if (validationButton) {
+        validationButton.hidden = !selectedRule || validationReady;
+        validationButton.disabled = state.evaluatingRuleId !== null ||
+            validationInProgress;
+        validationButton.textContent = validationInProgress
+            ? "Validating selected rule in Splunk..."
+            : "Validate selected rule in Splunk";
+    }
+    select.disabled = evaluationRules.length === 0 ||
+        state.evaluatingRuleId !== null ||
+        Boolean(validationInProgress);
+    const dataset = selectedRule && validationReady
+        ? window.DashboardEvidence?.buildLabeledEvaluationDataset({
+            rule: selectedRule,
+            attackRuns: state.attacks,
+            logs: state.logs,
+            systems: state.systems
+        })
+        : null;
+    renderEvaluationEvidenceGuidance(
+        selectedRule,
+        dataset,
+        guidance,
+        guidanceContent,
+        validationReady
+    );
+    if (!selectedRule) {
+        status.textContent = state.evaluationRunFeedback ||
+            (state.rules.length
+                ? "No mapped SPL rule is available for evaluation."
+                : "No AI rules are available.");
+    } else if (!validationReady) {
+        status.textContent = state.evaluationRunFeedback ||
+            `Rule #${selectedRule.id} must pass Splunk syntax and source-event validation before evaluation.`;
+    } else {
+        status.textContent = state.evaluationRunFeedback ||
+            dataset?.message ||
+            "Evaluation readiness is unavailable. Reload the page.";
+    }
+    button.disabled = state.evaluatingRuleId !== null ||
+        !validationReady ||
+        !dataset?.ready;
+}
+
+function renderEvaluationEvidenceGuidance(
+    rule,
+    dataset,
+    guidance,
+    content,
+    validationReady
+) {
+    if (!guidance || !content) return;
+    content.replaceChildren();
+    if (!rule) {
+        guidance.hidden = true;
+        guidance.open = false;
+        return;
+    }
+
+    if (!validationReady) {
+        const validationNote = document.createElement("p");
+        validationNote.textContent =
+            "Click Validate selected rule in Splunk above. This runs read-only syntax and source-event checks; evaluation stays disabled until both pass.";
+        content.appendChild(validationNote);
+        guidance.hidden = false;
+        guidance.open = true;
+        return;
+    }
+
+    if (!dataset || dataset.ready || !dataset.system_id) {
+        guidance.hidden = true;
+        guidance.open = false;
+        return;
+    }
+
+    const attackNeeded = Math.max(0, 2 - dataset.attack_run_count);
+    const benignNeeded = Math.max(0, 2 - dataset.benign_run_count);
+    const target = [
+        dataset.system_name || `System ${dataset.system_id}`,
+        dataset.system_ip || null,
+        dataset.host || null,
+        dataset.source || null
+    ].filter(Boolean).join(" · ");
+    const summary = document.createElement("p");
+    summary.textContent =
+        `For ${dataset.technique_id} on ${target}, collect ` +
+        `${attackNeeded} more same-technique attack run(s) and ` +
+        `${benignNeeded} benign run(s). Runs must use this same lab system, ` +
+        "host, and journal source.";
+    content.appendChild(summary);
+
+    if (attackNeeded > 0) {
+        const attackNote = document.createElement("p");
+        attackNote.textContent =
+            "Run the same mapped simulation on this target again; unrelated techniques do not count.";
+        content.appendChild(attackNote);
+    }
+
+    if (benignNeeded === 0) {
+        guidance.hidden = false;
+        return;
+    }
+
+    if (!["192.168.56.30", "192.168.56.34"].includes(dataset.system_ip)) {
+        const targetNote = document.createElement("p");
+        targetNote.textContent =
+            "The benign-workload collector supports only the legacy target at 192.168.56.30 and verified managed target05 at 192.168.56.34. Its records cannot be mixed with this rule's target.";
+        content.appendChild(targetNote);
+        guidance.hidden = false;
+        return;
+    }
+
+    const benignNote = document.createElement("p");
+    benignNote.textContent = dataset.system_ip === "192.168.56.34"
+        ? `From the repository root, run the command below ${benignNeeded} time(s). Each invocation records one separate benign run. For target05, the script verifies the registered VM UUID, running state, hostname, address, and SSH service; it does not start a stopped VM.`
+        : `From the repository root, run the command below ${benignNeeded} time(s). Each invocation records one separate benign run; use the configured backend environment and Vagrant lab.`;
+    content.appendChild(benignNote);
+    const command = document.createElement("code");
+    command.textContent = String.raw`python backend\scripts\benign_admin_workload.py --system-id ${dataset.system_id} --duration-seconds 90 --sessions 3 --minimum-events 1`;
+    content.appendChild(command);
+    guidance.hidden = false;
+    guidance.open = true;
+}
+
+async function validateAIRuleInSplunk(ruleId) {
+    if (
+        !Number.isSafeInteger(ruleId) ||
+        ruleId <= 0 ||
+        state.validatingRuleIds.has(ruleId)
+    ) {
+        return;
+    }
+
+    const isEvaluationSelection =
+        String(state.evaluationSelectedRuleId) === String(ruleId);
+    state.selectedRuleId = ruleId;
+    state.validatingRuleIds.add(ruleId);
+    state.evaluationRunFeedback =
+        isEvaluationSelection
+            ? `Validating rule #${ruleId} with a read-only Splunk search...`
+            : null;
+    setAIWorkflowMessage(
+        `Validating candidate rule #${ruleId} with a read-only Splunk search...`,
+        "loading"
+    );
+    renderLabeledEvaluationAction();
+
+    try {
+        const response = await window.API.validateAIRule(ruleId);
+        await refreshDashboard();
+        const validation = response.validation?.rule_validation;
+        const matched = validation?.sample_event_matched;
+        const queryUpdated = validation?.query_updated === true;
+        setAIWorkflowMessage(
+            matched === true
+                ? queryUpdated
+                    ? `Rule #${ruleId} was updated to the run-linked journal source and matched its exact source event. It remains a candidate for human review.`
+                    : `Rule #${ruleId} was accepted by Splunk and matched its exact source event. It remains a candidate for human review.`
+                : matched === false
+                    ? `Rule #${ruleId} was accepted by Splunk but did not confirm a match to its exact source event. It remains a candidate.`
+                    : `Rule #${ruleId} was accepted by Splunk; exact source-event matching was not confirmed. It remains a candidate.`,
+            matched === false ? "error" : "success"
+        );
+        if (isEvaluationSelection) {
+            state.evaluationRunFeedback = matched === false
+                ? `Rule #${ruleId} did not match its exact source event; evaluation remains unavailable.`
+                : matched !== true
+                    ? `Rule #${ruleId} passed Splunk syntax, but source-event matching was not confirmed.`
+                    : null;
+        }
+    } catch (error) {
+        const message =
+            `Splunk validation failed for rule #${ruleId}: ${error.message}`;
+        setAIWorkflowMessage(message, "error");
+        if (isEvaluationSelection) {
+            state.evaluationRunFeedback = message;
+        }
+    } finally {
+        state.validatingRuleIds.delete(ruleId);
+        renderAIModelStatus();
+        const selectedRule = state.rules.find(
+            (rule) => Number(rule.id) === ruleId
+        );
+        if (selectedRule) showRuleDetail(selectedRule);
+        renderLabeledEvaluationAction();
+    }
+}
+
+async function runLabeledEvaluation() {
+    if (state.evaluatingRuleId !== null) return;
+    const select = getElement("evaluation-rule-select");
+    const rule = state.rules.find(
+        (item) => String(item.id) === select?.value
+    );
+    const buildDataset =
+        window.DashboardEvidence?.buildLabeledEvaluationDataset;
+    if (!rule || typeof buildDataset !== "function") {
+        state.evaluationRunFeedback =
+            "Evaluation could not start because the selected rule or dataset builder is unavailable.";
+        renderLabeledEvaluationAction();
+        return;
+    }
+    if (!isSplunkValidatedRule(rule)) {
+        state.evaluationRunFeedback =
+            `Rule #${rule.id} must pass Splunk syntax and source-event validation before evaluation.`;
+        renderLabeledEvaluationAction();
+        return;
+    }
+
+    const dataset = buildDataset({
+        rule,
+        attackRuns: state.attacks,
+        logs: state.logs,
+        systems: state.systems
+    });
+    if (!dataset.ready) {
+        state.evaluationRunFeedback = dataset.message;
+        renderLabeledEvaluationAction();
+        return;
+    }
+
+    const confirmed = window.confirm(
+        `Run a held-out evaluation for "${rule.rule_name}"? ` +
+        "This runs read-only Splunk searches and stores the results."
+    );
+    if (!confirmed) return;
+
+    state.evaluatingRuleId = String(rule.id);
+    state.evaluationRunFeedback = "Running evaluation...";
+    renderLabeledEvaluationAction();
+    try {
+        const response = await window.API.runLabeledEvaluation(
+            Number(rule.id),
+            dataset.events
+        );
+        const evaluationId = response.evaluation?.id;
+        state.evaluationRunFeedback = Number.isInteger(evaluationId)
+            ? `Evaluation #${evaluationId} completed.`
+            : "Evaluation completed.";
+        await loadAllData();
+        renderDashboard();
+    } catch (error) {
+        console.error("Could not run labeled evaluation:", error);
+        state.evaluationRunFeedback =
+            `Evaluation failed: ${error.message}`;
+    } finally {
+        state.evaluatingRuleId = null;
+        renderLabeledEvaluationAction();
+    }
 }
 
 function renderAIEventOutcomes() {
@@ -2582,6 +3020,9 @@ function renderAIEventOutcomes() {
     );
     const readinessMessage = getElement(
         "evaluation-readiness-message"
+    );
+    const workflowMessage = getElement(
+        "evaluation-workflow-explanation"
     );
     if (unavailableResource) {
         if (readinessMessage) {
@@ -2641,6 +3082,20 @@ function renderAIEventOutcomes() {
                 + "groups per class are required, on a compatible host and journal source. "
                 + "A single matched event confirms pipeline behavior only; it is not a performance metric.";
         readinessMessage.textContent = readinessState;
+    }
+
+    if (workflowMessage) {
+        const rulesCount = state.rules.length;
+        const attackRunCount = state.attacks.length;
+        const matchedRules = outcomes.filter(
+            (item) => item.source_event_matched === true
+        ).length;
+        workflowMessage.textContent =
+            `Live workflow: ${attackRunCount} attack/run record(s), ` +
+            `${rulesCount} AI rule(s), and ${matchedRules} exact-source match(es). ` +
+            "Running an attack adds run/log/recovery evidence; Ollama adds or updates a candidate rule; " +
+            "SmolLM2 adds an advisory result only. Evaluation counts and metrics change only after " +
+            "a formal held-out/labeled evaluation is created."
     }
 
     renderTable(
@@ -3057,6 +3512,24 @@ function renderResponses() {
         const existingRule = state.rules.find(
             (rule) => Number(rule.source_log_sample_id) === Number(item.id)
         );
+        const container = document.createElement("div");
+        container.className = "log-ai-actions";
+
+        const advisory = item.parsed_data?.advisory_classifier;
+        if (advisory) {
+            const advisoryStatus = document.createElement("span");
+            advisoryStatus.className = "status-badge";
+            if (advisory.status === "scored") {
+                const prediction = advisory.prediction || {};
+                advisoryStatus.textContent =
+                    `SmolLM2: ${prediction.category || "Scored"} · ${prediction.severity || "unknown"}`;
+            } else {
+                advisoryStatus.textContent =
+                    `SmolLM2: ${String(advisory.status || "not scored").replaceAll("_", " ")}`;
+            }
+            container.append(advisoryStatus);
+        }
+
         const button = document.createElement("button");
         button.type = "button";
         button.className = "text-button";
@@ -3064,7 +3537,8 @@ function renderResponses() {
         if (existingRule) {
             button.textContent = "View AI rule";
             button.dataset.viewAiRule = existingRule.id;
-            return button;
+            container.append(button);
+            return container;
         }
 
         const eligible = isAIAnalysisEligible(item);
@@ -3086,7 +3560,22 @@ function renderResponses() {
         } else {
             button.dataset.analyzeLogId = item.id;
         }
-        return button;
+        container.append(button);
+
+        if (eligible) {
+            const advisoryButton = document.createElement("button");
+            advisoryButton.type = "button";
+            advisoryButton.className = "text-button";
+            advisoryButton.textContent =
+                state.classifyingLogIds.has(Number(item.id))
+                    ? "Classifying..."
+                    : "Run SmolLM2";
+            advisoryButton.disabled =
+                state.classifyingLogIds.has(Number(item.id));
+            advisoryButton.dataset.classifyLogId = item.id;
+            container.append(advisoryButton);
+        }
+        return container;
     }
 
     function renderLogs() {
@@ -3193,6 +3682,44 @@ function renderResponses() {
                 state.selectedRuleId = rule.id;
                 switchView("ai-rules");
                 showRuleDetail(rule);
+            }
+            return;
+        }
+
+        const classifyButton = event.target.closest("[data-classify-log-id]");
+        if (classifyButton && !classifyButton.disabled) {
+            const sampleId = Number(classifyButton.dataset.classifyLogId);
+            if (!Number.isSafeInteger(sampleId) || sampleId <= 0) return;
+            state.classifyingLogIds.add(sampleId);
+            renderLogs();
+            setAIWorkflowMessage(
+                `Running the fine-tuned SmolLM2 adapter on log sample ${sampleId}...`,
+                "loading"
+            );
+            try {
+                const response = await window.API.classifyLogSample(sampleId);
+                await refreshDashboard();
+                const classifier = response.classifier || {};
+                if (classifier.status === "scored" && classifier.prediction) {
+                    setAIWorkflowMessage(
+                        `SmolLM2 advisory: ${classifier.prediction.category} · ${classifier.prediction.severity}. Requires human review.`,
+                        "success"
+                    );
+                } else {
+                    setAIWorkflowMessage(
+                        `SmolLM2 result: ${String(classifier.status || "unavailable").replaceAll("_", " ")}${classifier.error_code ? ` (${classifier.error_code})` : ""}. Requires human review.`,
+                        "error"
+                    );
+                }
+                renderAIModelStatus();
+            } catch (error) {
+                setAIWorkflowMessage(
+                    `SmolLM2 classification failed for log sample ${sampleId}: ${error.message}`,
+                    "error"
+                );
+            } finally {
+                state.classifyingLogIds.delete(sampleId);
+                renderLogs();
             }
             return;
         }
@@ -3410,45 +3937,7 @@ function renderResponses() {
             );
             if (validateButton) {
                 const ruleId = Number(validateButton.dataset.validateAiRule);
-                if (!Number.isSafeInteger(ruleId) || ruleId <= 0) return;
-
-                state.selectedRuleId = ruleId;
-                state.validatingRuleIds.add(ruleId);
-                validateButton.disabled = true;
-                validateButton.textContent = "Validating in Splunk...";
-                setAIWorkflowMessage(
-                    `Validating candidate rule #${ruleId} with a read-only Splunk search...`,
-                    "loading"
-                );
-                try {
-                    const response = await window.API.validateAIRule(ruleId);
-                    await refreshDashboard();
-                    const validation = response.validation?.rule_validation;
-                    const matched = validation?.sample_event_matched;
-                    const queryUpdated = validation?.query_updated === true;
-                    setAIWorkflowMessage(
-                        matched === true
-                            ? queryUpdated
-                                ? `Rule #${ruleId} was updated to the run-linked journal source and matched its exact source event. It remains a candidate for human review.`
-                                : `Rule #${ruleId} was accepted by Splunk and matched its exact source event. It remains a candidate for human review.`
-                            : matched === false
-                                ? `Rule #${ruleId} was accepted by Splunk but did not confirm a match to its exact source event. It remains a candidate.`
-                                : `Rule #${ruleId} was accepted by Splunk; exact source-event matching was not confirmed. It remains a candidate.`,
-                        matched === false ? "error" : "success"
-                    );
-                } catch (error) {
-                    setAIWorkflowMessage(
-                        `Splunk validation failed for rule #${ruleId}: ${error.message}`,
-                        "error"
-                    );
-                } finally {
-                    state.validatingRuleIds.delete(ruleId);
-                    renderAIModelStatus();
-                    const selectedRule = state.rules.find(
-                        (rule) => Number(rule.id) === ruleId
-                    );
-                    if (selectedRule) showRuleDetail(selectedRule);
-                }
+                await validateAIRuleInSplunk(ruleId);
                 return;
             }
 
@@ -3498,10 +3987,113 @@ function renderResponses() {
         }
     }
 
+    function setupMitreHeatmap() {
+        const filter = getElement("mitre-status-filter");
+        if (filter) {
+            filter.addEventListener("change", renderMitreCoverage);
+        }
+
+        const table = getElement("mitre-heatmap-table");
+        if (!table) return;
+        table.addEventListener("click", (event) => {
+            const cell = event.target.closest("[data-heatmap-technique]");
+            if (!cell) return;
+            showMitreHeatmapDetail(cell);
+        });
+        table.addEventListener("keydown", (event) => {
+            if (event.key !== "Enter" && event.key !== " ") return;
+            const cell = event.target.closest("[data-heatmap-technique]");
+            if (!cell) return;
+            event.preventDefault();
+            showMitreHeatmapDetail(cell);
+        });
+
+        function showMitreHeatmapDetail(cell) {
+            const detail = getElement("mitre-heatmap-detail");
+            if (!detail) return;
+            const technique = state.attacks.find(
+                (run) =>
+                    String(run.technique_id || "").trim().toUpperCase()
+                    === String(cell.dataset.heatmapTechnique).toUpperCase()
+            );
+            const techniqueName = technique?.technique_name
+                || cell.dataset.heatmapTechnique;
+            const tactic = mitreTacticCatalog.find(
+                ([tacticId]) => tacticId === cell.dataset.heatmapTactic
+            );
+            const tacticName = tactic
+                ? `${tactic[1]} (${tactic[0]})`
+                : cell.dataset.heatmapTactic;
+            const support = cell.querySelector(".heatmap-cell-support");
+            detail.textContent =
+                `${cell.dataset.heatmapTechnique} · ${techniqueName} · ` +
+                `${tacticName}: ${formatStatus(cell.dataset.heatmapStatus)}. ` +
+                `Supporting runs: ${support?.textContent || "Unavailable"}.`;
+            detail.className = "dashboard-message show";
+        }
+    }
+
     function setupLogAIAnalysis() {
         const tbody = getElement("logs-table");
         if (tbody) {
             tbody.addEventListener("click", handleLogAIAction);
+        }
+
+        const ollamaCheckButton = getElement("ollama-model-check-btn");
+        if (ollamaCheckButton) {
+            ollamaCheckButton.addEventListener("click", async () => {
+                ollamaCheckButton.disabled = true;
+                ollamaCheckButton.textContent = "Checking...";
+                await loadAIModelStatus();
+                renderAIModelStatus();
+                renderLogs();
+                ollamaCheckButton.disabled = false;
+                ollamaCheckButton.textContent = "Refresh Ollama status";
+            });
+        }
+
+        const smollm2CheckButton = getElement("smollm2-model-check-btn");
+        if (smollm2CheckButton) {
+            smollm2CheckButton.addEventListener("click", async () => {
+                const eligibleLog = [...state.logs]
+                    .sort((a, b) => (
+                        new Date(b.timestamp || b.created_at || 0)
+                        - new Date(a.timestamp || a.created_at || 0)
+                    ))
+                    .find((item) => isAIAnalysisEligible(item));
+                if (!eligibleLog) {
+                    setAIWorkflowMessage(
+                        "No completed, verified lab log is eligible for SmolLM2 advisory classification.",
+                        "error"
+                    );
+                    return;
+                }
+
+                smollm2CheckButton.disabled = true;
+                smollm2CheckButton.textContent = "Running...";
+                setAIWorkflowMessage(
+                    `Running the fine-tuned SmolLM2 adapter on log sample ${eligibleLog.id}...`,
+                    "loading"
+                );
+                try {
+                    await window.API.classifyLogSample(eligibleLog.id);
+                    await refreshDashboard();
+                    setAIWorkflowMessage(
+                        `SmolLM2 advisory classification completed for log sample ${eligibleLog.id}.`,
+                        "success"
+                    );
+                } catch (error) {
+                    setAIWorkflowMessage(
+                        `SmolLM2 advisory classification failed: ${error.message}`,
+                        "error"
+                    );
+                } finally {
+                    smollm2CheckButton.disabled = false;
+                    smollm2CheckButton.textContent =
+                        "Run on latest eligible log";
+                    renderAIModelStatus();
+                }
+            });
         }
 
         const refreshButton = getElement("ai-model-refresh-btn");
@@ -3620,6 +4212,35 @@ function renderResponses() {
         }
     }
 
+    function setupLabeledEvaluation() {
+        const select = getElement("evaluation-rule-select");
+        if (select) {
+            select.addEventListener("change", () => {
+                state.evaluationSelectedRuleId = select.value || null;
+                state.evaluationUserSelectedRuleId = select.value || null;
+                state.evaluationRunFeedback = null;
+                renderLabeledEvaluationAction();
+            });
+        }
+
+        const validationButton = getElement(
+            "validate-selected-rule"
+        );
+        if (validationButton) {
+            validationButton.addEventListener("click", () => {
+                const ruleId = Number(
+                    getElement("evaluation-rule-select")?.value
+                );
+                void validateAIRuleInSplunk(ruleId);
+            });
+        }
+
+        const button = getElement("run-labeled-evaluation");
+        if (button) {
+            button.addEventListener("click", runLabeledEvaluation);
+        }
+    }
+
     // --------------------------------------------------
     // Refresh handling
     // --------------------------------------------------
@@ -3659,7 +4280,9 @@ function renderResponses() {
         setupNavigation();
         setupRuleSelection();
         setupRuleFilters();
+        setupMitreHeatmap();
         setupLogAIAnalysis();
+        setupLabeledEvaluation();
         setupSystemRegistration();
         setupManagedVMProvision();
         setupManagedVMDestroy();

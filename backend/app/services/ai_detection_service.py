@@ -57,6 +57,11 @@ class AIAnalysisService:
         re.IGNORECASE,
     )
 
+    @classmethod
+    def load_advisory_evidence(cls, sample_id):
+        evidence = cls._load_evidence(sample_id)
+        return evidence
+
     @staticmethod
     def _auditd_command_context(journal_event):
         message = journal_event.get("MESSAGE")

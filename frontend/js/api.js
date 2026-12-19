@@ -189,6 +189,14 @@ window.API = (() => {
                 })
             }, 180000);
         },
+        classifyLogSample(logSampleId) {
+            return request("/api/ai-rules/classify-event", {
+                method: "POST",
+                body: JSON.stringify({
+                    log_sample_id: logSampleId
+                })
+            }, 600000);
+        },
 
         validateAIRule(ruleId) {
             return request(`/api/ai-rules/${ruleId}/validate`, {
@@ -221,6 +229,20 @@ window.API = (() => {
         // AI detection evaluations
         getEvaluations() {
             return request("/api/evaluations/");
+        },
+
+        runLabeledEvaluation(aiRuleId, labeledEvents) {
+            return request(
+                "/api/evaluations/run-labeled",
+                {
+                    method: "POST",
+                    body: JSON.stringify({
+                        ai_rule_id: aiRuleId,
+                        labeled_events: labeledEvents
+                    })
+                },
+                180000
+            );
         },
 
         getResultsSummary() {

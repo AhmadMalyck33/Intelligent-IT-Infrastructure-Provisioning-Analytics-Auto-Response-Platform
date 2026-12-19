@@ -60,6 +60,120 @@ def create_recovery_context():
     return context
 
 
+def test_saved_target_is_resumed_then_halted_for_snapshot(
+    app,
+    monkeypatch,
+):
+    with app.app_context():
+        system = System(
+            name="Saved-Snapshot-Test-Target",
+            hostname="infrasecure-target05",
+            ip_address="192.168.56.34",
+            environment="lab",
+            status="active",
+        )
+        db.session.add(system)
+        db.session.commit()
+        attack_run = AttackRun(
+            system_id=system.id,
+            technique_id="T1548.003",
+            technique_name="Sudo and Sudo Caching",
+            attack_name="Saved snapshot test",
+            test_name="test_sudo_timestamp_cleanup",
+            execution_status="running",
+            execution_id="abcdef0123456789abcdef0123456789",
+        )
+        db.session.add(attack_run)
+        db.session.commit()
+
+        target = SimpleNamespace(
+            machine_name="target05",
+            virtualbox_name="InfraSecure-target05",
+            expected_vm_uuid="test-uuid",
+            hostname="infrasecure-target05",
+            ip_address="192.168.56.34",
+        )
+        operations = []
+
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_inspect_vm",
+            classmethod(lambda cls, target: ("saved", "test-uuid")),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_vagrant_state",
+            classmethod(lambda cls, target: "saved"),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_require_vm_state",
+            classmethod(lambda cls, target, expected: None),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_list_snapshots",
+            classmethod(lambda cls, target: []),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_check_snapshot_disk_space",
+            classmethod(lambda cls, target: None),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_find_snapshot_uuid",
+            classmethod(lambda cls, target, name: "snapshot-uuid"),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_verify_guest",
+            classmethod(lambda cls, target: None),
+        )
+
+        def fake_run_vagrant(cls, target, *arguments):
+            operations.append(("vagrant", arguments))
+            return SimpleNamespace(stdout="")
+
+        def fake_run_vbox(cls, *arguments):
+            operations.append(("vbox", arguments))
+            return SimpleNamespace(stdout="")
+
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_run_vagrant",
+            classmethod(fake_run_vagrant),
+        )
+        monkeypatch.setattr(
+            AttackRunSnapshotService,
+            "_run_vbox",
+            classmethod(fake_run_vbox),
+        )
+
+        context = AttackRunSnapshotService.begin_for_attack(
+            system,
+            attack_run,
+            target,
+        )
+
+        assert operations[:3] == [
+            ("vagrant", ("up", "target05", "--no-provision")),
+            ("vagrant", ("halt", "target05")),
+            (
+                "vbox",
+                (
+                    "snapshot",
+                    "InfraSecure-target05",
+                    "take",
+                    context["snapshot_name"],
+                    "--description",
+                    f"Baseline before controlled attack run {attack_run.id}",
+                ),
+            ),
+        ]
+        assert context["original_vm_state"] == "saved"
+
+
 def test_running_target_is_halted_for_a_cold_snapshot(
     app,
     monkeypatch,

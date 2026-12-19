@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect labeled benign Linux admin activity from the fixed Ubuntu lab VM."""
+"""Collect labeled benign Linux admin activity from allowlisted lab VMs."""
 
 import argparse
 import json
@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -28,15 +29,16 @@ from app.services.benign_workload_service import (
     BenignWorkloadError,
     BenignWorkloadService,
 )
+from app.services.vm_control import VMControlError, VirtualBoxControl
 
 
-TARGET_IP = "192.168.56.30"
+LEGACY_TARGET_IP = "192.168.56.30"
 MINIMUM_EVENTS = 200
 MINIMUM_SESSIONS = 3
 
 
 class WorkloadError(RuntimeError):
-    """Raised when the fixed lab workload cannot safely continue."""
+    """Raised when the bounded lab workload cannot safely continue."""
 
 
 def build_parser():
@@ -50,7 +52,10 @@ def build_parser():
         "--system-id",
         type=int,
         required=True,
-        help="Registered system ID for the allowlisted 192.168.56.30 target.",
+        help=(
+            f"Registered system ID for {LEGACY_TARGET_IP} or verified "
+            "managed target05 at 192.168.56.34."
+        ),
     )
     parser.add_argument(
         "--duration-seconds",
@@ -79,8 +84,11 @@ def build_parser():
     parser.add_argument(
         "--vagrant-dir",
         type=Path,
-        default=ROOT / "infrastructure",
-        help="Vagrant project directory; the guest IP is still verified.",
+        default=None,
+        help=(
+            "Vagrant project directory override; by default the registered "
+            "target's lab directory is used."
+        ),
     )
     parser.add_argument(
         "--vagrant-executable",
@@ -172,16 +180,17 @@ def build_session_command(workload_id, session_id, duration, interval, apt_updat
     return "\n".join(lines)
 
 
-def run_vagrant(executable, lab_dir, remote_command, timeout):
+def run_vagrant(executable, target, environment, remote_command, timeout):
     result = subprocess.run(
         [
             str(executable),
             "ssh",
-            "default",
+            target.machine_name,
             "-c",
             remote_command,
         ],
-        cwd=str(lab_dir),
+        cwd=str(target.lab_directory),
+        env=environment,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -216,40 +225,102 @@ def parse_journal_events(output):
     return events, malformed
 
 
-def verify_target(executable, lab_dir):
-    remote_command = "\n".join([
+def build_vagrant_environment(target, base_environment=None):
+    environment = dict(
+        os.environ if base_environment is None else base_environment
+    )
+    if target.managed:
+        if target.additional_targets is None:
+            raise WorkloadError(
+                "The registered managed target has no valid Vagrant slot."
+            )
+        environment["INFRASURE_ADDITIONAL_TARGETS"] = str(
+            target.additional_targets
+        )
+    return environment
+
+
+def verify_registered_vm(target):
+    if not target.managed:
+        return
+    try:
+        output = VirtualBoxControl.run_vbox((
+            "showvminfo",
+            target.virtualbox_name,
+            "--machinereadable",
+        )).stdout
+    except VMControlError as error:
+        raise WorkloadError(
+            "VirtualBox could not verify the registered target05 VM."
+        ) from error
+
+    uuid_match = re.search(r'^UUID="([^"]+)"$', output, re.MULTILINE)
+    state_match = re.search(r'^VMState="([^"]+)"$', output, re.MULTILINE)
+    if (
+        uuid_match is None
+        or uuid_match.group(1).lower()
+        != str(target.expected_vm_uuid).lower()
+        or state_match is None
+        or state_match.group(1).lower() != "running"
+    ):
+        raise WorkloadError(
+            "The target05 VM must be running and its VirtualBox UUID must "
+            "match the registered system; no workload was started."
+        )
+
+
+def verify_target(executable, target, environment):
+    remote_checks = [
         "set -euo pipefail",
         "ip -o -4 addr show",
         '[ "$(id -u)" -eq 1000 ]',
-        "sudo -n systemctl is-active --quiet auditd",
-        "sudo -n auditctl -l | grep -Eq 'infrasecure_execve'",
-        "sudo -n grep -Eq "
-        "'^active[[:space:]]*=[[:space:]]*yes' "
-        "/etc/audit/plugins.d/syslog.conf",
-        "sudo -n grep -Eq "
-        "'^args[[:space:]]*=[[:space:]]*LOG_LOCAL6[[:space:]]+LOG_INFO[[:space:]]*$' "
-        "/etc/audit/syslog.conf",
-    ])
-    output = run_vagrant(executable, lab_dir, remote_command, timeout=30)
+        f'[ "$(hostname -s)" = {shlex.quote(target.hostname)} ]',
+        "systemctl is-active --quiet ssh.service "
+        "|| systemctl is-active --quiet sshd.service",
+    ]
+    if not target.managed:
+        remote_checks.extend([
+            "sudo -n systemctl is-active --quiet auditd",
+            "sudo -n auditctl -l | grep -Eq 'infrasecure_execve'",
+            "sudo -n grep -Eq "
+            "'^active[[:space:]]*=[[:space:]]*yes' "
+            "/etc/audit/plugins.d/syslog.conf",
+            "sudo -n grep -Eq "
+            "'^args[[:space:]]*=[[:space:]]*LOG_LOCAL6[[:space:]]+LOG_INFO[[:space:]]*$' "
+            "/etc/audit/syslog.conf",
+        ])
+    output = run_vagrant(
+        executable,
+        target,
+        environment,
+        "\n".join(remote_checks),
+        timeout=30,
+    )
     guest_ips = set(re.findall(
         r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})/",
         output,
     ))
-    if TARGET_IP not in guest_ips:
+    if target.ip_address not in guest_ips:
         raise WorkloadError(
-            "The Vagrant default guest did not report the allowlisted "
-            f"address {TARGET_IP}; no workload was started."
+            "The registered Vagrant guest did not report its expected "
+            f"address {target.ip_address}; no workload was started."
         )
 
 
-def collect_session(executable, lab_dir, workload_id, duration, interval,
-                    apt_update):
+def collect_session(executable, target, environment, workload_id, duration,
+                    interval, apt_update):
     cursor_command = (
         "sudo -n env SYSTEMD_COLORS=0 journalctl --no-pager "
         "--output=json -n 1 --show-cursor"
     )
     cursor = parse_journal_cursor(
-        run_vagrant(executable, lab_dir, cursor_command, timeout=30)
+        run_vagrant(
+            executable,
+            target,
+            environment,
+            cursor_command,
+            timeout=30,
+        )
     )
 
     session_id = uuid.uuid4().hex
@@ -263,7 +334,8 @@ def collect_session(executable, lab_dir, workload_id, duration, interval,
     )
     run_vagrant(
         executable,
-        lab_dir,
+        target,
+        environment,
         remote_command,
         timeout=duration + 120,
     )
@@ -275,7 +347,8 @@ def collect_session(executable, lab_dir, workload_id, duration, interval,
     )
     output = run_vagrant(
         executable,
-        lab_dir,
+        target,
+        environment,
         journal_command,
         timeout=60,
     )
@@ -326,22 +399,20 @@ def main(argv=None):
     if not executable:
         raise WorkloadError("Vagrant executable was not found.")
 
-    lab_dir = args.vagrant_dir.resolve()
-    if not (lab_dir / "Vagrantfile").is_file():
-        raise WorkloadError("The selected lab directory has no Vagrantfile.")
-
     app = create_app({"INFRASECURE_API_KEY": api_key})
     with app.app_context():
         system = db.session.get(System, args.system_id)
-        if (
-            system is None
-            or str(system.environment).lower() != "lab"
-            or system.ip_address != TARGET_IP
-        ):
-            raise WorkloadError(
-                "The selected system must be registered as a lab target at "
-                f"{TARGET_IP}."
+        target = BenignWorkloadService.resolve_target(system)
+        if args.vagrant_dir is not None:
+            target = replace(
+                target,
+                lab_directory=args.vagrant_dir.resolve(),
             )
+        if not (target.lab_directory / "Vagrantfile").is_file():
+            raise WorkloadError(
+                "The selected lab directory has no Vagrantfile."
+            )
+        environment = build_vagrant_environment(target)
 
         columns = {
             column["name"]
@@ -353,7 +424,8 @@ def main(argv=None):
                 "migration before benign samples can be stored."
             )
 
-        verify_target(executable, lab_dir)
+        verify_registered_vm(target)
+        verify_target(executable, target, environment)
         workload_id = uuid.uuid4().hex
         per_session_seconds = args.duration_seconds // args.sessions
         sessions = []
@@ -362,7 +434,8 @@ def main(argv=None):
         for index in range(args.sessions):
             session = collect_session(
                 executable,
-                lab_dir,
+                target,
+                environment,
                 workload_id,
                 per_session_seconds,
                 args.interval_seconds,
@@ -390,6 +463,7 @@ def main(argv=None):
                 "stored."
             )
 
+        verify_registered_vm(target)
         result = BenignWorkloadService.store_workload(
             system,
             workload_id,

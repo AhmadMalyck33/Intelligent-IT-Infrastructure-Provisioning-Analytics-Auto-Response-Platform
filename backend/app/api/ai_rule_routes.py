@@ -4,7 +4,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.errors import api_error
 from app.extensions import db
-from app.models import AIRule, AttackRun
+from app.models import AIRule, AttackRun, LogSample
 from app.services.ai_detection_service import (
     AIAnalysisService,
     InvalidAnalysisEvent,
@@ -21,7 +21,9 @@ from app.services.smollm2_classifier_service import (
     NAIVE_BAYES_ARTIFACT_TYPE,
     NAIVE_BAYES_ARTIFACT_VERSION,
     SmolLM2ClassifierService,
+    ClassifierError,
 )
+from sqlalchemy.orm.attributes import flag_modified
 
 
 ai_rule_bp = Blueprint(
@@ -161,6 +163,85 @@ def _with_model_architecture(ollama_status):
             },
         },
     }
+
+
+@ai_rule_bp.route("/classify-event", methods=["POST"])
+def classify_log_event():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return api_error(
+            "invalid_request",
+            "A valid JSON object is required.",
+            400,
+        )
+
+    sample_id = data.get("log_sample_id")
+    if (
+        isinstance(sample_id, bool)
+        or not isinstance(sample_id, int)
+        or sample_id <= 0
+    ):
+        return api_error(
+            "invalid_log_sample",
+            "log_sample_id must be a positive integer.",
+            400,
+        )
+
+    sample = db.session.get(LogSample, sample_id)
+    if sample is None:
+        return api_error(
+            "resource_not_found",
+            "Log sample not found.",
+            404,
+        )
+
+    try:
+        _, evidence = AIAnalysisService.load_advisory_evidence(sample_id)
+        result = SmolLM2ClassifierService.score_log_sample(
+            sample,
+            evidence["message"],
+        )
+    except LookupError:
+        return api_error(
+            "resource_not_found",
+            "The log sample's attack run or system was not found.",
+            404,
+        )
+    except InvalidAnalysisEvent as error:
+        return api_error(
+            "invalid_analysis_event",
+            str(error),
+            422,
+        )
+    except ClassifierError as error:
+        result = SmolLM2ClassifierService.unavailable_result(error.code)
+    except SQLAlchemyError:
+        db.session.rollback()
+        return api_error(
+            "database_error",
+            "The advisory classifier result could not be stored.",
+            500,
+        )
+
+    parsed_data = (
+        dict(sample.parsed_data)
+        if isinstance(sample.parsed_data, dict)
+        else {}
+    )
+    parsed_data["advisory_classifier"] = result
+    sample.parsed_data = parsed_data
+    flag_modified(sample, "parsed_data")
+    try:
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        return api_error(
+            "database_error",
+            "The advisory classifier result could not be stored.",
+            500,
+        )
+
+    return jsonify({"classifier": result}), 200
 
 
 @ai_rule_bp.route("/analyze-event", methods=["POST"])

@@ -8,6 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
 from app.models import RecoveryLog, AttackRun, System
 from app.services.snapshot_recovery_service import (
+    BaselineRestoreConfirmationRequired,
     RecoveryApprovalRequired,
     RecoveryExecutionError,
     RecoveryRequestError,
@@ -239,9 +240,15 @@ def restore_approved_snapshot():
             data.get("system_id"),
             data.get("snapshot_identifier"),
             data.get("approval_confirmation"),
+            restore_to_baseline=data.get("restore_to_baseline", False),
         )
     except RecoveryApprovalRequired as error:
         return jsonify({"error": str(error)}), 403
+    except BaselineRestoreConfirmationRequired as error:
+        return jsonify({
+            "error": "baseline_restore_confirmation_required",
+            "message": str(error),
+        }), 409
     except RecoveryRequestError as error:
         return jsonify({"error": str(error)}), 400
     except LookupError as error:

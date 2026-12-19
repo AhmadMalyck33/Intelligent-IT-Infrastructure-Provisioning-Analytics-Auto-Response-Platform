@@ -96,6 +96,33 @@ def test_snapshot_list_treats_no_snapshots_as_an_empty_list(
     assert VirtualBoxControl.parse_snapshot_list(result.stdout) == []
 
 
+def test_snapshot_list_accepts_no_snapshots_on_stdout(
+    app,
+    monkeypatch,
+    tmp_path,
+):
+    app.config["VBOXMANAGE_EXECUTABLE"] = "VBoxManage-test"
+
+    def fake_run(command, **kwargs):
+        return subprocess.CompletedProcess(
+            command,
+            1,
+            stdout="This machine does not have any snapshots\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr("app.services.vm_control.subprocess.run", fake_run)
+
+    with app.app_context():
+        result = VirtualBoxControl.run_vbox(
+            ("snapshot", "vm", "list", "--machinereadable"),
+            working_directory=tmp_path,
+        )
+
+    assert result.returncode == 0
+    assert VirtualBoxControl.parse_snapshot_list(result.stdout) == []
+
+
 def test_snapshot_list_still_raises_for_other_errors(
     app,
     monkeypatch,

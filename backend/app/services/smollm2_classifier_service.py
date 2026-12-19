@@ -90,6 +90,8 @@ class SmolLM2ClassifierService:
             status = "disabled"
         elif adapter_dir is None or not adapter_dir.is_dir():
             status = "unavailable"
+        elif cls._runtime is not None:
+            status = "loaded_ready"
         else:
             status = "configured_not_loaded"
         return {
@@ -237,6 +239,14 @@ class SmolLM2ClassifierService:
                 add_generation_prompt=True,
                 return_tensors="pt",
             )
+            if hasattr(prompt_ids, "get") and not hasattr(prompt_ids, "shape"):
+                prompt_ids = prompt_ids.get("input_ids")
+            if hasattr(prompt_ids, "shape"):
+                prompt_ids = prompt_ids
+            else:
+                result = cls._result_base(True, "invalid_output")
+                result["error_code"] = "tokenizer_output_not_tensor"
+                return result
             max_input_tokens = current_app.config.get(
                 "AI_CLASSIFIER_MAX_INPUT_TOKENS",
                 512,

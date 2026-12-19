@@ -8,6 +8,10 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
 from app.models import AttackRun, LogSample
+from app.services.simulation_target_service import (
+    UnsupportedSimulationTarget,
+    resolve_simulation_target,
+)
 
 
 class BenignWorkloadError(ValueError):
@@ -15,7 +19,9 @@ class BenignWorkloadError(ValueError):
 
 
 class BenignWorkloadService:
-    TARGET_IP = "192.168.56.30"
+    LEGACY_TARGET_IP = "192.168.56.30"
+    MANAGED_TARGET_MACHINE = "target05"
+    MANAGED_TARGET_IP = "192.168.56.34"
     MIN_SESSIONS = 3
     MAX_SESSIONS = 50
     MAX_EVENTS = 10_000
@@ -32,16 +38,33 @@ class BenignWorkloadService:
     }
 
     @classmethod
-    def store_workload(cls, system, workload_id, sessions):
-        if (
-            system is None
-            or str(system.environment).lower() != "lab"
-            or system.ip_address != cls.TARGET_IP
+    def resolve_target(cls, system):
+        if system is None:
+            raise BenignWorkloadError(
+                "A registered lab system is required."
+            )
+        try:
+            target = resolve_simulation_target(system)
+        except UnsupportedSimulationTarget as error:
+            raise BenignWorkloadError(
+                "Benign workload collection supports only the registered "
+                f"legacy lab target at {cls.LEGACY_TARGET_IP} or verified "
+                f"managed target05 at {cls.MANAGED_TARGET_IP}."
+            ) from error
+
+        if target.managed and (
+            target.machine_name != cls.MANAGED_TARGET_MACHINE
+            or target.ip_address != cls.MANAGED_TARGET_IP
         ):
             raise BenignWorkloadError(
-                "Benign workload storage is limited to the registered "
-                "Ubuntu lab target at 192.168.56.30."
+                "Benign workload collection supports managed target05 at "
+                "192.168.56.34 only."
             )
+        return target
+
+    @classmethod
+    def store_workload(cls, system, workload_id, sessions):
+        cls.resolve_target(system)
 
         try:
             normalized_workload_id = uuid.UUID(str(workload_id)).hex

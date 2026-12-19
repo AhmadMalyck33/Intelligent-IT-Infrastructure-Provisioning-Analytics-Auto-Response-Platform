@@ -33,9 +33,10 @@ class AttackRunSnapshotService:
             )
 
         vm_state, vm_uuid = cls._inspect_vm(target)
-        if vm_state not in {"running", "poweroff"}:
+        if vm_state not in {"running", "poweroff", "saved"}:
             raise AttackSnapshotError(
-                "The target VM must be running or powered off before a simulation."
+                "The target VM must be running, saved, or powered off "
+                "before a simulation."
             )
         if (
             target.expected_vm_uuid
@@ -139,7 +140,15 @@ class AttackRunSnapshotService:
                 "--description",
                 f"Baseline before controlled attack run {attack_run.id}",
             ]
-            if vm_state == "running":
+            if vm_state in {"running", "saved"}:
+                if vm_state == "saved":
+                    cls._run_vagrant(
+                        target,
+                        "up",
+                        target.machine_name,
+                        "--no-provision",
+                    )
+                    cls._require_vm_state(target, "running")
                 cls._run_vagrant(
                     target,
                     "halt",
@@ -246,6 +255,22 @@ class AttackRunSnapshotService:
                         if cls._vagrant_state(target) != "running":
                             raise AttackSnapshotError(
                                 "Vagrant did not verify the target VM is running."
+                            )
+                    elif vm_state == "saved":
+                        if cleanup_state == "running":
+                            cls._run_vagrant(
+                                target,
+                                "suspend",
+                                target.machine_name,
+                            )
+                        elif cleanup_state != "saved":
+                            raise AttackSnapshotError(
+                                "The target VM did not return to a stable power state."
+                            )
+                        cls._require_vm_state(target, "saved")
+                        if cls._vagrant_state(target) != "saved":
+                            raise AttackSnapshotError(
+                                "Vagrant did not verify the target VM is saved."
                             )
                     elif cleanup_state == "poweroff":
                         cls._require_vm_state(target, "poweroff")
@@ -486,6 +511,9 @@ class AttackRunSnapshotService:
         if context["original_vm_state"] == "poweroff":
             cls._run_vagrant(target, "halt", target.machine_name)
             cls._require_vm_state(target, "poweroff")
+        elif context["original_vm_state"] == "saved":
+            cls._run_vagrant(target, "suspend", target.machine_name)
+            cls._require_vm_state(target, "saved")
         else:
             cls._require_vm_state(target, "running")
 
@@ -493,6 +521,8 @@ class AttackRunSnapshotService:
     def _restore_power_state(cls, context):
         if context["original_vm_state"] == "running":
             cls._require_vm_state(context["target"], "running")
+        elif context["original_vm_state"] == "saved":
+            cls._require_vm_state(context["target"], "saved")
         else:
             cls._require_vm_state(context["target"], "poweroff")
 
@@ -543,7 +573,7 @@ class AttackRunSnapshotService:
             output,
             target.machine_name,
         )
-        if state not in {"running", "poweroff"}:
+        if state not in {"running", "poweroff", "saved"}:
             raise AttackSnapshotError(
                 "Vagrant could not verify the target VM power state."
             )

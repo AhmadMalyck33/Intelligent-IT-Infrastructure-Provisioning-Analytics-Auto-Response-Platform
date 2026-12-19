@@ -21,7 +21,10 @@ from app.services.attack_run_worker import (
     run_attack_inline,
     submit_attack_run,
 )
-from app.services.attack_run_snapshot_service import AttackRunSnapshotService
+from app.services.attack_run_snapshot_service import (
+    AttackRunSnapshotService,
+    AttackSnapshotError,
+)
 
 
 attack_run_bp = Blueprint(

@@ -288,6 +288,21 @@ def mock_splunk_rest(
     return searches
 
 
+def test_approved_validated_rule_passes_evaluation_preflight(app):
+    with app.app_context():
+        rule, source_sample, _ = create_labeled_samples()
+        rule.status = "approved"
+        db.session.commit()
+
+        source, phrase, index_name = (
+            EvaluationWorkflowService._validate_rule(rule)
+        )
+
+        assert source["sample"].id == source_sample.id
+        assert phrase == "Invalid user"
+        assert index_name == "fyp_security"
+
+
 def test_splunk_evaluation_uses_run_holdout_and_persists_counts(
     app,
     monkeypatch,

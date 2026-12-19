@@ -8,7 +8,9 @@ const {
     buildTechniqueTacticHeatmap,
     formatEvidenceMetric,
     buildAIEventOutcomes,
-    summarizeEvaluationReadiness
+    summarizeEvaluationReadiness,
+    buildEvaluationRuleOptions,
+    buildLabeledEvaluationDataset
 } = require("../../frontend/js/evidence_views.js");
 const dashboardHtml = readFileSync(
     join(__dirname, "../../frontend/index.html"),
@@ -330,25 +332,271 @@ test("readiness counts verified attack and explicit benign provenance groups", (
     assert.equal(readiness.minimum_counts_met, false);
 });
 
+test("evaluation rule options prioritize reachable mapped targets and show validation readiness", () => {
+    const rules = [
+        {
+            id: 99,
+            attack_run_id: 1,
+            rule_name: "Old target rule",
+            technique_id: "T1053.003",
+            status: "approved",
+            rule_type: "SPL",
+            analysis_result: {
+                rule_validation: {
+                    valid: true,
+                    splunk_syntax_verified: true,
+                    sample_event_matched: true
+                }
+            }
+        },
+        {
+            id: 8,
+            attack_run_id: 2,
+            rule_name: "Current target candidate",
+            technique_id: "T1059.004",
+            status: "candidate",
+            rule_type: "SPL",
+            analysis_result: {
+                rule_validation: {
+                    valid: true,
+                    splunk_syntax_verified: false,
+                    sample_event_matched: null
+                }
+            }
+        },
+        {
+            id: 7,
+            attack_run_id: 3,
+            rule_name: "Unmapped rule",
+            technique_id: "BENIGN",
+            status: "approved",
+            rule_type: "SPL",
+            analysis_result: {
+                rule_validation: { valid: true }
+            }
+        }
+    ];
+    const options = buildEvaluationRuleOptions({
+        rules,
+        attackRuns: [
+            { id: 1, system_id: 6, technique_id: "T1053.003" },
+            { id: 2, system_id: 5, technique_id: "T1059.004" },
+            { id: 3, system_id: 5, technique_id: "BENIGN" }
+        ],
+        systems: [
+            {
+                id: 5,
+                name: "target05",
+                environment: "lab",
+                connectivity_status: "reachable"
+            },
+            {
+                id: 6,
+                name: "target06",
+                environment: "lab",
+                connectivity_status: "unreachable"
+            }
+        ]
+    });
+
+    assert.deepEqual(options.map((option) => option.rule.id), [8, 99]);
+    assert.equal(options[0].system.name, "target05");
+    assert.equal(options[0].validationReady, false);
+    assert.equal(options[1].system.name, "target06");
+    assert.equal(options[1].validationReady, true);
+});
+
+test("labeled evaluation dataset requires a validated rule and compatible independent runs", () => {
+    const system = {
+        id: 1,
+        environment: "lab",
+        hostname: "lab-target",
+        ip_address: "192.168.56.30"
+    };
+    const attackRuns = [];
+    const logs = [];
+    for (let index = 0; index < 4; index += 1) {
+        const isAttack = index < 2;
+        const id = index + 1;
+        const startedAt = new Date(Date.UTC(2026, 0, 1, 0, index * 5));
+        const completedAt = new Date(startedAt.getTime() + 60_000);
+        attackRuns.push({
+            id,
+            system_id: 1,
+            technique_id: isAttack ? "T1059.004" : "BENIGN",
+            execution_status: "completed",
+            test_name: isAttack ? "safe_shell" : "benign_admin_workload",
+            attack_name: isAttack
+                ? "safe_shell"
+                : `benign_admin_workload:${id}`,
+            started_at: startedAt.toISOString(),
+            completed_at: completedAt.toISOString()
+        });
+        logs.push({
+            id: 100 + id,
+            attack_run_id: id,
+            source: "journald:lab-target",
+            timestamp: new Date(startedAt.getTime() + 10_000).toISOString(),
+            parsed_data: isAttack
+                ? {
+                    event_origin: "controlled_lab_simulation",
+                    journal_event: {
+                        _HOSTNAME: "lab-target",
+                        _SYSTEMD_UNIT: "ssh.service",
+                        MESSAGE: "safe shell telemetry"
+                    }
+                }
+                : {
+                    label: "benign",
+                    sample_type: "benign_admin_workload",
+                    test_only: false,
+                    event_origin: "native_systemd_journal",
+                    journal_event: {
+                        _HOSTNAME: "lab-target",
+                        _SYSTEMD_UNIT: "ssh.service",
+                        MESSAGE: "routine administration"
+                    }
+                }
+        });
+    }
+
+    const result = buildLabeledEvaluationDataset({
+        rule: {
+            id: 4,
+            attack_run_id: 1,
+            source_log_sample_id: 101,
+            rule_type: "SPL",
+            status: "approved",
+            analysis_result: {
+                rule_validation: {
+                    valid: true,
+                    splunk_syntax_verified: true,
+                    sample_event_matched: true
+                }
+            }
+        },
+        attackRuns,
+        logs,
+        systems: [system]
+    });
+
+    assert.equal(result.ready, true);
+    assert.equal(result.attack_run_count, 2);
+    assert.equal(result.benign_run_count, 2);
+    assert.equal(result.system_id, 1);
+    assert.equal(result.system_ip, "192.168.56.30");
+    assert.ok(result.events.some((event) => event.log_sample_id === 101));
+    assert.equal(result.events.filter((event) => event.is_positive).length, 2);
+
+    const insufficient = buildLabeledEvaluationDataset({
+        rule: {
+            id: 4,
+            attack_run_id: 1,
+            source_log_sample_id: 101,
+            rule_type: "SPL",
+            status: "approved",
+            analysis_result: {
+                rule_validation: {
+                    valid: true,
+                    splunk_syntax_verified: true,
+                    sample_event_matched: true
+                }
+            }
+        },
+        attackRuns,
+        logs: logs.filter((sample) => sample.id !== 104),
+        systems: [system]
+    });
+    assert.equal(insufficient.ready, false);
+    assert.equal(insufficient.benign_run_count, 1);
+});
+
+test("labeled evaluation dataset rejects rules without Splunk validation", () => {
+    const result = buildLabeledEvaluationDataset({
+        rule: {
+            status: "rejected",
+            rule_type: "SPL",
+            analysis_result: {
+                rule_validation: {
+                    valid: true,
+                    splunk_syntax_verified: true,
+                    sample_event_matched: true
+                }
+            },
+            attack_run_id: 1,
+            source_log_sample_id: 101
+        },
+        attackRuns: [],
+        logs: [],
+        systems: []
+    });
+
+    assert.equal(result.ready, false);
+    assert.match(result.message, /passed Splunk validation/);
+});
+
 test("dashboard loads and renders both evidence views", () => {
     const evidenceScript = dashboardHtml.indexOf("js/evidence_views.js");
     const controllerScript = dashboardHtml.indexOf("js/dashboard.js");
     assert.ok(evidenceScript >= 0 && controllerScript > evidenceScript);
     assert.match(dashboardHtml, /id="mitre-heatmap-table"/);
+    assert.match(dashboardHtml, /<th>Latest AI Assessment<\/th>/);
+    assert.match(dashboardHtml, /<th>Execution Evidence Status<\/th>/);
+    assert.match(dashboardHtml, /<th>Held-Out Detection Evidence<\/th>/);
     assert.match(dashboardHtml, /id="technique-comparisons-table"/);
     assert.match(dashboardHtml, /id="ai-event-outcomes-table"/);
+    assert.match(dashboardHtml, /id="evaluation-rule-select"/);
+    assert.match(dashboardHtml, /id="validate-selected-rule"/);
+    assert.match(dashboardHtml, /Validate selected rule in Splunk/);
+    assert.match(dashboardHtml, /Mapped lab AI rule/);
+    assert.match(dashboardHtml, /id="run-labeled-evaluation"/);
+    assert.match(dashboardHtml, /id="evaluation-evidence-guidance"/);
     assert.match(
         dashboardController,
         /buildTechniqueTacticHeatmap/
     );
     assert.match(
         dashboardController,
+        /runIds\.has\(String\(outcome\.run_id\)\)/
+    );
+    assert.match(
+        dashboardController,
         /buildPerTechniqueBaselineComparisons/
     );
     assert.match(dashboardController, /renderAIEventOutcomes/);
+    assert.match(dashboardController, /buildEvaluationRuleOptions/);
+    assert.match(dashboardController, /currently unreachable/);
+    assert.match(dashboardController, /validation required/);
+    assert.match(dashboardController, /function validateAIRuleInSplunk/);
+    assert.match(
+        dashboardController,
+        /Click Validate selected rule in Splunk above/
+    );
+    assert.match(
+        dashboardController,
+        /window\.API\.validateAIRule\(ruleId\)/
+    );
+    assert.match(
+        dashboardController,
+        /isReachable\(previousEntry\) \? previousEntry : recommendedEntry/
+    );
+    assert.match(
+        dashboardController,
+        /runLabeledEvaluation\(\s*Number\(rule\.id\)/
+    );
+    assert.match(
+        dashboardController,
+        /benign_admin_workload\.py --system-id/
+    );
+    assert.match(dashboardController, /192\.168\.56\.34/);
+    assert.match(dashboardController, /registered VM UUID/);
     assert.match(
         dashboardController,
         /AI outcome view needs newer dashboard files/
+    );
+    assert.match(
+        dashboardController,
+        /Supporting runs: \$\{support\?\.textContent \|\| "Unavailable"\}/
     );
 });
 
@@ -361,6 +609,8 @@ test("dashboard exposes the local AI analysis and Splunk validation workflow", (
     assert.match(dashboardApi, /getAIModelStatus\(\)/);
     assert.match(dashboardApi, /analyzeLogSample\(logSampleId\)/);
     assert.match(dashboardApi, /validateAIRule\(ruleId\)/);
+    assert.match(dashboardApi, /runLabeledEvaluation\(aiRuleId, labeledEvents\)/);
+    assert.match(dashboardApi, /"\/api\/evaluations\/run-labeled"/);
     assert.match(dashboardController, /function isAIAnalysisEligible/);
     assert.match(dashboardController, /function handleLogAIAction/);
     assert.match(dashboardController, /queryUpdated/);
@@ -369,4 +619,27 @@ test("dashboard exposes the local AI analysis and Splunk validation workflow", (
         /scenario-specific auditd evidence was verified separately/
     );
     assert.match(dashboardController, /validateAIRule\(ruleId\)/);
+});
+
+test("evaluation page explains which workflow actions change recorded values", () => {
+    assert.match(
+        dashboardHtml,
+        /id="evaluation-workflow-explanation"/
+    );
+    assert.match(
+        dashboardHtml,
+        /<th>Ollama Assessment<\/th>/
+    );
+    assert.match(
+        dashboardController,
+        /Evaluation counts and metrics change only after/
+    );
+    assert.match(
+        dashboardController,
+        /SmolLM2 adds an advisory result only/
+    );
+    assert.match(
+        dashboardController,
+        /AI analysis creates a rule candidate; it does not run a held-out Splunk evaluation/
+    );
 });
